@@ -5,6 +5,7 @@ from dataclasses import asdict
 import json
 from pathlib import Path
 import sys
+from os.path import join
 from typing import Dict, List, Optional, Sequence, Tuple, cast
 import warnings
 
@@ -135,9 +136,9 @@ def _gt_grid_bounds(gt_tracks: Sequence[GroundTruthTrack]) -> Optional[Tuple[int
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="End-to-End C-UAS Multi-Sensor Fusion Pipeline")
-    parser.add_argument("--input", required=True, help="Path to Iteration .zip archive or folder")
+    parser.add_argument("--input", default=join("Testing datasets", "Scenario 1", "Iteration 1"), help="Path to Iteration .zip archive or folder")
     parser.add_argument("--template", default=None, help="Optional official scenario_<N>_iteration_<M>.xlsx template")
-    parser.add_argument("--out-xlsx", required=True, help="Destination .xlsx submission path")
+    parser.add_argument("--out-xlsx", default=join("output", "pred.xlsx"), help="Destination .xlsx submission path")
     parser.add_argument("--cal-params", default=None, help="Optional pre-computed calibration_params.json for blind eval")
     parser.add_argument("--calibrate-from-gt", action="store_true", help="Fit clock-skew/bias calibration using GT in archive")
     parser.add_argument("--evaluate", action="store_true", help="Run offline GOSPA/MOTA/NEES evaluation if GT is present")
