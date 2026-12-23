@@ -1,0 +1,9 @@
+/docs/
+/Evaluation datasets/
+/Forms/
+/README/
+/Testing datasets/
+/.venv/
+/tree.txt
+*.zip
+*.pkl
