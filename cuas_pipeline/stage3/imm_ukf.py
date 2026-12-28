@@ -82,26 +82,26 @@ class SmoothingCheckpoint:
     attrs: Any = None                                  # Causal TrackAttributesSnapshot at this tick
 
 
-def ensure_spd(p: np.ndarray, min_eig: float = 1e-9) -> np.ndarray:
+def ensure_spd(P: np.ndarray, min_eig: float = 1e-9) -> np.ndarray:
     """Symmetrize and clamp eigenvalues to guarantee symmetric positive-definiteness."""
-    p_sym = 0.5 * (p + p.T)
+    P_sym = 0.5 * (P + P.T)
     try:
-        np.linalg.cholesky(p_sym)
-        return p_sym
+        np.linalg.cholesky(P_sym)
+        return P_sym
     except np.linalg.LinAlgError:
-        eigvals, eigvecs = np.linalg.eigh(p_sym)
+        eigvals, eigvecs = np.linalg.eigh(P_sym)
         eigvals = np.maximum(eigvals, min_eig)
-        p_fixed = (eigvecs * eigvals) @ eigvecs.T
-        return 0.5 * (p_fixed + p_fixed.T)
+        P_fixed = (eigvecs * eigvals) @ eigvecs.T
+        return 0.5 * (P_fixed + P_fixed.T)
 
 
-def safe_cholesky(p: np.ndarray) -> np.ndarray:
+def safe_cholesky(P: np.ndarray) -> np.ndarray:
     """Lower-triangular Cholesky factor with SPD fallback."""
-    p_spd = ensure_spd(p)
+    P_spd = ensure_spd(P)
     try:
-        return np.linalg.cholesky(p_spd)
+        return np.linalg.cholesky(P_spd)
     except np.linalg.LinAlgError:
-        return np.linalg.cholesky(p_spd + 1e-6 * np.eye(p.shape[0]))
+        return np.linalg.cholesky(P_spd + 1e-6 * np.eye(P.shape[0]))
 
 
 def _ut_weights(n: int, cfg: IMMConfig) -> Tuple[float, np.ndarray, np.ndarray]:
@@ -119,14 +119,14 @@ def _ut_weights(n: int, cfg: IMMConfig) -> Tuple[float, np.ndarray, np.ndarray]:
     return scale, wm, wc
 
 
-def _generate_sigma_points(x: np.ndarray, p: np.ndarray, scale: float) -> np.ndarray:
+def _generate_sigma_points(x: np.ndarray, P: np.ndarray, scale: float) -> np.ndarray:
     """Return sigma points with shape (2n + 1, n)."""
     n = x.size
-    l = safe_cholesky(p)
+    L = safe_cholesky(P)
     pts = np.empty((2 * n + 1, n), dtype=np.float64)
     pts[0] = x
     for i in range(n):
-        col = scale * l[:, i]
+        col = scale * L[:, i]
         pts[1 + i] = x + col
         pts[1 + n + i] = x - col
     return pts
@@ -134,18 +134,18 @@ def _generate_sigma_points(x: np.ndarray, p: np.ndarray, scale: float) -> np.nda
 
 def _build_cv_matrices(dt: float, cfg: IMMConfig) -> Tuple[np.ndarray, np.ndarray]:
     beta_w = float(np.exp(-dt / cfg.tau_omega_cv))
-    f = np.eye(STATE_DIM, dtype=np.float64)
-    f[0:3, 3:6] = dt * np.eye(3)
-    f[6, 6] = beta_w
+    F = np.eye(STATE_DIM, dtype=np.float64)
+    F[0:3, 3:6] = dt * np.eye(3)
+    F[6, 6] = beta_w
 
     qa = np.array([cfg.q_h_cv, cfg.q_h_cv, cfg.q_u_cv], dtype=np.float64)
-    q = np.zeros((STATE_DIM, STATE_DIM), dtype=np.float64)
-    q[0:3, 0:3] = np.diag((dt ** 3 / 3.0) * qa)
-    q[0:3, 3:6] = np.diag((dt ** 2 / 2.0) * qa)
-    q[3:6, 0:3] = q[0:3, 3:6]
-    q[3:6, 3:6] = np.diag(dt * qa)
-    q[6, 6] = 0.5 * cfg.q_omega_cv * cfg.tau_omega_cv * (1.0 - beta_w * beta_w)
-    return f, q
+    Q = np.zeros((STATE_DIM, STATE_DIM), dtype=np.float64)
+    Q[0:3, 0:3] = np.diag((dt ** 3 / 3.0) * qa)
+    Q[0:3, 3:6] = np.diag((dt ** 2 / 2.0) * qa)
+    Q[3:6, 0:3] = Q[0:3, 3:6]
+    Q[3:6, 3:6] = np.diag(dt * qa)
+    Q[6, 6] = 0.5 * cfg.q_omega_cv * cfg.tau_omega_cv * (1.0 - beta_w * beta_w)
+    return F, Q
 
 
 def _build_stat_matrices(dt: float, cfg: IMMConfig) -> Tuple[np.ndarray, np.ndarray]:
@@ -154,10 +154,10 @@ def _build_stat_matrices(dt: float, cfg: IMMConfig) -> Tuple[np.ndarray, np.ndar
     beta_v = float(np.exp(-u))
     beta_w = float(np.exp(-dt / cfg.tau_omega_cv))
 
-    f = np.eye(STATE_DIM, dtype=np.float64)
-    f[0:3, 3:6] = tau * (1.0 - beta_v) * np.eye(3)
-    f[3:6, 3:6] = beta_v * np.eye(3)
-    f[6, 6] = beta_w
+    F = np.eye(STATE_DIM, dtype=np.float64)
+    F[0:3, 3:6] = tau * (1.0 - beta_v) * np.eye(3)
+    F[3:6, 3:6] = beta_v * np.eye(3)
+    F[6, 6] = beta_w
 
     qs = np.array([cfg.q_h_stat, cfg.q_h_stat, cfg.q_u_stat], dtype=np.float64)
     if u < 1e-3:
@@ -169,13 +169,13 @@ def _build_stat_matrices(dt: float, cfg: IMMConfig) -> Tuple[np.ndarray, np.ndar
         q_pv = 0.5 * (tau ** 2) * ((1.0 - beta_v) ** 2)
         q_vv = 0.5 * tau * (1.0 - beta_v * beta_v)
 
-    q = np.zeros((STATE_DIM, STATE_DIM), dtype=np.float64)
-    q[0:3, 0:3] = np.diag(max(q_pp, 1e-12) * qs)
-    q[0:3, 3:6] = np.diag(max(q_pv, 0.0) * qs)
-    q[3:6, 0:3] = q[0:3, 3:6]
-    q[3:6, 3:6] = np.diag(max(q_vv, 1e-12) * qs)
-    q[6, 6] = 0.5 * cfg.q_omega_stat * cfg.tau_omega_cv * (1.0 - beta_w * beta_w)
-    return f, q
+    Q = np.zeros((STATE_DIM, STATE_DIM), dtype=np.float64)
+    Q[0:3, 0:3] = np.diag(max(q_pp, 1e-12) * qs)
+    Q[0:3, 3:6] = np.diag(max(q_pv, 0.0) * qs)
+    Q[3:6, 0:3] = Q[0:3, 3:6]
+    Q[3:6, 3:6] = np.diag(max(q_vv, 1e-12) * qs)
+    Q[6, 6] = 0.5 * cfg.q_omega_stat * cfg.tau_omega_cv * (1.0 - beta_w * beta_w)
+    return F, Q
 
 
 def _f_ct(pts: np.ndarray, dt: float, cfg: IMMConfig) -> np.ndarray:
@@ -208,16 +208,16 @@ def _f_ct(pts: np.ndarray, dt: float, cfg: IMMConfig) -> np.ndarray:
 def _q_ct(dt: float, cfg: IMMConfig) -> np.ndarray:
     beta_w = float(np.exp(-dt / cfg.tau_omega_ct))
     qa = np.array([cfg.q_h_ct, cfg.q_h_ct, cfg.q_u_ct], dtype=np.float64)
-    q = np.zeros((STATE_DIM, STATE_DIM), dtype=np.float64)
-    q[0:3, 0:3] = np.diag((dt ** 3 / 3.0) * qa)
-    q[0:3, 3:6] = np.diag((dt ** 2 / 2.0) * qa)
-    q[3:6, 0:3] = q[0:3, 3:6]
-    q[3:6, 3:6] = np.diag(dt * qa)
-    q[6, 6] = 0.5 * cfg.q_omega_ct * cfg.tau_omega_ct * (1.0 - beta_w * beta_w)
-    return q
+    Q = np.zeros((STATE_DIM, STATE_DIM), dtype=np.float64)
+    Q[0:3, 0:3] = np.diag((dt ** 3 / 3.0) * qa)
+    Q[0:3, 3:6] = np.diag((dt ** 2 / 2.0) * qa)
+    Q[3:6, 0:3] = Q[0:3, 3:6]
+    Q[3:6, 3:6] = np.diag(dt * qa)
+    Q[6, 6] = 0.5 * cfg.q_omega_ct * cfg.tau_omega_ct * (1.0 - beta_w * beta_w)
+    return Q
 
 
-def _linear_h(mtype: MeasurementType) -> Optional[np.ndarray]:
+def _linear_H(mtype: MeasurementType) -> Optional[np.ndarray]:
     dims = {
         MeasurementType.POS_3D: 3,
         MeasurementType.POS_3D_VEL_3D: 6,
@@ -227,9 +227,9 @@ def _linear_h(mtype: MeasurementType) -> Optional[np.ndarray]:
     m = dims.get(mtype)
     if m is None:
         return None
-    h = np.zeros((m, STATE_DIM), dtype=np.float64)
-    h[:m, :m] = np.eye(m)
-    return h
+    H = np.zeros((m, STATE_DIM), dtype=np.float64)
+    H[:m, :m] = np.eye(m)
+    return H
 
 
 def _h_nonlinear(
@@ -256,11 +256,11 @@ def _h_nonlinear(
     raise ValueError(f"Unsupported nonlinear MeasurementType: {mtype}")
 
 
-def _circular_weighted_mean(z: np.ndarray, wm: np.ndarray, ang_idx: Tuple[int, ...]) -> np.ndarray:
-    z_mean = wm @ z
+def _circular_weighted_mean(Z: np.ndarray, wm: np.ndarray, ang_idx: Tuple[int, ...]) -> np.ndarray:
+    z_mean = wm @ Z
     for d in ang_idx:
-        s = float(np.dot(wm, np.sin(z[:, d])))
-        c = float(np.dot(wm, np.cos(z[:, d])))
+        s = float(np.dot(wm, np.sin(Z[:, d])))
+        c = float(np.dot(wm, np.cos(Z[:, d])))
         z_mean[d] = float(np.arctan2(s, c))
     return z_mean
 
@@ -278,7 +278,7 @@ class IMMUKF:
     def __init__(
         self,
         x0: np.ndarray,
-        p0: np.ndarray,
+        P0: np.ndarray,
         init_mode_probs: Optional[np.ndarray] = None,
         cfg: Optional[IMMConfig] = None,
     ) -> None:
@@ -287,7 +287,7 @@ class IMMUKF:
         self.gen = np.array(self.cfg.generator_matrix, dtype=np.float64)
 
         self.x_modes: List[np.ndarray] = [x0.astype(np.float64).copy() for _ in range(3)]
-        self.P_modes: List[np.ndarray] = [ensure_spd(p0) for _ in range(3)]
+        self.P_modes: List[np.ndarray] = [ensure_spd(P0) for _ in range(3)]
         if init_mode_probs is None:
             self.mu = np.array([0.45, 0.35, 0.20], dtype=np.float64)
         else:
@@ -299,11 +299,11 @@ class IMMUKF:
     def combined_state(self) -> Tuple[np.ndarray, np.ndarray]:
         """Step 4: Moment-matched combined IMM state vector and 7x7 covariance."""
         x_comb = sum(self.mu[j] * self.x_modes[j] for j in range(3))
-        p_comb = np.zeros((STATE_DIM, STATE_DIM), dtype=np.float64)
+        P_comb = np.zeros((STATE_DIM, STATE_DIM), dtype=np.float64)
         for j in range(3):
             dx = self.x_modes[j] - x_comb
-            p_comb += self.mu[j] * (self.P_modes[j] + np.outer(dx, dx))
-        return x_comb, ensure_spd(p_comb)
+            P_comb += self.mu[j] * (self.P_modes[j] + np.outer(dx, dx))
+        return x_comb, ensure_spd(P_comb)
 
     def _mix_and_predict(
         self,
@@ -318,43 +318,43 @@ class IMMUKF:
                 self.mu.copy(),
             )
 
-        pi = expm(self.gen * dt)
-        pi = np.clip(pi, 0.0, 1.0)
-        pi /= pi.sum(axis=1, keepdims=True)
+        Pi = expm(self.gen * dt)
+        Pi = np.clip(Pi, 0.0, 1.0)
+        Pi /= Pi.sum(axis=1, keepdims=True)
 
-        bar_c = np.maximum(self.mu @ pi, 1e-12)
+        bar_c = np.maximum(self.mu @ Pi, 1e-12)
         bar_c /= np.sum(bar_c)
 
         x_mix: List[np.ndarray] = []
-        p_mix: List[np.ndarray] = []
+        P_mix: List[np.ndarray] = []
         for j in range(3):
-            w = (pi[:, j] * self.mu) / bar_c[j]
+            w = (Pi[:, j] * self.mu) / bar_c[j]
             xm = sum(w[i] * self.x_modes[i] for i in range(3))
-            pm = np.zeros((STATE_DIM, STATE_DIM), dtype=np.float64)
+            Pm = np.zeros((STATE_DIM, STATE_DIM), dtype=np.float64)
             for i in range(3):
                 dx = self.x_modes[i] - xm
-                pm += w[i] * (self.P_modes[i] + np.outer(dx, dx))
+                Pm += w[i] * (self.P_modes[i] + np.outer(dx, dx))
             x_mix.append(xm)
-            p_mix.append(ensure_spd(pm))
+            P_mix.append(ensure_spd(Pm))
 
         # Mode 0: CV (linear)
-        f_cv, q_cv = _build_cv_matrices(dt, self.cfg)
-        x_cv = f_cv @ x_mix[0]
-        p_cv = ensure_spd(f_cv @ p_mix[0] @ f_cv.T + q_cv)
+        F_cv, Q_cv = _build_cv_matrices(dt, self.cfg)
+        x_cv = F_cv @ x_mix[0]
+        P_cv = ensure_spd(F_cv @ P_mix[0] @ F_cv.T + Q_cv)
 
         # Mode 1: CT (nonlinear UKF)
-        pts = _generate_sigma_points(x_mix[1], p_mix[1], self.scale)
+        pts = _generate_sigma_points(x_mix[1], P_mix[1], self.scale)
         y_pts = _f_ct(pts, dt, self.cfg)
         x_ct = self.wm @ y_pts
         dy = y_pts - x_ct[None, :]
-        p_ct = ensure_spd((dy.T * self.wc) @ dy + _q_ct(dt, self.cfg))
+        P_ct = ensure_spd((dy.T * self.wc) @ dy + _q_ct(dt, self.cfg))
 
         # Mode 2: STAT (linear)
-        f_st, q_st = _build_stat_matrices(dt, self.cfg)
-        x_st = f_st @ x_mix[2]
-        p_st = ensure_spd(f_st @ p_mix[2] @ f_st.T + q_st)
+        F_st, Q_st = _build_stat_matrices(dt, self.cfg)
+        x_st = F_st @ x_mix[2]
+        P_st = ensure_spd(F_st @ P_mix[2] @ F_st.T + Q_st)
 
-        return [x_cv, x_ct, x_st], [p_cv, p_ct, p_st], bar_c
+        return [x_cv, x_ct, x_st], [P_cv, P_ct, P_st], bar_c
 
     def predict(self, dt: float) -> None:
         """Advance internal filter state forward by dt seconds."""
@@ -366,26 +366,26 @@ class IMMUKF:
 
     def predict_clone(self, dt: float) -> "IMMUKF":
         """Return a non-mutating mode-preserving predicted clone at +dt seconds."""
-        x_p, p_p, bar_c = self._mix_and_predict(dt)
+        x_p, P_p, bar_c = self._mix_and_predict(dt)
         clone = object.__new__(IMMUKF)
         clone.cfg = self.cfg
         clone.scale, clone.wm, clone.wc = self.scale, self.wm, self.wc
         clone.gen = self.gen
         clone.x_modes = x_p
-        clone.P_modes = p_p
+        clone.P_modes = P_p
         clone.mu = bar_c.copy()
         clone._bar_c = bar_c.copy()
         return clone
 
     def predict_only(self, dt: float) -> Tuple[np.ndarray, np.ndarray]:
         """Non-mutating prediction used for sampling onto the 100 ms submission grid."""
-        x_p, p_p, bar_c = self._mix_and_predict(dt)
+        x_p, P_p, bar_c = self._mix_and_predict(dt)
         x_comb = sum(bar_c[j] * x_p[j] for j in range(3))
-        p_comb = np.zeros((STATE_DIM, STATE_DIM), dtype=np.float64)
+        P_comb = np.zeros((STATE_DIM, STATE_DIM), dtype=np.float64)
         for j in range(3):
             dx = x_p[j] - x_comb
-            p_comb += bar_c[j] * (p_p[j] + np.outer(dx, dx))
-        return x_comb, ensure_spd(p_comb)
+            P_comb += bar_c[j] * (P_p[j] + np.outer(dx, dx))
+        return x_comb, ensure_spd(P_comb)
 
     def predict_with_cross_cov(self, dt: float) -> PredictionTransition:
         """
@@ -393,110 +393,110 @@ class IMMUKF:
         (x_{k+1|k}, P_{k+1|k}, C_{k,k+1}) for RTS backward smoothing.
         """
         dt = max(float(dt), 0.0)
-        x_prev_comb, p_prev_comb = self.combined_state()
+        x_prev_comb, P_prev_comb = self.combined_state()
 
         if dt == 0.0:
             self._bar_c = self.mu.copy()
             return PredictionTransition(
                 x_pred=x_prev_comb,
-                P_pred=p_prev_comb,
-                C_cross=p_prev_comb.copy(),
+                P_pred=P_prev_comb,
+                C_cross=P_prev_comb.copy(),
             )
 
-        pi = expm(self.gen * dt)
-        pi = np.clip(pi, 0.0, 1.0)
-        pi /= pi.sum(axis=1, keepdims=True)
+        Pi = expm(self.gen * dt)
+        Pi = np.clip(Pi, 0.0, 1.0)
+        Pi /= Pi.sum(axis=1, keepdims=True)
 
-        bar_c = np.maximum(self.mu @ pi, 1e-12)
+        bar_c = np.maximum(self.mu @ Pi, 1e-12)
         bar_c /= np.sum(bar_c)
 
         # Step 1: IMM Mixing
         x_mix: List[np.ndarray] = []
-        p_mix: List[np.ndarray] = []
+        P_mix: List[np.ndarray] = []
         for j in range(3):
-            w = (pi[:, j] * self.mu) / bar_c[j]
+            w = (Pi[:, j] * self.mu) / bar_c[j]
             xm = sum(w[i] * self.x_modes[i] for i in range(3))
-            pm = np.zeros((STATE_DIM, STATE_DIM), dtype=np.float64)
+            Pm = np.zeros((STATE_DIM, STATE_DIM), dtype=np.float64)
             for i in range(3):
                 dx = self.x_modes[i] - xm
-                pm += w[i] * (self.P_modes[i] + np.outer(dx, dx))
+                Pm += w[i] * (self.P_modes[i] + np.outer(dx, dx))
             x_mix.append(xm)
-            p_mix.append(ensure_spd(pm))
+            P_mix.append(ensure_spd(Pm))
 
         # Step 3A: Mode-matched predictions + mode-conditioned cross-covariances
-        f_cv, q_cv = _build_cv_matrices(dt, self.cfg)
-        x_cv = f_cv @ x_mix[0]
-        p_cv = ensure_spd(f_cv @ p_mix[0] @ f_cv.T + q_cv)
-        c_cv = p_mix[0] @ f_cv.T
+        F_cv, Q_cv = _build_cv_matrices(dt, self.cfg)
+        x_cv = F_cv @ x_mix[0]
+        P_cv = ensure_spd(F_cv @ P_mix[0] @ F_cv.T + Q_cv)
+        C_cv = P_mix[0] @ F_cv.T
 
-        pts = _generate_sigma_points(x_mix[1], p_mix[1], self.scale)
+        pts = _generate_sigma_points(x_mix[1], P_mix[1], self.scale)
         y_pts = _f_ct(pts, dt, self.cfg)
         x_ct = self.wm @ y_pts
         dx_ct = pts - x_mix[1][None, :]
         dy_ct = y_pts - x_ct[None, :]
-        p_ct = ensure_spd((dy_ct.T * self.wc) @ dy_ct + _q_ct(dt, self.cfg))
-        c_ct = (dx_ct.T * self.wc) @ dy_ct
+        P_ct = ensure_spd((dy_ct.T * self.wc) @ dy_ct + _q_ct(dt, self.cfg))
+        C_ct = (dx_ct.T * self.wc) @ dy_ct
 
-        f_st, q_st = _build_stat_matrices(dt, self.cfg)
-        x_st = f_st @ x_mix[2]
-        p_st = ensure_spd(f_st @ p_mix[2] @ f_st.T + q_st)
-        c_st = p_mix[2] @ f_st.T
+        F_st, Q_st = _build_stat_matrices(dt, self.cfg)
+        x_st = F_st @ x_mix[2]
+        P_st = ensure_spd(F_st @ P_mix[2] @ F_st.T + Q_st)
+        C_st = P_mix[2] @ F_st.T
 
         x_preds = [x_cv, x_ct, x_st]
-        p_preds = [p_cv, p_ct, p_st]
-        c_modes = [c_cv, c_ct, c_st]
+        P_preds = [P_cv, P_ct, P_st]
+        C_modes = [C_cv, C_ct, C_st]
 
         self.x_modes = x_preds
-        self.P_modes = p_preds
+        self.P_modes = P_preds
         self._bar_c = bar_c.copy()
         self.mu = bar_c.copy()
 
         x_pred_comb = sum(bar_c[j] * x_preds[j] for j in range(3))
-        p_pred_comb = np.zeros((STATE_DIM, STATE_DIM), dtype=np.float64)
-        c_cross_comb = np.zeros((STATE_DIM, STATE_DIM), dtype=np.float64)
+        P_pred_comb = np.zeros((STATE_DIM, STATE_DIM), dtype=np.float64)
+        C_cross_comb = np.zeros((STATE_DIM, STATE_DIM), dtype=np.float64)
         for j in range(3):
             dy_j = x_preds[j] - x_pred_comb
             dx_j = x_mix[j] - x_prev_comb
-            p_pred_comb += bar_c[j] * (p_preds[j] + np.outer(dy_j, dy_j))
-            c_cross_comb += bar_c[j] * (c_modes[j] + np.outer(dx_j, dy_j))
+            P_pred_comb += bar_c[j] * (P_preds[j] + np.outer(dy_j, dy_j))
+            C_cross_comb += bar_c[j] * (C_modes[j] + np.outer(dx_j, dy_j))
 
         return PredictionTransition(
             x_pred=x_pred_comb,
-            P_pred=ensure_spd(p_pred_comb),
-            C_cross=c_cross_comb,
+            P_pred=ensure_spd(P_pred_comb),
+            C_cross=C_cross_comb,
         )
 
     def measurement_prediction(
         self,
         mtype: MeasurementType,
-        r: np.ndarray,
+        R: np.ndarray,
         sensor_neu: np.ndarray,
         use_2d_ground_range: bool = False,
     ) -> List[ModeMeasurementStats]:
         """Compute predicted measurement moments (z_hat, S, L_S, K) for all 3 modes."""
-        h = _linear_h(mtype)
+        H = _linear_H(mtype)
         ang_idx = ANGULAR_INDICES.get(mtype, ())
         stats: List[ModeMeasurementStats] = []
 
         for j in range(3):
-            x_p, p_p = self.x_modes[j], self.P_modes[j]
-            if h is not None:
-                z_hat = h @ x_p
-                s = ensure_spd(h @ p_p @ h.T + r)
-                l_s = safe_cholesky(s)
-                k_t = np.linalg.solve(l_s.T, np.linalg.solve(l_s, h @ p_p))
-                stats.append(ModeMeasurementStats(z_hat=z_hat, S=s, L_S=l_s, K=k_t.T, H_linear=h))
+            x_p, P_p = self.x_modes[j], self.P_modes[j]
+            if H is not None:
+                z_hat = H @ x_p
+                S = ensure_spd(H @ P_p @ H.T + R)
+                L_S = safe_cholesky(S)
+                K_T = np.linalg.solve(L_S.T, np.linalg.solve(L_S, H @ P_p))
+                stats.append(ModeMeasurementStats(z_hat=z_hat, S=S, L_S=L_S, K=K_T.T, H_linear=H))
             else:
-                pts = _generate_sigma_points(x_p, p_p, self.scale)
-                z = _h_nonlinear(pts, mtype, sensor_neu, use_2d_ground_range=use_2d_ground_range)
-                z_hat = _circular_weighted_mean(z, self.wm, ang_idx)
-                d_x = pts - x_p[None, :]
-                d_z = _wrap_vec(z - z_hat[None, :], ang_idx)
-                s = ensure_spd((d_z.T * self.wc) @ d_z + r)
-                p_xz = (d_x.T * self.wc) @ d_z
-                l_s = safe_cholesky(s)
-                k_t = np.linalg.solve(l_s.T, np.linalg.solve(l_s, p_xz.T))
-                stats.append(ModeMeasurementStats(z_hat=z_hat, S=s, L_S=l_s, K=k_t.T, H_linear=None))
+                pts = _generate_sigma_points(x_p, P_p, self.scale)
+                Z = _h_nonlinear(pts, mtype, sensor_neu, use_2d_ground_range=use_2d_ground_range)
+                z_hat = _circular_weighted_mean(Z, self.wm, ang_idx)
+                dX = pts - x_p[None, :]
+                dZ = _wrap_vec(Z - z_hat[None, :], ang_idx)
+                S = ensure_spd((dZ.T * self.wc) @ dZ + R)
+                P_xz = (dX.T * self.wc) @ dZ
+                L_S = safe_cholesky(S)
+                K_T = np.linalg.solve(L_S.T, np.linalg.solve(L_S, P_xz.T))
+                stats.append(ModeMeasurementStats(z_hat=z_hat, S=S, L_S=L_S, K=K_T.T, H_linear=None))
 
         return stats
 
@@ -521,8 +521,8 @@ class IMMUKF:
             nu = _wrap_vec(z - st.z_hat, ang_idx)
             u = np.linalg.solve(st.L_S, nu)
             d2 = float(np.dot(u, u))
-            log_det_s = 2.0 * float(np.sum(np.log(np.diag(st.L_S))))
-            ll = -0.5 * (m * np.log(2.0 * np.pi) + log_det_s + d2)
+            log_det_S = 2.0 * float(np.sum(np.log(np.diag(st.L_S))))
+            ll = -0.5 * (m * np.log(2.0 * np.pi) + log_det_S + d2)
             invs.append(nu)
             mode_lls[j] = ll
             d2_list.append(d2)
@@ -538,12 +538,12 @@ class IMMUKF:
         betas: np.ndarray,
         beta_0: float,
         mtype: MeasurementType,
-        r: Optional[np.ndarray] = None,
+        R: Optional[np.ndarray] = None,
         mode_stats: Optional[List[ModeMeasurementStats]] = None,
         p_d: float = 0.85,
         p_g: float = 0.99,
         clutter_density: float = 1e-5,
-        r_list: Optional[List[np.ndarray]] = None,
+        R_list: Optional[List[np.ndarray]] = None,
         mode_stats_list: Optional[List[List[ModeMeasurementStats]]] = None,
     ) -> None:
         """
@@ -555,10 +555,10 @@ class IMMUKF:
         if n_cand == 0 or beta_0 >= 1.0 - 1e-12:
             return
 
-        if r_list is None:
-            if r is None:
+        if R_list is None:
+            if R is None:
                 raise ValueError("Either R_list or R must be provided to update_jpda.")
-            r_list = [r] * n_cand
+            R_list = [R] * n_cand
         if mode_stats_list is None:
             if mode_stats is None:
                 raise ValueError("Either mode_stats_list or mode_stats must be provided to update_jpda.")
@@ -577,39 +577,39 @@ class IMMUKF:
         ll_mat = np.empty((n_cand, 3), dtype=np.float64)
 
         for j in range(3):
-            x_p, p_p = self.x_modes[j], self.P_modes[j]
+            x_p, P_p = self.x_modes[j], self.P_modes[j]
             x_cands: List[np.ndarray] = []
-            p_cands: List[np.ndarray] = []
+            P_cands: List[np.ndarray] = []
 
             for l in range(n_cand):
                 st = mode_stats_list[l][j]
-                r_l = r_list[l]
+                R_l = R_list[l]
                 nu = _wrap_vec(z_list[l] - st.z_hat, ang_idx)
 
                 x_l = x_p + st.K @ nu
                 if st.H_linear is not None:
-                    i_kh = np.eye(STATE_DIM) - st.K @ st.H_linear
-                    p_c_l = ensure_spd(i_kh @ p_p @ i_kh.T + st.K @ r_l @ st.K.T)
+                    I_KH = np.eye(STATE_DIM) - st.K @ st.H_linear
+                    P_c_l = ensure_spd(I_KH @ P_p @ I_KH.T + st.K @ R_l @ st.K.T)
                 else:
-                    p_c_l = ensure_spd(p_p - st.K @ st.S @ st.K.T)
+                    P_c_l = ensure_spd(P_p - st.K @ st.S @ st.K.T)
 
                 x_cands.append(x_l)
-                p_cands.append(p_c_l)
+                P_cands.append(P_c_l)
 
                 u = np.linalg.solve(st.L_S, nu)
                 d2 = float(np.dot(u, u))
-                log_det_s = 2.0 * float(np.sum(np.log(np.diag(st.L_S))))
-                ll_mat[l, j] = -0.5 * (m * np.log(2.0 * np.pi) + log_det_s + d2)
+                log_det_S = 2.0 * float(np.sum(np.log(np.diag(st.L_S))))
+                ll_mat[l, j] = -0.5 * (m * np.log(2.0 * np.pi) + log_det_S + d2)
 
             x_upd = b0 * x_p + sum(b_vec[l] * x_cands[l] for l in range(n_cand))
             dx0 = x_p - x_upd
-            p_upd = b0 * (p_p + np.outer(dx0, dx0))
+            P_upd = b0 * (P_p + np.outer(dx0, dx0))
             for l in range(n_cand):
                 dxl = x_cands[l] - x_upd
-                p_upd += b_vec[l] * (p_cands[l] + np.outer(dxl, dxl))
+                P_upd += b_vec[l] * (P_cands[l] + np.outer(dxl, dxl))
 
             self.x_modes[j] = x_upd
-            self.P_modes[j] = ensure_spd(p_upd)
+            self.P_modes[j] = ensure_spd(P_upd)
 
         # Marginal-weighted multi-target IMM-JPDA mode probability update (overflow/underflow proof)
         log_bar_c = np.log(np.maximum(self._bar_c, 1e-12))
@@ -617,8 +617,8 @@ class IMMUKF:
         for l in range(n_cand):
             w_l = log_bar_c + ll_mat[l]
             m_star = float(np.max(w_l))
-            log_l_bar = m_star + float(np.log(np.sum(np.exp(w_l - m_star))))
-            mode_resp += b_vec[l] * np.exp(np.clip(ll_mat[l] - log_l_bar, -80.0, 80.0))
+            log_L_bar = m_star + float(np.log(np.sum(np.exp(w_l - m_star))))
+            mode_resp += b_vec[l] * np.exp(np.clip(ll_mat[l] - log_L_bar, -80.0, 80.0))
 
         mu_new = self._bar_c * np.maximum(mode_resp, 1e-300)
         mu_new /= np.sum(mu_new)
@@ -639,19 +639,19 @@ def run_imm_urts_smoother(
         return []
 
     x_s: List[np.ndarray] = [cp.x_filt.copy() for cp in checkpoints]
-    p_s: List[np.ndarray] = [ensure_spd(cp.P_filt) for cp in checkpoints]
+    P_s: List[np.ndarray] = [ensure_spd(cp.P_filt) for cp in checkpoints]
 
     for k in range(k_len - 2, -1, -1):
         tr = checkpoints[k + 1].transition
         if tr is None:
             continue
 
-        l_pred = safe_cholesky(tr.P_pred)
-        g_t = np.linalg.solve(l_pred.T, np.linalg.solve(l_pred, tr.C_cross.T))
-        g = g_t.T
+        L_pred = safe_cholesky(tr.P_pred)
+        G_T = np.linalg.solve(L_pred.T, np.linalg.solve(L_pred, tr.C_cross.T))
+        G = G_T.T
 
-        x_s[k] = checkpoints[k].x_filt + g @ (x_s[k + 1] - tr.x_pred)
-        p_diff = p_s[k + 1] - tr.P_pred
-        p_s[k] = ensure_spd(checkpoints[k].P_filt + g @ p_diff @ g.T)
+        x_s[k] = checkpoints[k].x_filt + G @ (x_s[k + 1] - tr.x_pred)
+        P_diff = P_s[k + 1] - tr.P_pred
+        P_s[k] = ensure_spd(checkpoints[k].P_filt + G @ P_diff @ G.T)
 
-    return list(zip(x_s, p_s))
+    return list(zip(x_s, P_s))

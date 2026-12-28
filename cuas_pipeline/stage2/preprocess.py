@@ -6,12 +6,16 @@ import copy
 from dataclasses import asdict, dataclass, field
 import json
 import re
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, cast
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 import warnings
 import numpy as np
 
 from stage1.geo import LocalNEUFrame
 from stage1.models import CanonicalMeasurement, MeasurementType
+
+EpisodeKey = Tuple[Optional[int], Optional[int]]
+RadarVoxelKey = Tuple[Optional[int], Optional[int], int, int, Optional[int]]
+RadarClusterItem = Tuple[int, float, float, float, Optional[float], str, Optional[float]]
 
 # Normalized datum tokens indicating orthometric / geoid (MSL) rather than WGS 84 ellipsoidal height
 MSL_DATUM_PATTERNS = (
@@ -34,6 +38,10 @@ ELLIPSOID_DATUM_PATTERNS = (
 )
 
 # Base prior P(clutter | primary SAPIENT classification label)
+# Note: All UAS/air/unknown priors are <= 0.30 and all non-UAS/clutter priors are >= 0.50,
+# sitting strictly on opposite sides of _NEUTRAL_CLUTTER_PRIOR = 0.45.
+_NEUTRAL_CLUTTER_PRIOR: float = 0.45
+
 BASE_CLUTTER_PRIOR_BY_LABEL: Dict[str, float] = {
     "uav fixed wing": 0.04,
     "fixed_wing": 0.06,
@@ -76,20 +84,21 @@ NO_INIT_LABELS = {
 }
 
 # Explicit precedence order for token-normalized regex label matching
-# ("manned fixed wing" MUST precede "fixed_wing" and "uav *" MUST precede "uav")
+# ("manned *" precedes generic wing rules and specific UAS subtypes precede generic "uav"/"uas")
 _LABEL_MATCH_RULES: List[Tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bmanned\s+fixed\s+wing\b"), "manned fixed wing"),
     (re.compile(r"\bmanned\s+rotary\s+wing\b"), "manned rotary wing"),
-    (re.compile(r"\buav\s+fixed\s+wing\b"), "uav fixed wing"),
-    (re.compile(r"\buav\s+rotary\s+wing\b"), "uav rotary wing"),
-    (re.compile(r"\buav\s+transmitter\b"), "uav transmitter"),
+    (re.compile(r"\b(?:uav|uas)\s+fixed\s+wing\b|\bfixed\s+wing\s+(?:uav|uas)\b"), "uav fixed wing"),
+    (re.compile(r"\b(?:uav|uas)\s+rotary\s+wing\b|\brotary\s+wing\s+(?:uav|uas)\b"), "uav rotary wing"),
+    (re.compile(r"\b(?:uav|uas)\s+transmitter\b|\btransmitter\s+(?:uav|uas)\b"), "uav transmitter"),
     (re.compile(r"\bem\s+transmitter\b"), "em transmitter"),
     (re.compile(r"\bfixed\s+object\b"), "fixed object"),
     (re.compile(r"\bland\s+vehicle\b"), "land vehicle"),
     (re.compile(r"\bsea\s+vessel\b"), "sea vessel"),
     (re.compile(r"\bair\s+vehicle\b"), "air vehicle"),
     (re.compile(r"\bfixed\s+wing\b"), "fixed_wing"),
-    (re.compile(r"\buav\b"), "uav"),
+    (re.compile(r"\brotary\s+wing\b|\bmulti\s*rotor\b|\bquadcopter\b"), "uav rotary wing"),
+    (re.compile(r"\b(?:uav|uas)\b"), "uav"),
     (re.compile(r"\bbird\b"), "bird"),
     (re.compile(r"\banimal\b"), "animal"),
     (re.compile(r"\bhome\b"), "home"),
@@ -102,6 +111,13 @@ _PASS_B_MANAGED_FLAGS = frozenset({
     "home_ground_station",
     "quarantined_no_init",
 })
+
+_RADAR_SPATIAL_MEAS_TYPES = (
+    MeasurementType.POS_3D,
+    MeasurementType.POS_3D_VEL_3D,
+    MeasurementType.POS_3D_VEL_2D,
+    MeasurementType.POS_2D,
+)
 
 
 @dataclass
@@ -131,6 +147,8 @@ class PreprocessConfig:
     clutter_min_timespan_s: float = 30.0
     clutter_max_speed_mps: float = 1.2
     clutter_max_pos_std_m: float = 6.0
+    clutter_uas_exemption_min_frac: float = 0.60
+    clutter_uas_exemption_min_conf: float = 0.50
 
     # Initiation & clutter prior thresholds
     block_init_clutter_prior: float = 0.65
@@ -157,7 +175,7 @@ class PreprocessReport:
 
 
 def _clone_measurement(m: CanonicalMeasurement) -> CanonicalMeasurement:
-    """Copy CanonicalMeasurement while cloning all mutable arrays, lists, and metadata dicts."""
+    """Copy CanonicalMeasurement while cloning mutable arrays, lists, and metadata dicts."""
     c = copy.copy(m)
     c.z = m.z.copy()
     c.sensor_lla = m.sensor_lla.copy()
@@ -167,6 +185,23 @@ def _clone_measurement(m: CanonicalMeasurement) -> CanonicalMeasurement:
     c.preprocess_flags = list(m.preprocess_flags)
     c.metadata = copy.deepcopy(m.metadata) if m.metadata else {}
     return c
+
+
+def _sort_measurements_episode_chronological(events: List[CanonicalMeasurement]) -> None:
+    """Sort chronologically while preserving episode isolation when episode provenance is present."""
+    has_ep = any((ev.scenario_id is not None or ev.iteration_id is not None) for ev in events)
+    if has_ep:
+        events.sort(
+            key=lambda ev: (
+                ev.scenario_id is None,
+                ev.scenario_id or 0,
+                ev.iteration_id is None,
+                ev.iteration_id or 0,
+                ev.timestamp_ns,
+            )
+        )
+    else:
+        events.sort(key=lambda ev: ev.timestamp_ns)
 
 
 def _resolve_geoid_undulation(frame: LocalNEUFrame, cfg: PreprocessConfig) -> Tuple[float, str]:
@@ -298,7 +333,6 @@ def _collect_classification_candidates(
                     _collect_classification_candidates(node[sub_key], parent_conf=eff_conf, depth=depth + 1)
                 )
 
-        # Prefer informative nested subclasses (e.g., Air Vehicle -> Manned Fixed Wing / UAV Rotary Wing)
         valid_subs = [sc for sc in sub_candidates if sc[2] != "unknown" and sc[1] >= 0.15]
         if valid_subs:
             out.extend(valid_subs)
@@ -338,12 +372,10 @@ def _extract_primary_classification(
                 if cands:
                     non_unk = [c for c in cands if c[2] != "unknown"]
                     pool = non_unk if non_unk else cands
-                    # Sort primarily by confidence, breaking ties in favor of deeper subClass specificity
                     pool.sort(key=lambda item: (round(item[1], 4), item[0]), reverse=True)
                     _, best_conf, best_lbl = pool[0]
                     return best_lbl, best_conf
 
-            # Regex fallback for malformed JSON/list strings so confidence still governs over string length
             pair_matches = re.finditer(
                 r"(?:type|class|classification|name)\s*['\"]?\s*[:=]\s*['\"]([^'\"]+)['\"]"
                 r"(?:[^}\]]*?(?:confidence|score)\s*['\"]?\s*[:=]\s*([0-9]*\.?[0-9]+))?",
@@ -363,7 +395,6 @@ def _extract_primary_classification(
         if lbl != "unknown":
             return lbl, None
 
-    # Fallback: check objectInfo / trackInfo metadata for taxonomy labels when classification is absent/unknown
     if metadata:
         for meta_key in ("objectInfo", "trackInfo"):
             val = metadata.get(meta_key)
@@ -393,7 +424,6 @@ def _apply_msl_harmonization_in_place(
     if abs(undulation_m) <= 1e-3:
         return target_adj, sensor_adj
 
-    # 1. Sensor pose datum harmonization (critical for SPHERICAL_3D & slant-range POLAR_2D)
     if _is_msl_datum(meas.sensor_datum) and not _has_flag_prefix(meas.preprocess_flags, "sensor_msl_to_wgs84"):
         if meas.sensor_lla.size == 3 and np.all(np.isfinite(meas.sensor_lla)):
             meas.sensor_lla[2] += undulation_m
@@ -410,7 +440,6 @@ def _apply_msl_harmonization_in_place(
             meas.sensor_datum = "WGS84_E"
             meas.preprocess_flags.append(f"sensor_msl_to_wgs84({undulation_m:+.2f}m)")
 
-    # 2. Target Cartesian altitude datum harmonization
     if _is_msl_datum(meas.datum) and not _has_flag_prefix(meas.preprocess_flags, "msl_to_wgs84"):
         if meas.meas_type in (
             MeasurementType.POS_3D,
@@ -423,6 +452,44 @@ def _apply_msl_harmonization_in_place(
             target_adj = True
 
     return target_adj, sensor_adj
+
+
+def _compute_episode_ground_ref_u_m(
+    events: List[CanonicalMeasurement],
+    frame: LocalNEUFrame,
+) -> Dict[EpisodeKey, float]:
+    """
+    Estimate downward ground-reference vertical offset per episode in scenario-origin NEU.
+    Protects near-ground targets when GT-free extrapolation episodes derive an elevated
+    Tier-3 airborne origin altitude from target coordinates lacking explicit sensor_location_z.
+    """
+    by_ep: Dict[EpisodeKey, List[CanonicalMeasurement]] = defaultdict(list)
+    for m in events:
+        by_ep[(m.scenario_id, m.iteration_id)].append(m)
+
+    refs: Dict[EpisodeKey, float] = {}
+    for ep_k, ep_events in by_ep.items():
+        finite_u: List[float] = []
+        has_explicit_sensor_alt = False
+        for m in ep_events:
+            if (
+                m.sensor_lla.size == 3
+                and np.isfinite(m.sensor_lla[2])
+                and m.sensor_neu.size == 3
+                and np.isfinite(m.sensor_neu[2])
+                and abs(float(m.sensor_neu[2])) <= 10_000.0
+            ):
+                finite_u.append(float(m.sensor_neu[2]))
+                if (m.sensor_datum is not None and str(m.sensor_datum).strip()) or (
+                    abs(float(m.sensor_lla[2]) - float(frame.origin_alt_m)) > 1e-3
+                ):
+                    has_explicit_sensor_alt = True
+
+        if finite_u and (has_explicit_sensor_alt or frame.origin_alt_m <= 250.0):
+            refs[ep_k] = min(0.0, float(np.median(finite_u)))
+        else:
+            refs[ep_k] = min(0.0, -float(frame.origin_alt_m))
+    return refs
 
 
 def _sanitize_noise_fields(meas: CanonicalMeasurement) -> None:
@@ -460,13 +527,16 @@ def _sanitize_noise_fields(meas: CanonicalMeasurement) -> None:
             meas.reported_stds = clean_stds if np.any(np.isfinite(clean_stds)) else None
 
 
-def _check_physical_sanity(meas: CanonicalMeasurement, cfg: PreprocessConfig) -> Optional[str]:
+def _check_physical_sanity(
+    meas: CanonicalMeasurement,
+    cfg: PreprocessConfig,
+    ground_ref_u_m: float = 0.0,
+) -> Optional[str]:
     """Return drop reason string if measurement violates physical sanity bounds, else None."""
     is_lost = bool(meas.state and meas.state.strip().lower() == "lost")
     if is_lost:
         if cfg.drop_lost_state:
             return "state_lost"
-        # Convert retained "lost" rows into non-kinematic track-termination cues
         meas.meas_type = MeasurementType.METADATA_ONLY
         meas.z = np.empty(0, dtype=np.float64)
         meas.R = None
@@ -492,8 +562,6 @@ def _check_physical_sanity(meas: CanonicalMeasurement, cfg: PreprocessConfig) ->
         MeasurementType.BEARING_1D,
     )
 
-    # Sensor pose is strictly required for sensor-relative (polar/spherical/bearing) models;
-    # Cartesian feeds (e.g., cloud UTM or standoff radar) only validate sensor pose if finite.
     if is_sensor_relative:
         if meas.sensor_neu.size != 3 or not np.all(np.isfinite(meas.sensor_neu)):
             return "non_finite_values"
@@ -508,7 +576,7 @@ def _check_physical_sanity(meas: CanonicalMeasurement, cfg: PreprocessConfig) ->
             meas.preprocess_flags.append("corrupted_sensor_pose_cleared")
 
     alt_margin = 0.0 if meas.calibration_applied else cfg.uncalibrated_alt_margin_m
-    min_alt = cfg.min_alt_rel_origin_m - alt_margin
+    min_alt = min(0.0, float(ground_ref_u_m)) + cfg.min_alt_rel_origin_m - alt_margin
     max_alt = cfg.max_alt_rel_origin_m + alt_margin
 
     if mt in (
@@ -549,8 +617,6 @@ def _check_physical_sanity(meas: CanonicalMeasurement, cfg: PreprocessConfig) ->
             if proj_u < min_alt or proj_u > max_alt:
                 return "extreme_altitude"
         else:
-            # POLAR_2D range may be 3D slant range; horizontal projection is an upper bound on ground range
-            # only when target is co-altitude, so reject only if minimum possible ground distance exceeds geofence
             sens_r = float(np.hypot(meas.sensor_neu[0], meas.sensor_neu[1]))
             proj_ground_n = float(meas.sensor_neu[0]) + rng * np.cos(az)
             proj_ground_e = float(meas.sensor_neu[1]) + rng * np.sin(az)
@@ -614,42 +680,67 @@ def _measured_speed(meas: CanonicalMeasurement) -> Optional[float]:
     return None
 
 
-def _radar_voxel(meas: CanonicalMeasurement, cell_size: float, alt_cell_size: float) -> Tuple[int, int, Optional[int]]:
+def _radar_voxel(
+    meas: CanonicalMeasurement,
+    cell_size: float,
+    alt_cell_size: float,
+) -> RadarVoxelKey:
     ix = int(np.floor(meas.z[0] / cell_size))
     iy = int(np.floor(meas.z[1] / cell_size))
     iz = None if meas.meas_type == MeasurementType.POS_2D else int(np.floor(meas.z[2] / alt_cell_size))
-    return ix, iy, iz
+    return meas.scenario_id, meas.iteration_id, ix, iy, iz
+
+
+def _is_high_conf_uas_cluster_item(item: Sequence[Any], min_conf: float) -> bool:
+    """
+    Check whether a radar cluster item carries a high-confidence UAS taxonomic label.
+    Supports both 7-tuples (with optional cls_conf) and legacy 6-tuples.
+    """
+    lbl = item[5]
+    if lbl not in UAS_POSITIVE_LABELS:
+        return False
+    cls_conf = item[6] if len(item) > 6 else None
+    return cls_conf is None or float(cls_conf) >= min_conf
+
+
+def _has_uas_taxonomy_exemption(items: Sequence[Sequence[Any]], cfg: PreprocessConfig) -> bool:
+    """
+    Return True when high-confidence UAS taxonomy dominates a slow/hovering radar cluster
+    (applies uniformly across non-Doppler and Doppler radars so hovering multi-rotors and
+    ground UAS transmitters are not misclassified as static clutter).
+    """
+    if not items:
+        return False
+    fixed_frac = sum(1 for it in items if it[5] in ("fixed object", "land vehicle")) / len(items)
+    uav_frac = sum(
+        1 for it in items if _is_high_conf_uas_cluster_item(it, cfg.clutter_uas_exemption_min_conf)
+    ) / len(items)
+    return uav_frac >= cfg.clutter_uas_exemption_min_frac and fixed_frac < 0.20
 
 
 def _evaluate_radar_cluster_is_static_clutter(
-    items: List[Tuple[int, float, float, float, Optional[float], str]],
+    items: Sequence[Sequence[Any]],
     cfg: PreprocessConfig,
 ) -> bool:
     if len(items) < cfg.clutter_min_hits:
         return False
 
-    ts = [it[0] for it in items]
+    ts = [int(it[0]) for it in items]
     if (max(ts) - min(ts)) * 1e-9 < cfg.clutter_min_timespan_s:
         return False
 
-    ns = np.array([it[1] for it in items], dtype=np.float64)
-    es = np.array([it[2] for it in items], dtype=np.float64)
+    spds = [float(it[4]) for it in items if it[4] is not None]
+    if spds and float(np.median(spds)) > cfg.clutter_max_speed_mps:
+        return False
+
+    if _has_uas_taxonomy_exemption(items, cfg):
+        return False
+
+    ns = np.array([float(it[1]) for it in items], dtype=np.float64)
+    es = np.array([float(it[2]) for it in items], dtype=np.float64)
     pos_std = float(np.hypot(np.std(ns), np.std(es)))
 
-    spds = [it[4] for it in items if it[4] is not None]
-    med_spd = float(np.median(spds)) if spds else 0.0
-
     fixed_frac = sum(1 for it in items if it[5] in ("fixed object", "land vehicle")) / len(items)
-    uav_frac = sum(1 for it in items if it[5] in UAS_POSITIVE_LABELS) / len(items)
-
-    # Moving traffic (e.g., Land Vehicles on a road with med_spd > threshold) is NOT static clutter
-    if med_spd > cfg.clutter_max_speed_mps:
-        return False
-
-    # Protect hovering UAVs on velocity-less radars when the radar itself consistently classifies as UAS
-    if not spds and uav_frac >= 0.60 and fixed_frac < 0.20:
-        return False
-
     max_std = cfg.clutter_max_pos_std_m * (1.5 if fixed_frac >= 0.50 else 1.0)
     return pos_std <= max_std
 
@@ -657,32 +748,26 @@ def _evaluate_radar_cluster_is_static_clutter(
 def _build_static_clutter_voxels(
     events: List[CanonicalMeasurement],
     cfg: PreprocessConfig,
-) -> Set[Tuple[int, int, Optional[int]]]:
+) -> Set[RadarVoxelKey]:
     """
-    Identify recurring stationary 3D radar clutter voxels (ix, iy, iz) in scenario-origin NEU.
-    - Uses 3D altitude binning so ground clutter never masks overhead airborne UAVs.
-    - Projects Cartesian, SPHERICAL_3D (EO/IR), and POLAR_2D (EO/IR, Acoustic, RF) non-clutter
-      detections for multi-hit neighborhood whitelisting.
-    - Checks adjacent voxel neighborhoods so stationary reflectors straddling a cell boundary
-      do not evade clutter_min_hits.
+    Identify recurring stationary 3D radar clutter voxels (scen_id, iter_id, ix, iy, iz)
+    isolated per episode in scenario-origin NEU. Only radar hits with speed <= clutter_max_speed_mps
+    (or unmeasured speed on position-only radars) accumulate into candidate static voxels.
     """
     cell_size = cfg.clutter_cell_size_m
     alt_size = cfg.clutter_alt_cell_size_m
 
-    radar_bins: Dict[Tuple[int, int, Optional[int]], List[Tuple[int, float, float, float, Optional[float], str]]] = (
-        defaultdict(list)
-    )
-    whitelist_3d_counts: Counter[Tuple[int, int, int]] = Counter()
-    whitelist_2d_counts: Counter[Tuple[int, int]] = Counter()
+    radar_bins: Dict[RadarVoxelKey, List[RadarClusterItem]] = defaultdict(list)
+    whitelist_3d_counts: Counter[Tuple[Optional[int], Optional[int], int, int, int]] = Counter()
+    whitelist_2d_counts: Counter[Tuple[Optional[int], Optional[int], int, int]] = Counter()
 
     for m in events:
         if m.is_quarantined:
             continue
         mod = m.modality.upper()
-        primary_lbl, _ = _extract_primary_classification(m.raw_classification, m.metadata)
+        primary_lbl, cls_conf = _extract_primary_classification(m.raw_classification, m.metadata)
 
         if any(k in mod for k in ("CYBER", "UTM", "CAMERA", "EO/IR", "PASSIVE-RF", "ACOUSTIC")) and "RADAR" not in mod:
-            # Exclude explicit non-UAS clutter / home station tags from whitelisting radar clutter
             if primary_lbl in NO_INIT_LABELS or primary_lbl == "home":
                 continue
             proj = _project_for_whitelist(m)
@@ -691,60 +776,60 @@ def _build_static_clutter_voxels(
             pn, pe, pu = proj
             ix = int(np.floor(pn / cell_size))
             iy = int(np.floor(pe / cell_size))
+            s_id, i_id = m.scenario_id, m.iteration_id
             if pu is not None:
                 iz = int(np.floor(pu / alt_size))
                 for dx in (-1, 0, 1):
                     for dy in (-1, 0, 1):
                         for dz in (-1, 0, 1):
-                            whitelist_3d_counts[(ix + dx, iy + dy, iz + dz)] += 1
+                            whitelist_3d_counts[(s_id, i_id, ix + dx, iy + dy, iz + dz)] += 1
             else:
                 for dx in (-1, 0, 1):
                     for dy in (-1, 0, 1):
-                        whitelist_2d_counts[(ix + dx, iy + dy)] += 1
+                        whitelist_2d_counts[(s_id, i_id, ix + dx, iy + dy)] += 1
             continue
 
-        if "RADAR" in mod and m.meas_type in (
-            MeasurementType.POS_3D,
-            MeasurementType.POS_3D_VEL_3D,
-            MeasurementType.POS_3D_VEL_2D,
-            MeasurementType.POS_2D,
-        ):
+        if "RADAR" in mod and m.meas_type in _RADAR_SPATIAL_MEAS_TYPES:
+            spd = _measured_speed(m)
+            if spd is not None and spd > cfg.clutter_max_speed_mps:
+                continue
             vox = _radar_voxel(m, cell_size, alt_size)
             u_val = 0.0 if m.meas_type == MeasurementType.POS_2D else float(m.z[2])
-            radar_bins[vox].append((m.timestamp_ns, float(m.z[0]), float(m.z[1]), u_val, _measured_speed(m), primary_lbl))
+            radar_bins[vox].append(
+                (m.timestamp_ns, float(m.z[0]), float(m.z[1]), u_val, spd, primary_lbl, cls_conf)
+            )
 
     min_wl = max(1, cfg.clutter_whitelist_min_hits)
 
-    def is_whitelisted(vox: Tuple[int, int, Optional[int]]) -> bool:
-        ix, iy, iz = vox
-        if whitelist_2d_counts[(ix, iy)] >= min_wl:
+    def is_whitelisted(vox: RadarVoxelKey) -> bool:
+        s_id, i_id, ix, iy, iz = vox
+        if whitelist_2d_counts[(s_id, i_id, ix, iy)] >= min_wl:
             return True
-        if iz is not None and whitelist_3d_counts[(ix, iy, iz)] >= min_wl:
+        if iz is not None and whitelist_3d_counts[(s_id, i_id, ix, iy, iz)] >= min_wl:
             return True
         return False
 
-    clutter_voxels: Set[Tuple[int, int, Optional[int]]] = set()
+    clutter_voxels: Set[RadarVoxelKey] = set()
     for vox, items in radar_bins.items():
-        if is_whitelisted(vox):
+        if is_whitelisted(vox) or _has_uas_taxonomy_exemption(items, cfg):
             continue
         if _evaluate_radar_cluster_is_static_clutter(items, cfg):
             clutter_voxels.add(vox)
             continue
 
-        # Boundary-split check: if a stationary reflector straddles a grid line, evaluate the
-        # local 3x3(x3) radar neighborhood around non-empty voxels with >= 4 hits
+        # Boundary-split check strictly within the same (scenario_id, iteration_id) episode
         if len(items) >= max(4, cfg.clutter_min_hits // 4):
-            ix, iy, iz = vox
-            merged: List[Tuple[int, float, float, float, Optional[float], str]] = []
+            s_id, i_id, ix, iy, iz = vox
+            merged: List[RadarClusterItem] = []
             for dx in (-1, 0, 1):
                 for dy in (-1, 0, 1):
                     if iz is None:
-                        nb = (ix + dx, iy + dy, None)
+                        nb: RadarVoxelKey = (s_id, i_id, ix + dx, iy + dy, None)
                         if nb in radar_bins and not is_whitelisted(nb):
                             merged.extend(radar_bins[nb])
                     else:
                         for dz in (-1, 0, 1):
-                            nb = (ix + dx, iy + dy, iz + dz)
+                            nb = (s_id, i_id, ix + dx, iy + dy, iz + dz)
                             if nb in radar_bins and not is_whitelisted(nb):
                                 merged.extend(radar_bins[nb])
             if _evaluate_radar_cluster_is_static_clutter(merged, cfg):
@@ -758,7 +843,11 @@ def _score_clutter_and_initiation(
     in_static_clutter_cell: bool,
     cfg: PreprocessConfig,
 ) -> Tuple[float, bool]:
-    """Compute per-detection P(clutter) in [0.01, 0.99] and track-initiation eligibility."""
+    """
+    Compute per-detection P(clutter) in [0.01, 0.99] and track-initiation eligibility.
+    Guarantees monotonic prior scaling with classification confidence (increasing for clutter
+    labels with base_p > 0.45, decreasing for UAS/unknown labels with base_p < 0.45).
+    """
     meas.preprocess_flags = [f for f in meas.preprocess_flags if f not in _PASS_B_MANAGED_FLAGS]
 
     primary_lbl, cls_conf = _extract_primary_classification(meas.raw_classification, meas.metadata)
@@ -766,30 +855,25 @@ def _score_clutter_and_initiation(
 
     base_p = BASE_CLUTTER_PRIOR_BY_LABEL.get(primary_lbl, BASE_CLUTTER_PRIOR_BY_LABEL["unknown"])
 
-    # Modality trust adjustment applies only to UAS-compatible / unknown labels (never overrides
-    # explicit non-UAS labels like 'Manned Fixed Wing' or 'Fixed Object')
     if _is_primary_cyber_or_utm(meas) and primary_lbl in CYBER_UTM_TRUSTED_LABELS:
         base_p = min(base_p, 0.08)
     elif any(k in mod for k in ("CAMERA", "EO/IR")) and "RADAR" not in mod and primary_lbl in CYBER_UTM_TRUSTED_LABELS:
         base_p *= 0.75
 
-    # 1. Taxonomic confidence adjustment: lower class confidence pulls UAS priors toward neutral uncertainty
-    #    without lowering high-clutter priors below their non-UAS floor.
     if cls_conf is not None:
-        c_cls = float(np.clip(cls_conf, 0.05, 0.99))
-        neutral_p = max(base_p, 0.50) if base_p >= 0.50 else 0.45
-        base_p = c_cls * base_p + (1.0 - c_cls) * neutral_p
+        c_cls = float(np.clip(cls_conf, 0.0, 1.0))
+        base_p = c_cls * base_p + (1.0 - c_cls) * _NEUTRAL_CLUTTER_PRIOR
 
-    # 2. Physical detection SNR confidence adjustment: lower detectionConfidence monotonically INCREASES
-    #    clutter probability toward 0.80 and never lowers high-clutter priors (e.g., Bird / Fixed Object).
     det_conf = _normalize_confidence(meas.detection_confidence)
     if det_conf is not None:
-        c_det = float(np.clip(det_conf, 0.05, 0.99))
+        c_det = float(np.clip(det_conf, 0.0, 1.0))
         if base_p < 0.80:
             base_p = base_p + (1.0 - c_det) * (0.80 - base_p)
 
     if in_static_clutter_cell:
-        base_p = max(base_p, 0.85)
+        # Noisy-OR combination with 0.85 static voxel clutter floor: enforces >= 0.85
+        # while preserving strict confidence/taxonomy monotonicity inside clutter cells.
+        base_p = 0.85 + 0.15 * base_p
         meas.preprocess_flags.append("static_clutter_cell")
 
     is_home = primary_lbl == "home"
@@ -799,7 +883,11 @@ def _score_clutter_and_initiation(
     clutter_p = float(np.clip(base_p, 0.01, 0.99))
 
     can_init = True
-    if meas.meas_type == MeasurementType.METADATA_ONLY or meas.z.size == 0:
+    if (
+        meas.meas_type == MeasurementType.METADATA_ONLY
+        or meas.z.size == 0
+        or "state_lost_cue" in meas.preprocess_flags
+    ):
         can_init = False
     if meas.is_quarantined:
         can_init = False
@@ -831,24 +919,27 @@ def sanitize_and_harmonize(
     dropped: Counter[str] = Counter()
 
     if cfg.apply_msl_to_wgs84:
-        undulation_m, und_src = _resolve_geoid_undulation(frame, cast(PreprocessConfig, cfg))
+        undulation_m, und_src = _resolve_geoid_undulation(frame, cfg)
     else:
         undulation_m, und_src = 0.0, "disabled"
 
     report.geoid_undulation_used_m = round(undulation_m, 4)
     report.geoid_resolution_source = und_src
 
-    sanitized: List[CanonicalMeasurement] = []
+    cloned_with_adj: List[Tuple[CanonicalMeasurement, bool, bool]] = []
     for orig in measurements:
         m = _clone_measurement(orig)
-
-        # Harmonize MSL datums BEFORE altitude & projection sanity checks so valid low-altitude
-        # targets are not prematurely rejected due to unapplied geoid offsets.
         t_adj, s_adj = False, False
         if cfg.apply_msl_to_wgs84:
             t_adj, s_adj = _apply_msl_harmonization_in_place(m, frame, undulation_m)
+        cloned_with_adj.append((m, t_adj, s_adj))
 
-        reason = _check_physical_sanity(m, cast(PreprocessConfig, cfg))
+    ground_refs = _compute_episode_ground_ref_u_m([item[0] for item in cloned_with_adj], frame)
+
+    sanitized: List[CanonicalMeasurement] = []
+    for m, t_adj, s_adj in cloned_with_adj:
+        g_ref = ground_refs.get((m.scenario_id, m.iteration_id), 0.0)
+        reason = _check_physical_sanity(m, cfg, ground_ref_u_m=g_ref)
         if reason is not None:
             dropped[reason] += 1
             continue
@@ -860,7 +951,7 @@ def sanitize_and_harmonize(
 
         sanitized.append(m)
 
-    sanitized.sort(key=lambda ev: ev.timestamp_ns)
+    _sort_measurements_episode_chronological(sanitized)
     report.output_events = len(sanitized)
     report.dropped_counts = dict(dropped)
     return sanitized, report
@@ -878,14 +969,13 @@ def score_and_mask_clutter(
     cfg = cfg or PreprocessConfig()
     rep = report or PreprocessReport(input_events=len(measurements), output_events=len(measurements))
 
-    clutter_voxels: Set[Tuple[int, int, Optional[int]]] = set()
+    clutter_voxels: Set[RadarVoxelKey] = set()
     if cfg.enable_static_clutter_map:
-        clutter_voxels = _build_static_clutter_voxels(measurements, cast(PreprocessConfig, cfg))
+        clutter_voxels = _build_static_clutter_voxels(measurements, cfg)
         rep.static_clutter_cells = len(clutter_voxels)
 
     cell_size = cfg.clutter_cell_size_m
     alt_size = cfg.clutter_alt_cell_size_m
-    fast_mover_override_mps = max(cfg.clutter_max_speed_mps * 2.5, 3.0)
 
     rep.static_clutter_flagged_events = 0
     rep.home_flagged_events = 0
@@ -893,20 +983,14 @@ def score_and_mask_clutter(
 
     for m in measurements:
         in_clutter = False
-        if clutter_voxels and "RADAR" in m.modality.upper() and m.meas_type in (
-            MeasurementType.POS_3D,
-            MeasurementType.POS_3D_VEL_3D,
-            MeasurementType.POS_3D_VEL_2D,
-            MeasurementType.POS_2D,
-        ):
+        if clutter_voxels and "RADAR" in m.modality.upper() and m.meas_type in _RADAR_SPATIAL_MEAS_TYPES:
             vox = _radar_voxel(m, cell_size, alt_size)
             if vox in clutter_voxels:
                 spd = _measured_speed(m)
-                # Do not mask an unmistakably fast-moving airborne return passing through a clutter voxel
-                if spd is None or spd <= fast_mover_override_mps:
+                if spd is None or spd <= cfg.clutter_max_speed_mps:
                     in_clutter = True
 
-        clutter_p, can_init = _score_clutter_and_initiation(m, in_clutter, cast(PreprocessConfig, cfg))
+        clutter_p, can_init = _score_clutter_and_initiation(m, in_clutter, cfg)
         m.clutter_prior = clutter_p
         m.can_initiate = can_init
 
@@ -917,7 +1001,7 @@ def score_and_mask_clutter(
         if not can_init:
             rep.blocked_init_events += 1
 
-    measurements.sort(key=lambda ev: ev.timestamp_ns)
+    _sort_measurements_episode_chronological(measurements)
     rep.output_events = len(measurements)
     return measurements, rep
 

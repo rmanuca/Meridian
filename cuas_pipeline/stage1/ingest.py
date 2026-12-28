@@ -1,30 +1,31 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from decimal import Decimal, InvalidOperation
 import io
+from pathlib import Path, PurePosixPath
+import random
 import re
+from typing import Any, Dict, Iterator, List, Literal, Optional, Sequence, Set, Tuple, cast
+import warnings
 import zipfile
-from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Tuple, cast
 import numpy as np
 import pandas as pd
 
 from .geo import LocalNEUFrame, enu_vel_to_neu_vel, meters_per_degree, wrap_angle_rad
-from .models import CanonicalMeasurement, GroundTruthTrack, MeasurementType, SensorFileMeta
-
-DOCUMENTED_SENSORS = {
-    "IUKL", "UXYJ", "EGOI", "NYTF", "EUIG",                  # Radar
-    "ILYS", "MMJJ", "ORFH", "SMFS", "IKJX", "OEPS", "GTYT",  # Passive RF
-    "WCFX", "NJQL", "FGIX",                                   # EO/IR
-    "EMXGA",                                                  # Acoustic
-    "CEQX", "STUG",                                           # Cyber
-    "VKYY", "QTVS",                                           # UTM / Other
-}
-
-SENSOR_ID_ALIASES = {
-    "WVFX": "WCFX",
-    "EMXG": "EMXGA",
-}
+from .models import (
+    DOCUMENTED_SENSORS,
+    SENSOR_ID_ALIASES,
+    CanonicalMeasurement,
+    DatasetSplit,
+    EpisodeDescriptor,
+    FriendlyUASPriors,
+    GroundTruthTrack,
+    IngestedEpisode,
+    IngestionMode,
+    MeasurementType,
+    SensorFileMeta,
+)
 
 SENSOR_FILENAME_RE = re.compile(
     r"^(?P<team>[^_]+)_(?P<id>[A-Za-z0-9]+)_(?P<type>.+)_(?P<date>\d{6})_(?P<start>\d{4})_(?P<end>\d{4})\.csv$",
@@ -36,6 +37,22 @@ DRONETAG_FILENAME_RE = re.compile(
     re.IGNORECASE,
 )
 
+SCENARIO_DIR_RE = re.compile(r"^Scenario[\s_-]*(?P<scenario>\d+)$", re.IGNORECASE)
+ITERATION_DIR_RE = re.compile(r"^Iteration[\s_-]*(?P<iteration>\d+)$", re.IGNORECASE)
+LEGACY_EPISODE_STEM_RE = re.compile(
+    r"scenario[\s_-]*(?P<scenario>\d+)[\s_-]*iteration[\s_-]*(?P<iteration>\d+)",
+    re.IGNORECASE,
+)
+EPISODE_TOKEN_RE = re.compile(
+    r"^(?:s(?:cenario)?[\s_/-]*)?(?P<scenario>\d+)[\s_/-]+(?:i(?:ter(?:ation)?)?[\s_/-]*)?(?P<iteration>\d+)$",
+    re.IGNORECASE,
+)
+
+SENSOR_SUBDIR_NAMES = frozenset({"sensordata", "sensor_data"})
+GROUND_TRUTH_SUBDIR_NAMES = frozenset({"groundtruthdata", "ground_truth_data"})
+RESULT_TEMPLATE_SUBDIR_NAMES = frozenset({"resulttemplate", "result_template"})
+FRIEND_DRONE_SUBDIR_NAMES = frozenset({"frienddronelist", "friend_drone_list"})
+
 _EMPTY_ASSOC_TOKENS = frozenset({"", "[]", "{}", "none", "null", "nan", "false", "0", "0.0"})
 
 
@@ -43,34 +60,880 @@ def _is_ground_truth_member(rel_parent_str: str, basename: str) -> bool:
     return "groundtruth" in rel_parent_str.lower() or basename.lower().startswith("dronetag_")
 
 
-def iter_csv_sources(input_path: str | Path) -> Iterator[Tuple[str, str, pd.DataFrame]]:
+def _is_ignored_path_parts(parts: Sequence[str], basename: str) -> bool:
+    if "__MACOSX" in parts or basename.startswith("._") or basename.startswith("~$"):
+        return True
+    if any(p.startswith("._") or p.lower().endswith(".zip") for p in parts[:-1]):
+        return True
+    return basename.lower().endswith(".zip")
+
+
+def _select_preferred_template(
+    candidates: Sequence[str],
+    scenario_id: int,
+    iteration_id: int,
+) -> Optional[str]:
+    if not candidates:
+        return None
+    expected_name = f"scenario_{scenario_id}_iteration_{iteration_id}.xlsx"
+    for member in sorted(candidates):
+        if PurePosixPath(member.replace("\\", "/")).name.lower() == expected_name:
+            return member
+    return sorted(candidates)[0]
+
+
+def _find_episode_subdirs(
+    iter_dir: Path,
+) -> Tuple[Optional[Path], Optional[Path], Optional[Path], Optional[Path]]:
+    sensor_dir: Optional[Path] = None
+    gt_dir: Optional[Path] = None
+    tpl_dir: Optional[Path] = None
+    friend_dir: Optional[Path] = None
+    for child in sorted(iter_dir.iterdir()):
+        if not child.is_dir() or child.name.startswith(".") or child.name == "__MACOSX":
+            continue
+        low = child.name.lower()
+        if low in SENSOR_SUBDIR_NAMES:
+            sensor_dir = child
+        elif low in GROUND_TRUTH_SUBDIR_NAMES:
+            gt_dir = child
+        elif low in RESULT_TEMPLATE_SUBDIR_NAMES:
+            tpl_dir = child
+        elif low in FRIEND_DRONE_SUBDIR_NAMES:
+            friend_dir = child
+    return sensor_dir, gt_dir, tpl_dir, friend_dir
+
+
+def _collect_dir_files_rel(
+    target_dir: Path,
+    root_dir: Path,
+    suffixes: Tuple[str, ...],
+) -> Tuple[str, ...]:
+    members: List[str] = []
+    allowed = tuple(s.lower() for s in suffixes)
+    for file_path in sorted(target_dir.rglob("*")):
+        if not file_path.is_file():
+            continue
+        if not file_path.name.lower().endswith(allowed):
+            continue
+        rel_parts = file_path.relative_to(root_dir).parts
+        if _is_ignored_path_parts(rel_parts, file_path.name):
+            continue
+        members.append(file_path.relative_to(root_dir).as_posix())
+    return tuple(members)
+
+
+def _find_scenario_dirs_recursive(curr_dir: Path) -> List[Tuple[int, Path]]:
+    found: List[Tuple[int, Path]] = []
+    for child in sorted(curr_dir.iterdir()):
+        if not child.is_dir() or child.name.startswith(".") or child.name == "__MACOSX":
+            continue
+        sm = SCENARIO_DIR_RE.match(child.name)
+        if sm:
+            found.append((int(sm.group("scenario")), child))
+        else:
+            found.extend(_find_scenario_dirs_recursive(child))
+    return found
+
+
+def _discover_episodes_in_dir(root_dir: Path) -> List[EpisodeDescriptor]:
+    candidate_iters: List[Tuple[int, int, Path]] = []
+
+    iter_self = ITERATION_DIR_RE.match(root_dir.name)
+    scen_parent = SCENARIO_DIR_RE.match(root_dir.parent.name) if root_dir.parent != root_dir else None
+    if iter_self and scen_parent:
+        candidate_iters.append(
+            (int(scen_parent.group("scenario")), int(iter_self.group("iteration")), root_dir)
+        )
+    else:
+        scen_self = SCENARIO_DIR_RE.match(root_dir.name)
+        if scen_self:
+            scenario_dirs = [(int(scen_self.group("scenario")), root_dir)]
+        else:
+            scenario_dirs = _find_scenario_dirs_recursive(root_dir)
+
+        for s_id, s_dir in scenario_dirs:
+            for child in sorted(s_dir.iterdir()):
+                if not child.is_dir() or child.name.startswith(".") or child.name == "__MACOSX":
+                    continue
+                im = ITERATION_DIR_RE.match(child.name)
+                if im:
+                    candidate_iters.append((s_id, int(im.group("iteration")), child))
+
+    if not candidate_iters:
+        return []
+
+    seen_keys: Dict[Tuple[int, int], Path] = {}
+    descriptors: List[EpisodeDescriptor] = []
+
+    for s_id, i_id, iter_dir in candidate_iters:
+        key = (s_id, i_id)
+        if key in seen_keys:
+            raise ValueError(
+                f"Duplicate episode folders for Scenario {s_id}/Iteration {i_id}: "
+                f"'{seen_keys[key]}' and '{iter_dir}'"
+            )
+        seen_keys[key] = iter_dir
+
+        sensor_dir, gt_dir, tpl_dir, friend_dir = _find_episode_subdirs(iter_dir)
+        if sensor_dir is None:
+            raise FileNotFoundError(
+                f"Episode Scenario {s_id}/Iteration {i_id} is missing required 'SensorData' folder: {iter_dir}"
+            )
+
+        sensor_members = _collect_dir_files_rel(sensor_dir, root_dir, (".csv",))
+        if not sensor_members:
+            raise ValueError(
+                f"Episode Scenario {s_id}/Iteration {i_id} has no CSV files inside 'SensorData': {sensor_dir}"
+            )
+
+        gt_members = _collect_dir_files_rel(gt_dir, root_dir, (".csv",)) if gt_dir is not None else ()
+        tpl_candidates = _collect_dir_files_rel(tpl_dir, root_dir, (".xlsx",)) if tpl_dir is not None else ()
+        friend_members = (
+            _collect_dir_files_rel(friend_dir, root_dir, (".xlsx", ".csv")) if friend_dir is not None else ()
+        )
+        ep_rel = "." if iter_dir == root_dir else iter_dir.relative_to(root_dir).as_posix()
+
+        descriptors.append(
+            EpisodeDescriptor(
+                scenario_id=s_id,
+                iteration_id=i_id,
+                root_path=root_dir,
+                is_zip=False,
+                episode_rel_dir=ep_rel,
+                sensor_members=sensor_members,
+                ground_truth_members=gt_members,
+                template_member=_select_preferred_template(tpl_candidates, s_id, i_id),
+                friend_drone_list_members=friend_members,
+            )
+        )
+
+    descriptors.sort(key=lambda d: (d.scenario_id, d.iteration_id))
+    return descriptors
+
+
+def _discover_episodes_in_zip(zip_path: Path) -> List[EpisodeDescriptor]:
+    episode_prefixes: Dict[Tuple[int, int], str] = {}
+    sensor_map: Dict[Tuple[int, int], List[str]] = {}
+    gt_map: Dict[Tuple[int, int], List[str]] = {}
+    tpl_map: Dict[Tuple[int, int], List[str]] = {}
+    friend_map: Dict[Tuple[int, int], List[str]] = {}
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for raw_member in sorted(zf.namelist()):
+            norm = raw_member.replace("\\", "/").strip("/")
+            if not norm:
+                continue
+            parts = PurePosixPath(norm).parts
+            is_dir_entry = raw_member.endswith("/")
+            basename = "" if is_dir_entry else parts[-1]
+            if _is_ignored_path_parts(parts, basename):
+                continue
+
+            for idx in range(len(parts) - 1):
+                sm = SCENARIO_DIR_RE.match(parts[idx])
+                im = ITERATION_DIR_RE.match(parts[idx + 1])
+                if not (sm and im):
+                    continue
+
+                key = (int(sm.group("scenario")), int(im.group("iteration")))
+                prefix = "/".join(parts[: idx + 2])
+                prev_prefix = episode_prefixes.get(key)
+                if prev_prefix is not None and prev_prefix.lower() != prefix.lower():
+                    raise ValueError(
+                        f"Duplicate episode paths in {zip_path} for Scenario {key[0]}/Iteration {key[1]}: "
+                        f"'{prev_prefix}' and '{prefix}'"
+                    )
+                episode_prefixes[key] = prefix
+
+                if not is_dir_entry and len(parts) >= idx + 4:
+                    subdir_low = parts[idx + 2].lower()
+                    file_low = parts[-1].lower()
+                    if subdir_low in SENSOR_SUBDIR_NAMES and file_low.endswith(".csv"):
+                        sensor_map.setdefault(key, []).append(raw_member)
+                    elif subdir_low in GROUND_TRUTH_SUBDIR_NAMES and file_low.endswith(".csv"):
+                        gt_map.setdefault(key, []).append(raw_member)
+                    elif subdir_low in RESULT_TEMPLATE_SUBDIR_NAMES and file_low.endswith(".xlsx"):
+                        tpl_map.setdefault(key, []).append(raw_member)
+                    elif subdir_low in FRIEND_DRONE_SUBDIR_NAMES and file_low.endswith((".xlsx", ".csv")):
+                        friend_map.setdefault(key, []).append(raw_member)
+                break
+
+    if not episode_prefixes:
+        return []
+
+    descriptors: List[EpisodeDescriptor] = []
+    for key in sorted(episode_prefixes.keys()):
+        s_id, i_id = key
+        s_members = tuple(sorted(sensor_map.get(key, [])))
+        if not s_members:
+            raise FileNotFoundError(
+                f"Episode Scenario {s_id}/Iteration {i_id} in '{zip_path}' is missing sensor CSV files "
+                f"under '{episode_prefixes[key]}/SensorData/'."
+            )
+        gt_members = tuple(sorted(gt_map.get(key, [])))
+        tpl_member = _select_preferred_template(tpl_map.get(key, []), s_id, i_id)
+        friend_members = tuple(sorted(friend_map.get(key, [])))
+        descriptors.append(
+            EpisodeDescriptor(
+                scenario_id=s_id,
+                iteration_id=i_id,
+                root_path=zip_path,
+                is_zip=True,
+                episode_rel_dir=episode_prefixes[key],
+                sensor_members=s_members,
+                ground_truth_members=gt_members,
+                template_member=tpl_member,
+                friend_drone_list_members=friend_members,
+            )
+        )
+
+    return descriptors
+
+
+def _build_single_episode_fallback(path: Path) -> EpisodeDescriptor:
+    m = LEGACY_EPISODE_STEM_RE.search(path.stem)
+    s_id = int(m.group("scenario")) if m else 1
+    i_id = int(m.group("iteration")) if m else 1
+
+    sensor_members: List[str] = []
+    gt_members: List[str] = []
+    tpl_candidates: List[str] = []
+    friend_members: List[str] = []
+
+    if path.is_file() and path.suffix.lower() == ".zip":
+        with zipfile.ZipFile(path, "r") as zf:
+            for raw_member in sorted(zf.namelist()):
+                if raw_member.endswith("/"):
+                    continue
+                parts = PurePosixPath(raw_member.replace("\\", "/")).parts
+                basename = parts[-1]
+                if _is_ignored_path_parts(parts, basename):
+                    continue
+                file_low = basename.lower()
+                rel_parent = "/".join(parts[:-1])
+                lower_parts = {p.lower() for p in parts[:-1]}
+                if lower_parts & RESULT_TEMPLATE_SUBDIR_NAMES and file_low.endswith(".xlsx"):
+                    tpl_candidates.append(raw_member)
+                elif lower_parts & FRIEND_DRONE_SUBDIR_NAMES and file_low.endswith((".xlsx", ".csv")):
+                    friend_members.append(raw_member)
+                elif file_low.endswith(".csv"):
+                    if lower_parts & SENSOR_SUBDIR_NAMES:
+                        sensor_members.append(raw_member)
+                    elif lower_parts & GROUND_TRUTH_SUBDIR_NAMES or _is_ground_truth_member(rel_parent, basename):
+                        gt_members.append(raw_member)
+                    else:
+                        sensor_members.append(raw_member)
+        is_zip = True
+    else:
+        sensor_dir, gt_dir, tpl_dir, friend_dir = _find_episode_subdirs(path)
+        if sensor_dir is not None:
+            sensor_members.extend(_collect_dir_files_rel(sensor_dir, path, (".csv",)))
+            if gt_dir is not None:
+                gt_members.extend(_collect_dir_files_rel(gt_dir, path, (".csv",)))
+            if tpl_dir is not None:
+                tpl_candidates.extend(_collect_dir_files_rel(tpl_dir, path, (".xlsx",)))
+            if friend_dir is not None:
+                friend_members.extend(_collect_dir_files_rel(friend_dir, path, (".xlsx", ".csv")))
+        else:
+            for csv_path in sorted(path.rglob("*.csv")):
+                rel_parts = csv_path.relative_to(path).parts
+                if _is_ignored_path_parts(rel_parts, csv_path.name):
+                    continue
+                rel_posix = csv_path.relative_to(path).as_posix()
+                rel_parent = str(csv_path.relative_to(path).parent)
+                if _is_ground_truth_member(rel_parent, csv_path.name):
+                    gt_members.append(rel_posix)
+                else:
+                    sensor_members.append(rel_posix)
+        is_zip = False
+
+    if not sensor_members:
+        raise ValueError(f"No sensor CSV files found in single-episode input: {path}")
+
+    return EpisodeDescriptor(
+        scenario_id=s_id,
+        iteration_id=i_id,
+        root_path=path,
+        is_zip=is_zip,
+        episode_rel_dir=".",
+        sensor_members=tuple(sensor_members),
+        ground_truth_members=tuple(gt_members),
+        template_member=_select_preferred_template(tpl_candidates, s_id, i_id),
+        friend_drone_list_members=tuple(friend_members),
+    )
+
+
+def discover_episodes(
+    input_path: str | Path,
+    *,
+    allow_single_episode_fallback: bool = False,
+) -> List[EpisodeDescriptor]:
     """
-    Yield (category, basename, DataFrame) for every CSV inside a .zip archive or folder.
-    category is 'ground_truth' or 'sensor'.
+    Discover episodes organized under 'Scenario <N>/Iteration <M>' folders (or inside a .zip archive),
+    skipping nested .zip archives and OS artifacts, and attaching ResultTemplate/ & FriendDroneList/.
     """
     path = Path(input_path)
     if path.is_file() and path.suffix.lower() == ".zip":
+        episodes = _discover_episodes_in_zip(path)
+    elif path.is_dir():
+        episodes = _discover_episodes_in_dir(path)
+    else:
+        raise FileNotFoundError(f"Input path must be a .zip file or directory: {path}")
+
+    if episodes:
+        return episodes
+
+    if allow_single_episode_fallback:
+        return [_build_single_episode_fallback(path)]
+
+    raise ValueError(
+        f"No 'Scenario <N>/Iteration <M>' episode folders found under '{path}'. "
+        f"Expected '<root>/Scenario <N>/Iteration <M>/SensorData' (and optional 'GroundTruthData')."
+    )
+
+
+def _normalize_episode_id_token(token: str) -> str:
+    clean = token.strip()
+    m = LEGACY_EPISODE_STEM_RE.search(clean)
+    if m:
+        return f"scenario_{int(m.group('scenario'))}_iteration_{int(m.group('iteration'))}"
+    m2 = EPISODE_TOKEN_RE.match(clean)
+    if m2:
+        return f"scenario_{int(m2.group('scenario'))}_iteration_{int(m2.group('iteration'))}"
+    return clean.lower()
+
+
+def split_labeled_episodes(
+    descriptors: Sequence[EpisodeDescriptor],
+    *,
+    val_ratio: float = 0.25,
+    val_episodes: Optional[Sequence[str] | str] = None,
+    seed: int = 42,
+) -> DatasetSplit:
+    """
+    Partition labeled episodes disjointly by atomic (scenario_id, iteration_id) pairs into
+    train_descriptors and val_descriptors while placing unlabeled episodes in ignored_descriptors.
+    """
+    if val_ratio < 0.0 or val_ratio >= 1.0:
+        raise ValueError(f"val_ratio must lie in [0.0, 1.0), got {val_ratio!r}.")
+
+    ordered = sorted(descriptors, key=lambda d: (d.scenario_id, d.iteration_id))
+    labeled = [d for d in ordered if d.has_ground_truth]
+    unlabeled = [d for d in ordered if not d.has_ground_truth]
+
+    if not labeled:
+        raise ValueError("No labeled episodes (has_ground_truth == True) available for training/validation.")
+
+    explicit_tokens: List[str] = []
+    if isinstance(val_episodes, str):
+        explicit_tokens = [tok.strip() for tok in val_episodes.split(",") if tok.strip()]
+    elif val_episodes is not None:
+        for item in val_episodes:
+            for tok in str(item).split(","):
+                if tok.strip():
+                    explicit_tokens.append(tok.strip())
+
+    if explicit_tokens:
+        req_ids = {_normalize_episode_id_token(t) for t in explicit_tokens}
+        labeled_by_id = {d.episode_id: d for d in labeled}
+        unlabeled_ids = {d.episode_id for d in unlabeled}
+
+        overlap_unlabeled = sorted(req_ids & unlabeled_ids)
+        if overlap_unlabeled:
+            raise ValueError(
+                f"Unlabeled episode(s) {overlap_unlabeled} cannot be selected as validation episodes."
+            )
+        unknown = sorted(req_ids - set(labeled_by_id.keys()))
+        if unknown:
+            raise ValueError(
+                f"Requested val_episodes {unknown} not found among labeled episodes {sorted(labeled_by_id.keys())}."
+            )
+
+        val_descs = [d for d in labeled if d.episode_id in req_ids]
+        train_descs = [d for d in labeled if d.episode_id not in req_ids]
+        if not train_descs:
+            raise ValueError("At least one labeled episode must remain in train_descriptors.")
+    elif len(labeled) < 2 or val_ratio <= 0.0:
+        train_descs = list(labeled)
+        val_descs = []
+    else:
+        n_val = min(len(labeled) - 1, max(1, int(round(val_ratio * len(labeled)))))
+        rng = random.Random(seed)
+
+        remaining_by_scen: Dict[int, List[EpisodeDescriptor]] = defaultdict(list)
+        for d in labeled:
+            remaining_by_scen[d.scenario_id].append(d)
+
+        scen_tie_order = sorted(remaining_by_scen.keys())
+        rng.shuffle(scen_tie_order)
+        tie_rank = {s_id: rank for rank, s_id in enumerate(scen_tie_order)}
+
+        val_selected: List[EpisodeDescriptor] = []
+        while len(val_selected) < n_val:
+            multi_scens = [s_id for s_id, eps in remaining_by_scen.items() if len(eps) >= 2]
+            if multi_scens:
+                multi_scens.sort(key=lambda s_id: (-len(remaining_by_scen[s_id]), tie_rank[s_id]))
+                chosen_scen = multi_scens[0]
+            else:
+                single_scens = [s_id for s_id, eps in remaining_by_scen.items() if len(eps) == 1]
+                single_scens.sort(key=lambda s_id: tie_rank[s_id])
+                chosen_scen = single_scens[0]
+
+            val_selected.append(remaining_by_scen[chosen_scen].pop())
+
+        val_keys_set = {d.episode_key for d in val_selected}
+        train_descs = [d for d in labeled if d.episode_key not in val_keys_set]
+        val_descs = sorted(val_selected, key=lambda d: (d.scenario_id, d.iteration_id))
+
+    train_keys = {d.episode_key for d in train_descs}
+    val_keys = {d.episode_key for d in val_descs}
+    assert train_keys.isdisjoint(val_keys), "Train and validation episode sets must be disjoint."
+    assert train_keys | val_keys == {d.episode_key for d in labeled}
+
+    return DatasetSplit(
+        train_descriptors=tuple(train_descs),
+        val_descriptors=tuple(val_descs),
+        test_descriptors=(),
+        ignored_descriptors=tuple(unlabeled),
+    )
+
+
+def select_test_episodes(descriptors: Sequence[EpisodeDescriptor]) -> DatasetSplit:
+    """
+    Select exclusively unlabeled episodes (has_ground_truth == False) for test-mode inference,
+    placing all labeled episodes into ignored_descriptors without opening them.
+    """
+    ordered = sorted(descriptors, key=lambda d: (d.scenario_id, d.iteration_id))
+    unlabeled = tuple(d for d in ordered if not d.has_ground_truth)
+    labeled = tuple(d for d in ordered if d.has_ground_truth)
+    return DatasetSplit(
+        train_descriptors=(),
+        val_descriptors=(),
+        test_descriptors=unlabeled,
+        ignored_descriptors=labeled,
+    )
+
+
+def _canonicalize_freq_band(freq_hz: float) -> Optional[str]:
+    mhz = freq_hz * 1e-6
+    if 400.0 <= mhz <= 460.0:
+        return "433 MHZ"
+    if 860.0 <= mhz <= 930.0:
+        return "900 MHZ"
+    if 1150.0 <= mhz <= 1350.0:
+        return "1.2 GHZ"
+    if 2350.0 <= mhz <= 2550.0:
+        return "2.4 GHZ"
+    if 5100.0 <= mhz <= 5950.0:
+        return "5.8 GHZ"
+    return None
+
+
+def _parse_friend_dataframe(
+    df: pd.DataFrame,
+    serials: Set[str],
+    models: Set[str],
+    freqs_hz: List[float],
+    freq_bands: Set[str],
+    records: List[Dict[str, Any]],
+) -> None:
+    if df.empty:
+        return
+
+    clean_df = df.dropna(how="all")
+    for _, row in clean_df.iterrows():
+        rec: Dict[str, Any] = {}
+        for raw_col, val in row.items():
+            if pd.isna(val):
+                continue
+            s_val = str(val).strip()
+            if not s_val or s_val.lower() in ("nan", "none", "null", "n/a", "-"):
+                continue
+            col_key = re.sub(r"[^a-z0-9]+", "_", str(raw_col).strip().lower()).strip("_")
+            col_tokens = set(col_key.split("_"))
+            rec[str(raw_col).strip()] = s_val
+
+            is_freq_col = (
+                any(tok in col_key for tok in ("freq", "band", "channel", "mhz", "ghz", "khz"))
+                or ("rf" in col_tokens)
+            )
+            is_serial_col = (
+                any(tok in col_key for tok in ("serial", "uas_id", "uav_id", "drone_id", "uid", "mac", "reg", "icao"))
+                or ("sn" in col_tokens)
+            )
+            is_model_col = any(
+                tok in col_key
+                for tok in ("model", "platform", "aircraft", "airframe", "make", "drone", "uav", "uas", "type", "name")
+            ) and not any(
+                skip in col_key
+                for skip in (
+                    "team", "side", "affiliation", "force", "protocol", "class", "category",
+                    "operator", "pilot", "status", "note", "comment", "remark", "desc", "count", "qty",
+                )
+            )
+
+            if is_freq_col:
+                freq_bands.add(s_val.upper())
+                for num_match in re.finditer(r"(\d+(?:\.\d+)?)\s*(ghz|mhz|khz|hz)?", s_val.lower()):
+                    num = float(num_match.group(1))
+                    unit = num_match.group(2) or ""
+                    if unit == "ghz" or ("ghz" in col_key and not unit) or (not unit and 0.8 <= num <= 12.0):
+                        hz = num * 1e9
+                    elif unit == "mhz" or ("mhz" in col_key and not unit) or (not unit and 100.0 <= num <= 10000.0):
+                        hz = num * 1e6
+                    elif unit == "khz":
+                        hz = num * 1e3
+                    elif num > 1e7:
+                        hz = num
+                    else:
+                        continue
+                    freqs_hz.append(hz)
+                    band = _canonicalize_freq_band(hz)
+                    if band:
+                        freq_bands.add(band)
+            elif is_serial_col:
+                serials.add(s_val.upper())
+            elif is_model_col:
+                models.add(s_val.upper())
+
+        if rec:
+            records.append(rec)
+
+
+def load_friend_drone_priors(
+    descriptor: EpisodeDescriptor,
+    *,
+    _open_zf: Optional[zipfile.ZipFile] = None,
+) -> FriendlyUASPriors:
+    """
+    Parse optional FriendDroneList/*.xlsx or *.csv registries attached to an episode
+    into FriendlyUASPriors for cooperative NATO 1241 Friendly identification.
+    """
+    if not descriptor.friend_drone_list_members:
+        return FriendlyUASPriors()
+
+    serials: Set[str] = set()
+    models: Set[str] = set()
+    freqs_hz: List[float] = []
+    freq_bands: Set[str] = set()
+    records: List[Dict[str, Any]] = []
+
+    def _read_member_dfs(raw_bytes: bytes, member_name: str) -> List[pd.DataFrame]:
+        if member_name.lower().endswith(".csv"):
+            return [cast(pd.DataFrame, pd.read_csv(io.BytesIO(raw_bytes), low_memory=False))]
+        sheets = pd.read_excel(io.BytesIO(raw_bytes), sheet_name=None)
+        return list(sheets.values()) if isinstance(sheets, dict) else [sheets]
+
+    if descriptor.is_zip:
+        if _open_zf is not None:
+            for member in descriptor.friend_drone_list_members:
+                with _open_zf.open(member) as f:
+                    for sheet_df in _read_member_dfs(f.read(), member):
+                        _parse_friend_dataframe(sheet_df, serials, models, freqs_hz, freq_bands, records)
+        else:
+            with zipfile.ZipFile(descriptor.root_path, "r") as zf:
+                for member in descriptor.friend_drone_list_members:
+                    with zf.open(member) as f:
+                        for sheet_df in _read_member_dfs(f.read(), member):
+                            _parse_friend_dataframe(sheet_df, serials, models, freqs_hz, freq_bands, records)
+    else:
+        for rel_member in descriptor.friend_drone_list_members:
+            file_path = descriptor.root_path / Path(rel_member)
+            for sheet_df in _read_member_dfs(file_path.read_bytes(), file_path.name):
+                _parse_friend_dataframe(sheet_df, serials, models, freqs_hz, freq_bands, records)
+
+    dedup_freqs = tuple(sorted(set(round(f, 1) for f in freqs_hz)))
+    return FriendlyUASPriors(
+        serial_numbers=frozenset(serials),
+        models=frozenset(models),
+        rf_frequencies_hz=dedup_freqs,
+        rf_frequency_bands=frozenset(freq_bands),
+        raw_records=tuple(records),
+    )
+
+
+def _iter_zip_episode_members(
+    zf: zipfile.ZipFile,
+    descriptor: EpisodeDescriptor,
+    include_ground_truth: bool,
+) -> Iterator[Tuple[str, str, pd.DataFrame]]:
+    for member in descriptor.sensor_members:
+        basename = PurePosixPath(member.replace("\\", "/")).name
+        with zf.open(member) as f:
+            df = cast(pd.DataFrame, pd.read_csv(io.BytesIO(f.read()), low_memory=False))
+        yield "sensor", basename, df
+
+    if include_ground_truth:
+        for member in descriptor.ground_truth_members:
+            basename = PurePosixPath(member.replace("\\", "/")).name
+            with zf.open(member) as f:
+                df = cast(pd.DataFrame, pd.read_csv(io.BytesIO(f.read()), low_memory=False))
+            yield "ground_truth", basename, df
+
+
+def iter_episode_csv_sources(
+    descriptor: EpisodeDescriptor,
+    *,
+    include_ground_truth: bool = True,
+    _open_zf: Optional[zipfile.ZipFile] = None,
+) -> Iterator[Tuple[str, str, pd.DataFrame]]:
+    """
+    Yield (category, basename, DataFrame) for a single EpisodeDescriptor.
+    When include_ground_truth=False (test/extrapolation), GroundTruthData files are never opened.
+    """
+    if descriptor.is_zip:
+        if _open_zf is not None:
+            yield from _iter_zip_episode_members(_open_zf, descriptor, include_ground_truth)
+        else:
+            with zipfile.ZipFile(descriptor.root_path, "r") as zf:
+                yield from _iter_zip_episode_members(zf, descriptor, include_ground_truth)
+    else:
+        for rel_member in descriptor.sensor_members:
+            csv_path = descriptor.root_path / Path(rel_member)
+            yield "sensor", csv_path.name, cast(pd.DataFrame, pd.read_csv(csv_path, low_memory=False))
+
+        if include_ground_truth:
+            for rel_member in descriptor.ground_truth_members:
+                csv_path = descriptor.root_path / Path(rel_member)
+                yield "ground_truth", csv_path.name, cast(pd.DataFrame, pd.read_csv(csv_path, low_memory=False))
+
+
+def compute_episode_origin(
+    descriptor: EpisodeDescriptor,
+    *,
+    include_ground_truth: bool = True,
+    _open_zf: Optional[zipfile.ZipFile] = None,
+) -> LocalNEUFrame:
+    """Compute the 3-tier LocalNEUFrame origin for an episode without building CanonicalMeasurements."""
+    raw_datasets = list(
+        iter_episode_csv_sources(descriptor, include_ground_truth=include_ground_truth, _open_zf=_open_zf)
+    )
+    return compute_scenario_origin(raw_datasets)
+
+
+def ingest_episode(
+    descriptor: EpisodeDescriptor,
+    *,
+    mode: IngestionMode = "auto",
+    frame: Optional[LocalNEUFrame] = None,
+    _open_zf: Optional[zipfile.ZipFile] = None,
+) -> IngestedEpisode:
+    """
+    Ingest a single 'Scenario <N>/Iteration <M>' episode into normalized Stage 1 structures.
+    """
+    effective_mode: Literal["train", "val", "test", "extrapolate"]
+    if mode == "test":
+        include_gt = False
+        effective_mode = "test"
+    elif mode == "extrapolate":
+        include_gt = False
+        effective_mode = "extrapolate"
+    elif mode in ("train", "train_val"):
+        if not descriptor.has_ground_truth:
+            raise FileNotFoundError(
+                f"Episode '{descriptor.display_name}' lacks GroundTruthData CSVs required for mode={mode!r}."
+            )
+        include_gt = True
+        effective_mode = "train"
+    elif mode == "val":
+        if not descriptor.has_ground_truth:
+            raise FileNotFoundError(
+                f"Episode '{descriptor.display_name}' lacks GroundTruthData CSVs required for mode='val'."
+            )
+        include_gt = True
+        effective_mode = "val"
+    elif mode == "auto":
+        include_gt = descriptor.has_ground_truth
+        effective_mode = "train" if include_gt else "extrapolate"
+    else:
+        raise ValueError(
+            f"Invalid ingestion mode {mode!r}; expected 'train_val', 'train', 'val', 'test', 'auto', or 'extrapolate'."
+        )
+
+    raw_datasets = list(
+        iter_episode_csv_sources(descriptor, include_ground_truth=include_gt, _open_zf=_open_zf)
+    )
+    ep_frame = frame if frame is not None else compute_scenario_origin(raw_datasets)
+    friend_priors = load_friend_drone_priors(descriptor, _open_zf=_open_zf)
+
+    gt_tracks: List[GroundTruthTrack] = []
+    measurements: List[CanonicalMeasurement] = []
+    for cat, basename, df in raw_datasets:
+        if cat == "ground_truth":
+            gt_tracks.append(
+                load_ground_truth(
+                    basename,
+                    df,
+                    ep_frame,
+                    scenario_id=descriptor.scenario_id,
+                    iteration_id=descriptor.iteration_id,
+                )
+            )
+        else:
+            meta = parse_sensor_filename(basename)
+            measurements.extend(
+                ingest_sensor_dataframe(
+                    meta,
+                    df,
+                    ep_frame,
+                    scenario_id=descriptor.scenario_id,
+                    iteration_id=descriptor.iteration_id,
+                )
+            )
+
+    measurements.sort(key=lambda m: m.timestamp_ns)
+    return IngestedEpisode(
+        descriptor=descriptor,
+        mode=effective_mode,
+        frame=ep_frame,
+        measurements=measurements,
+        gt_tracks=gt_tracks,
+        friend_priors=friend_priors,
+    )
+
+
+def iter_ingested_episodes(
+    input_path: str | Path,
+    *,
+    mode: IngestionMode = "auto",
+    scenarios: Optional[Sequence[int]] = None,
+    iterations: Optional[Sequence[int]] = None,
+    share_scenario_origin: bool = False,
+    skip_missing_gt_in_train: bool = False,
+    only_unlabeled_in_extrapolate: bool = False,
+    allow_single_episode_fallback: bool = False,
+) -> Iterator[IngestedEpisode]:
+    """Lazily stream normalized IngestedEpisode objects in numeric (scenario_id, iteration_id) order."""
+    if mode not in ("train_val", "train", "val", "test", "auto", "extrapolate"):
+        raise ValueError(f"Invalid ingestion mode {mode!r}.")
+
+    descriptors = discover_episodes(
+        input_path,
+        allow_single_episode_fallback=allow_single_episode_fallback,
+    )
+
+    scenario_filter = set(int(s) for s in scenarios) if scenarios is not None else None
+    iteration_filter = set(int(i) for i in iterations) if iterations is not None else None
+
+    selected: List[EpisodeDescriptor] = []
+    for desc in descriptors:
+        if scenario_filter is not None and desc.scenario_id not in scenario_filter:
+            continue
+        if iteration_filter is not None and desc.iteration_id not in iteration_filter:
+            continue
+        if mode == "train_val" and not desc.has_ground_truth:
+            continue
+        if mode == "train" and skip_missing_gt_in_train and not desc.has_ground_truth:
+            continue
+        if mode == "test" and desc.has_ground_truth:
+            continue
+        if mode == "extrapolate" and only_unlabeled_in_extrapolate and desc.has_ground_truth:
+            continue
+        selected.append(desc)
+
+    scenario_frames: Dict[int, LocalNEUFrame] = {}
+    ep_ingest_mode: IngestionMode = "train" if mode == "train_val" else mode
+
+    if selected and selected[0].is_zip:
+        with zipfile.ZipFile(selected[0].root_path, "r") as zf:
+            for desc in selected:
+                shared_frame = scenario_frames.get(desc.scenario_id) if share_scenario_origin else None
+                episode = ingest_episode(desc, mode=ep_ingest_mode, frame=shared_frame, _open_zf=zf)
+                if share_scenario_origin and desc.scenario_id not in scenario_frames:
+                    scenario_frames[desc.scenario_id] = episode.frame
+                yield episode
+    else:
+        for desc in selected:
+            shared_frame = scenario_frames.get(desc.scenario_id) if share_scenario_origin else None
+            episode = ingest_episode(desc, mode=ep_ingest_mode, frame=shared_frame)
+            if share_scenario_origin and desc.scenario_id not in scenario_frames:
+                scenario_frames[desc.scenario_id] = episode.frame
+            yield episode
+
+
+def ingest_all_episodes(
+    input_path: str | Path,
+    *,
+    mode: IngestionMode = "auto",
+    scenarios: Optional[Sequence[int]] = None,
+    iterations: Optional[Sequence[int]] = None,
+    share_scenario_origin: bool = False,
+    skip_missing_gt_in_train: bool = False,
+    only_unlabeled_in_extrapolate: bool = False,
+    allow_single_episode_fallback: bool = False,
+) -> List[IngestedEpisode]:
+    """Eagerly load and return all matching 'Scenario <N>/Iteration <M>' episodes."""
+    return list(
+        iter_ingested_episodes(
+            input_path,
+            mode=mode,
+            scenarios=scenarios,
+            iterations=iterations,
+            share_scenario_origin=share_scenario_origin,
+            skip_missing_gt_in_train=skip_missing_gt_in_train,
+            only_unlabeled_in_extrapolate=only_unlabeled_in_extrapolate,
+            allow_single_episode_fallback=allow_single_episode_fallback,
+        )
+    )
+
+
+def iter_csv_sources(
+    input_path: str | Path,
+    *,
+    include_ground_truth: bool = True,
+) -> Iterator[Tuple[str, str, pd.DataFrame]]:
+    """
+    Yield (category, basename, DataFrame) for every CSV inside a single-episode .zip archive or folder.
+    Preserved for backward compatibility with single-episode tools and unit tests.
+    """
+    path = Path(input_path)
+    if path.is_file() and path.suffix.lower() == ".zip":
+        episodes = _discover_episodes_in_zip(path)
+        if len(episodes) > 1:
+            warnings.warn(
+                f"Archive '{path}' contains {len(episodes)} 'Scenario <N>/Iteration <M>' episodes; "
+                f"use iter_ingested_episodes() instead of iter_csv_sources() to avoid merging episodes.",
+                RuntimeWarning,
+            )
         with zipfile.ZipFile(path, "r") as zf:
             for member in sorted(zf.namelist()):
-                if not member.lower().endswith(".csv") or member.startswith("__MACOSX"):
+                if member.endswith("/") or not member.lower().endswith(".csv"):
+                    continue
+                parts = PurePosixPath(member.replace("\\", "/")).parts
+                if _is_ignored_path_parts(parts, parts[-1]):
                     continue
                 member_path = Path(member)
                 basename = member_path.name
-                if basename.startswith("._"):
+                category = (
+                    "ground_truth"
+                    if _is_ground_truth_member(str(member_path.parent), basename)
+                    else "sensor"
+                )
+                if category == "ground_truth" and not include_ground_truth:
                     continue
-                category = "ground_truth" if _is_ground_truth_member(str(member_path.parent), basename) else "sensor"
                 with zf.open(member) as f:
-                    df = pd.read_csv(io.BytesIO(f.read()), low_memory=False)
-                yield category, basename, cast(pd.DataFrame, df)
+                    df = cast(pd.DataFrame, pd.read_csv(io.BytesIO(f.read()), low_memory=False))
+                yield category, basename, df
     elif path.is_dir():
+        episodes = _discover_episodes_in_dir(path)
+        if len(episodes) > 1:
+            warnings.warn(
+                f"Directory '{path}' contains {len(episodes)} 'Scenario <N>/Iteration <M>' episodes; "
+                f"use iter_ingested_episodes() instead of iter_csv_sources() to avoid merging episodes.",
+                RuntimeWarning,
+            )
         for csv_path in sorted(path.rglob("*.csv")):
-            if "__MACOSX" in csv_path.parts or csv_path.name.startswith("._"):
+            rel_parts = csv_path.relative_to(path).parts
+            if _is_ignored_path_parts(rel_parts, csv_path.name):
                 continue
             basename = csv_path.name
             rel_parent = str(csv_path.relative_to(path).parent)
             category = "ground_truth" if _is_ground_truth_member(rel_parent, basename) else "sensor"
-            df = pd.read_csv(csv_path, low_memory=False)
-            yield category, basename, cast(pd.DataFrame, df)
+            if category == "ground_truth" and not include_ground_truth:
+                continue
+            df = cast(pd.DataFrame, pd.read_csv(csv_path, low_memory=False))
+            yield category, basename, df
     else:
         raise FileNotFoundError(f"Input path must be a .zip file or directory: {path}")
 
@@ -97,7 +960,6 @@ def parse_sensor_filename(basename: str) -> SensorFileMeta:
 
 
 def _dt_series_to_ns(dt: pd.Series) -> Tuple[np.ndarray, np.ndarray]:
-    """Convert a UTC-aware pandas datetime series to (int64_ns_array, valid_mask) across pandas 1.x/2.x."""
     valid = dt.notna().to_numpy()
     naive_utc = dt.dt.tz_convert("UTC").dt.tz_localize(None)
     if hasattr(naive_utc.dt, "as_unit"):
@@ -108,7 +970,6 @@ def _dt_series_to_ns(dt: pd.Series) -> Tuple[np.ndarray, np.ndarray]:
 
 
 def _parse_exact_numeric_epoch_ns(series: pd.Series, exp10: int, num_vals: np.ndarray) -> np.ndarray:
-    """Convert numeric Unix epochs to int64 nanoseconds without float64 precision loss."""
     n = len(series)
     out = np.full(n, -1, dtype=np.int64)
     mult = 10 ** exp10
@@ -124,7 +985,6 @@ def _parse_exact_numeric_epoch_ns(series: pd.Series, exp10: int, num_vals: np.nd
         out[valid] = np.round(num_vals[valid] * float(mult)).astype(np.int64)
         return out
 
-    # Object / string series: preserve full 64-bit integer precision via Decimal when needed
     dec_mult = Decimal(mult)
     for idx, raw in enumerate(series.tolist()):
         if pd.isna(raw):
@@ -147,10 +1007,6 @@ def _parse_exact_numeric_epoch_ns(series: pd.Series, exp10: int, num_vals: np.nd
 
 
 def parse_timestamps_ns(series: pd.Series) -> np.ndarray:
-    """
-    Parse UTC ISO-8601 strings or numeric Unix epochs (s, ms, us, ns) to int64 nanoseconds.
-    Invalid / unparseable entries return -1 (never int64.min).
-    """
     n = len(series)
     if n == 0:
         return np.empty(0, dtype=np.int64)
@@ -160,13 +1016,13 @@ def parse_timestamps_ns(series: pd.Series) -> np.ndarray:
     if finite_num.size >= max(1, int(0.8 * series.notna().sum())):
         med = float(np.median(finite_num))
         if med > 1e17:
-            exp10: Optional[int] = 0   # already ns
+            exp10: Optional[int] = 0
         elif med > 1e14:
-            exp10 = 3                  # us -> ns
+            exp10 = 3
         elif med > 1e11:
-            exp10 = 6                  # ms -> ns
+            exp10 = 6
         elif med > 1e8:
-            exp10 = 9                  # s -> ns
+            exp10 = 9
         else:
             exp10 = None
         if exp10 is not None:
@@ -177,8 +1033,8 @@ def parse_timestamps_ns(series: pd.Series) -> np.ndarray:
 
     if not np.all(valid):
         mask_na = ~valid
-        dt_fb = pd.to_datetime(series.iloc[np.flatnonzero(mask_na)], utc=True, errors="coerce")
-        ns_fb, valid_fb = _dt_series_to_ns(cast(pd.Series, dt_fb))
+        dt_fb = cast(pd.Series, pd.to_datetime(series.iloc[np.flatnonzero(mask_na)], utc=True, errors="coerce"))
+        ns_fb, valid_fb = _dt_series_to_ns(dt_fb)
         na_indices = np.flatnonzero(mask_na)
         ns_arr[na_indices[valid_fb]] = ns_fb[valid_fb]
         valid[na_indices[valid_fb]] = True
@@ -187,13 +1043,12 @@ def parse_timestamps_ns(series: pd.Series) -> np.ndarray:
 
 
 def normalize_columns(df: pd.DataFrame) -> Dict[str, str]:
-    """Build lookup mapping normalized_key -> original column name (handles BOM, spacing, and casing drift)."""
-    return {re.sub(r"[\s﻿]+", "", str(c)).lower(): c for c in df.columns}
+    return {re.sub(r"[\s\ufeff]+", "", str(c)).lower(): c for c in df.columns}
 
 
 def _get_col(df: pd.DataFrame, col_map: Dict[str, str], *candidates: str) -> Optional[pd.Series]:
     for cand in candidates:
-        key = re.sub(r"[\s﻿]+", "", cand).lower()
+        key = re.sub(r"[\s\ufeff]+", "", cand).lower()
         if key in col_map:
             return df[col_map[key]]
     return None
@@ -206,7 +1061,6 @@ def _numeric(series: Optional[pd.Series], n: int) -> np.ndarray:
 
 
 def _valid_geodetic_mask(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
-    """Reject NaNs, out-of-range angles, and uninitialized (0, 0) Null-Island sentinels."""
     return (
         np.isfinite(lat)
         & np.isfinite(lon)
@@ -217,7 +1071,6 @@ def _valid_geodetic_mask(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
 
 
 def _velocity_unit_scales(series: Optional[pd.Series], n: int) -> np.ndarray:
-    """Return multiplicative scale factors converting velocity units to m/s."""
     if series is None:
         return np.ones(n, dtype=np.float64)
     s_norm = series.astype(str).str.strip().str.lower()
@@ -234,10 +1087,6 @@ def detect_azimuth_scale_to_rad(
     coord_sys: Optional[pd.Series] = None,
     err_values: Optional[np.ndarray] = None,
 ) -> float:
-    """
-    Detect whether azimuth angles are expressed in degrees (returns pi/180) or radians (returns 1.0).
-    Consults explicit coordinateSystem metadata first, then outlier-safe magnitude quantiles and error magnitudes.
-    """
     if coord_sys is not None:
         tokens = " ".join(str(v).lower() for v in coord_sys.dropna().unique()[:10])
         has_deg = ("deg" in tokens) or ("°" in tokens)
@@ -268,10 +1117,6 @@ def detect_elevation_scale_to_rad(
     az_scale: float,
     coord_sys: Optional[pd.Series] = None,
 ) -> float:
-    """
-    Detect degree-vs-radian scale for elevation angles.
-    Inherits degree scale if azimuth in the same file is in degrees, or if |elevation| > pi/2.
-    """
     if az_scale < 1.0:
         return az_scale
     if coord_sys is not None:
@@ -293,11 +1138,6 @@ def detect_error_is_degrees(
     canonical_sensor_id: str,
     coord_sys: Optional[pd.Series] = None,
 ) -> bool:
-    """
-    Detect if location_xError / location_yError are expressed in degrees (e.g., CEQX).
-    Consistent across ingestion and profiling: requires positive medians below 0.02 for CEQX
-    or below 0.01 (1e-2) generally across present horizontal error columns.
-    """
     if coord_sys is not None:
         tokens = " ".join(str(v).lower() for v in coord_sys.dropna().unique()[:10])
         if "meter" in tokens or "metre" in tokens or "[m]" in tokens:
@@ -315,7 +1155,6 @@ def detect_error_is_degrees(
     return all(m < threshold for m in medians)
 
 
-# Backward-compatible private aliases
 _detect_azimuth_scale_to_rad = detect_azimuth_scale_to_rad
 _detect_elevation_scale_to_rad = detect_elevation_scale_to_rad
 
@@ -325,21 +1164,33 @@ def _detect_error_is_degrees(err_vals: np.ndarray, sensor_id: str) -> bool:
 
 
 def compute_scenario_origin(raw_datasets: List[Tuple[str, str, pd.DataFrame]]) -> LocalNEUFrame:
-    """Compute a stable scenario origin from median sensor locations (falling back to GT locations)."""
-    lats, lons, alts = [], [], []
+    """
+    3-Tier component-wise median estimator for the episode LocalNEUFrame origin:
+      Tier 1: Static sensor site poses (SensorData/)
+      Tier 2: Dronetag ground truth coordinates (GroundTruthData/)
+      Tier 3: Sensor-reported target coordinates (SensorData/)
+    """
+    lats: List[float] = []
+    lons: List[float] = []
+    alts: List[float] = []
+
+    # Tier 1: Static sensor poses
     for cat, _, df in raw_datasets:
         if cat != "sensor" or df.empty:
             continue
         cmap = normalize_columns(df)
-        sx = _numeric(_get_col(df, cmap, "sensor_location_x"), len(df))  # lon
-        sy = _numeric(_get_col(df, cmap, "sensor_location_y"), len(df))  # lat
-        sz = _numeric(_get_col(df, cmap, "sensor_location_z"), len(df))  # alt
+        sx = _numeric(_get_col(df, cmap, "sensor_location_x"), len(df))
+        sy = _numeric(_get_col(df, cmap, "sensor_location_y"), len(df))
+        sz = _numeric(_get_col(df, cmap, "sensor_location_z"), len(df))
         valid = _valid_geodetic_mask(sy, sx)
         if np.any(valid):
-            lats.append(float(np.nanmedian(sy[valid])))
-            lons.append(float(np.nanmedian(sx[valid])))
-            alts.append(float(np.nanmedian(sz[valid])) if np.any(np.isfinite(sz[valid])) else 0.0)
+            lats.append(float(np.median(sy[valid])))
+            lons.append(float(np.median(sx[valid])))
+            sz_fin = sz[valid & np.isfinite(sz)]
+            if sz_fin.size > 0:
+                alts.append(float(np.median(sz_fin)))
 
+    # Tier 2: Ground truth fallback
     if not lats:
         for cat, _, df in raw_datasets:
             if cat != "ground_truth" or df.empty:
@@ -351,13 +1202,31 @@ def compute_scenario_origin(raw_datasets: List[Tuple[str, str, pd.DataFrame]]) -
                 continue
             lat_v = _numeric(lat_col, len(df))
             lon_v = _numeric(lon_col, len(df))
-            alt_col = _get_col(df, cmap, "geo_altitude", "altitude")
-            alt_v = _numeric(alt_col, len(df))
+            alt_v = _numeric(_get_col(df, cmap, "geo_altitude", "altitude"), len(df))
             valid = _valid_geodetic_mask(lat_v, lon_v)
             if np.any(valid):
-                lats.append(float(np.nanmedian(lat_v[valid])))
-                lons.append(float(np.nanmedian(lon_v[valid])))
-                alts.append(float(np.nanmedian(alt_v[valid])) if np.any(np.isfinite(alt_v[valid])) else 0.0)
+                lats.append(float(np.median(lat_v[valid])))
+                lons.append(float(np.median(lon_v[valid])))
+                alt_fin = alt_v[valid & np.isfinite(alt_v)]
+                if alt_fin.size > 0:
+                    alts.append(float(np.median(alt_fin)))
+
+    # Tier 3: Target-coordinate fallback
+    if not lats:
+        for cat, _, df in raw_datasets:
+            if cat != "sensor" or df.empty:
+                continue
+            cmap = normalize_columns(df)
+            tx = _numeric(_get_col(df, cmap, "location_x"), len(df))
+            ty = _numeric(_get_col(df, cmap, "location_y"), len(df))
+            tz = _numeric(_get_col(df, cmap, "location_z"), len(df))
+            valid = _valid_geodetic_mask(ty, tx)
+            if np.any(valid):
+                lats.append(float(np.median(ty[valid])))
+                lons.append(float(np.median(tx[valid])))
+                tz_fin = tz[valid & np.isfinite(tz)]
+                if tz_fin.size > 0:
+                    alts.append(float(np.median(tz_fin)))
 
     if not lats:
         raise ValueError("Unable to determine scenario origin: no valid coordinates found.")
@@ -365,7 +1234,7 @@ def compute_scenario_origin(raw_datasets: List[Tuple[str, str, pd.DataFrame]]) -
     return LocalNEUFrame(
         origin_lat_deg=float(np.median(lats)),
         origin_lon_deg=float(np.median(lons)),
-        origin_alt_m=float(np.median(alts)),
+        origin_alt_m=float(np.median(alts)) if alts else 0.0,
     )
 
 
@@ -373,6 +1242,9 @@ def load_ground_truth(
     basename: str,
     df: pd.DataFrame,
     frame: LocalNEUFrame,
+    *,
+    scenario_id: Optional[int] = None,
+    iteration_id: Optional[int] = None,
 ) -> GroundTruthTrack:
     m = DRONETAG_FILENAME_RE.match(basename)
     if not m:
@@ -389,8 +1261,7 @@ def load_ground_truth(
 
     lat_arr = _numeric(_get_col(out, cmap, "latitude"), len(out))
     lon_arr = _numeric(_get_col(out, cmap, "longitude"), len(out))
-    alt_ser = _get_col(out, cmap, "geo_altitude", "altitude")
-    alt_arr = _numeric(alt_ser, len(out))
+    alt_arr = _numeric(_get_col(out, cmap, "geo_altitude", "altitude"), len(out))
 
     valid_coords = _valid_geodetic_mask(lat_arr, lon_arr) & np.isfinite(alt_arr)
     out = (
@@ -413,6 +1284,8 @@ def load_ground_truth(
             df=out,
             raw_start_ts_ns=raw_start_ns,
             raw_end_ts_ns=raw_end_ns,
+            scenario_id=scenario_id,
+            iteration_id=iteration_id,
         )
 
     cmap_clean = normalize_columns(out)
@@ -440,16 +1313,12 @@ def load_ground_truth(
         df=out,
         raw_start_ts_ns=raw_start_ns,
         raw_end_ts_ns=raw_end_ns,
+        scenario_id=scenario_id,
+        iteration_id=iteration_id,
     )
 
 
 def _finalize_noise(stds: np.ndarray) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-    """
-    Build (R, reported_stds) from a candidate std vector:
-      - Full finite > 0 stds -> (diag(stds^2), clean_stds)
-      - Partial finite > 0 stds -> (None, clean_stds) so downstream merges with calibrated R
-      - No finite > 0 stds -> (None, None)
-    """
     clean = np.where(np.isfinite(stds) & (stds > 0.0), stds, np.nan)
     if np.all(np.isfinite(clean)):
         return np.diag(clean ** 2), clean
@@ -474,8 +1343,10 @@ def ingest_sensor_dataframe(
     meta: SensorFileMeta,
     df: pd.DataFrame,
     frame: LocalNEUFrame,
+    *,
+    scenario_id: Optional[int] = None,
+    iteration_id: Optional[int] = None,
 ) -> List[CanonicalMeasurement]:
-    """Normalize a single SAPIENT sensor CSV into CanonicalMeasurement events."""
     if df.empty:
         return []
 
@@ -487,7 +1358,6 @@ def ingest_sensor_dataframe(
         return []
     ts_ns = parse_timestamps_ns(ts_col)
 
-    # Sensor pose (SAPIENT: x=lon, y=lat, z=alt)
     s_lon = _numeric(_get_col(df, cmap, "sensor_location_x"), n)
     s_lat = _numeric(_get_col(df, cmap, "sensor_location_y"), n)
     s_alt_raw = _numeric(_get_col(df, cmap, "sensor_location_z"), n)
@@ -498,28 +1368,25 @@ def ingest_sensor_dataframe(
     if np.any(s_valid):
         s_neu[s_valid] = frame.lla_to_neu(s_lat[s_valid], s_lon[s_valid], s_alt[s_valid])
 
-    # Coordinate-system & datum columns
     loc_cs_col = _get_col(df, cmap, "location_coordinateSystem")
     loc_datum_col = _get_col(df, cmap, "location_datum")
     rb_cs_col = _get_col(df, cmap, "rangeBearing_coordinateSystem")
     rb_datum_col = _get_col(df, cmap, "rangeBearing_datum")
     sens_datum = _get_col(df, cmap, "sensor_location_datum")
 
-    # Cartesian target observations (SAPIENT: x=lon, y=lat, z=alt)
     t_lon = _numeric(_get_col(df, cmap, "location_x"), n)
     t_lat = _numeric(_get_col(df, cmap, "location_y"), n)
     t_alt = _numeric(_get_col(df, cmap, "location_z"), n)
 
-    err_x = _numeric(_get_col(df, cmap, "location_xError"), n)  # East (lon)
-    err_y = _numeric(_get_col(df, cmap, "location_yError"), n)  # North (lat)
-    err_z = _numeric(_get_col(df, cmap, "location_zError"), n)  # Up (alt)
+    err_x = _numeric(_get_col(df, cmap, "location_xError"), n)
+    err_y = _numeric(_get_col(df, cmap, "location_yError"), n)
+    err_z = _numeric(_get_col(df, cmap, "location_zError"), n)
 
     if detect_error_is_degrees(err_x, err_y, meta.canonical_sensor_id, coord_sys=loc_cs_col):
         m_per_lat, m_per_lon = meters_per_degree(frame.origin_lat_deg)
         err_x = err_x * m_per_lon
         err_y = err_y * m_per_lat
 
-    # ENU velocity observations + unit scaling -> NEU (N, E, U)
     en_scale = _velocity_unit_scales(_get_col(df, cmap, "enuVelocity_eastNorthRateUnits"), n)
     up_scale = _velocity_unit_scales(_get_col(df, cmap, "enuVelocity_upRateUnits"), n)
 
@@ -530,17 +1397,19 @@ def ingest_sensor_dataframe(
     vn_err = _numeric(_get_col(df, cmap, "enuVelocity_northRateError"), n) * en_scale
     vu_err = _numeric(_get_col(df, cmap, "enuVelocity_upRateError"), n) * up_scale
 
-    # Spherical / Polar / Bearing observations
     rb_range = _numeric(_get_col(df, cmap, "rangeBearing_range"), n)
     rb_range_err = _numeric(_get_col(df, cmap, "rangeBearing_rangeError"), n)
     rb_az_raw = _numeric(_get_col(df, cmap, "rangeBearing_azimuth"), n)
     rb_el_raw = _numeric(_get_col(df, cmap, "rangeBearing_elevation"), n)
-    rb_az_err_raw = _numeric(_get_col(df, cmap, "rangeBearing_azimuthError"), n)
+    rb_az_err_raw = _numeric(
+        _get_col(df, cmap, "rangeBearing_azimuthError", "rangeBearing_azimuthEror"),
+        n,
+    )
     rb_el_err_raw = _numeric(_get_col(df, cmap, "rangeBearing_elevationError"), n)
 
     az_scale = detect_azimuth_scale_to_rad(rb_az_raw, coord_sys=rb_cs_col, err_values=rb_az_err_raw)
     el_scale = detect_elevation_scale_to_rad(rb_el_raw, az_scale, coord_sys=rb_cs_col)
-    rb_az = wrap_angle_rad(rb_az_raw * az_scale)
+    rb_az: np.ndarray = cast(np.ndarray, wrap_angle_rad(rb_az_raw * az_scale))
     rb_el = rb_el_raw * el_scale
     rb_az_err = rb_az_err_raw * az_scale
     rb_el_err = rb_el_err_raw * el_scale
@@ -549,7 +1418,6 @@ def ingest_sensor_dataframe(
     has_valid_az = np.isfinite(rb_az)
     has_valid_el = np.isfinite(rb_el) & (np.abs(rb_el) <= 0.5 * np.pi + 1e-3)
 
-    # Pre-convert valid geodetic points to scenario NEU
     has_latlon = _valid_geodetic_mask(t_lat, t_lon)
     has_alt = np.isfinite(t_alt)
     t_neu = np.full((n, 3), np.nan, dtype=np.float64)
@@ -664,8 +1532,6 @@ def ingest_sensor_dataframe(
                 state=None if states is None or pd.isna(states.iat[i]) else str(states.iat[i]),
                 detection_confidence=None if not np.isfinite(confs[i]) else float(confs[i]),
                 raw_classification=None if classes is None or pd.isna(classes.iat[i]) else str(classes.iat[i]),
-                # Quarantine pre-fused FUSION-NODE streams only; retain primary EO/IR & Cyber rows
-                # while exposing has_associated_detections for cueing / CI correlation handling.
                 is_quarantined=meta.is_fusion_node,
                 has_associated_detections=has_assoc,
                 coord_system=row_cs,
@@ -673,6 +1539,8 @@ def ingest_sensor_dataframe(
                 metadata=meta_dict,
                 reported_stds=rep_stds,
                 sensor_datum=None if sens_datum is None or pd.isna(sens_datum.iat[i]) else str(sens_datum.iat[i]),
+                scenario_id=scenario_id,
+                iteration_id=iteration_id,
             )
         )
 

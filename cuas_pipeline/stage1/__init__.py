@@ -1,1 +1,79 @@
-"""Stage 1: Geodesy, canonical models, SAPIENT/Dronetag ingestion, profiling, and calibration."""
+from __future__ import annotations
+
+from .calibrate import (
+    SensorCalibrationParams,
+    apply_calibration_to_measurements,
+    build_calibration_lookup,
+    calibrate_sensors_against_gt,
+    pool_calibration_dicts,
+    resolve_sensor_calibration,
+    train_model_on_episodes,
+)
+from .geo import (
+    WGS84_A,
+    WGS84_E2,
+    WGS84_F,
+    LocalNEUFrame,
+    ecef_to_lla,
+    enu_vel_to_neu_vel,
+    lla_to_ecef,
+    wrap_angle_rad,
+)
+from .ingest import (
+    DOCUMENTED_SENSORS,
+    SENSOR_ID_ALIASES,
+    compute_scenario_origin,
+    discover_episodes,
+    ingest_episode,
+    select_test_episodes,
+    split_labeled_episodes,
+)
+from .models import (
+    CanonicalMeasurement,
+    DatasetSplit,
+    EpisodeDescriptor,
+    FriendlyUASPriors,
+    GroundTruthTrack,
+    IngestedEpisode,
+    IngestionMode,
+    MeasurementType,
+    TrainedModelArtifact,
+)
+from .profiler import profile_archive, profile_dataset, profile_episode
+
+__all__ = [
+    "WGS84_A",
+    "WGS84_F",
+    "WGS84_E2",
+    "LocalNEUFrame",
+    "lla_to_ecef",
+    "ecef_to_lla",
+    "enu_vel_to_neu_vel",
+    "wrap_angle_rad",
+    "MeasurementType",
+    "IngestionMode",
+    "CanonicalMeasurement",
+    "GroundTruthTrack",
+    "EpisodeDescriptor",
+    "IngestedEpisode",
+    "DatasetSplit",
+    "TrainedModelArtifact",
+    "FriendlyUASPriors",
+    "DOCUMENTED_SENSORS",
+    "SENSOR_ID_ALIASES",
+    "discover_episodes",
+    "split_labeled_episodes",
+    "select_test_episodes",
+    "compute_scenario_origin",
+    "ingest_episode",
+    "SensorCalibrationParams",
+    "calibrate_sensors_against_gt",
+    "pool_calibration_dicts",
+    "build_calibration_lookup",
+    "resolve_sensor_calibration",
+    "apply_calibration_to_measurements",
+    "train_model_on_episodes",
+    "profile_archive",
+    "profile_episode",
+    "profile_dataset",
+]

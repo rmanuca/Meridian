@@ -5,8 +5,9 @@ from dataclasses import dataclass
 import datetime
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, cast
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union, cast
 import uuid
+
 import numpy as np
 import openpyxl
 from openpyxl.utils import column_index_from_string
@@ -23,7 +24,15 @@ from stage3.attributes import (
     SERIAL_NUMBER_ENUM,
     UAV_MODEL_ENUM,
 )
-from stage3.tracker import SampledTrackState
+
+try:
+    from stage3.tracker import NativeTrackSample, SampledTrackState
+except ImportError:  # pragma: no cover - fallback if NativeTrackSample is aliased
+    from stage3.tracker import SampledTrackState
+
+    NativeTrackSample = SampledTrackState  # type: ignore[misc,assignment]
+
+TrackSampleLike = Union[SampledTrackState, NativeTrackSample, Any]
 
 SUBMISSION_COLUMNS = [
     "timestamp",
@@ -56,7 +65,6 @@ DEFAULT_CATEGORICAL_ENUMS: Dict[int, Tuple[str, ...]] = {
     18: FREQ_BAND_ENUM,
 }
 
-# 6-decimal rounding safe minimum positional variance floor (0.01 m = 1 cm std -> 1e-4 m^2)
 MIN_EXPORT_COV_EIG_M2 = 1e-4
 
 
@@ -114,7 +122,6 @@ def _parse_cell_timestamp_ns(ts_raw: Any, unix_val_ms: Optional[float]) -> Tuple
         else:
             dt_utc = dt_utc.tz_convert("UTC")
         ns_from_dt = int(dt_utc.as_unit("ns").value) if hasattr(dt_utc, "as_unit") else int(dt_utc.value)
-        # If unix_val_ms is present and agrees within 2 ms, snap sub-millisecond Excel serial float jitter
         if unix_val_ms is not None and np.isfinite(unix_val_ms):
             ns_from_unix = int(round(unix_val_ms * 1e6))
             if abs(ns_from_dt - ns_from_unix) <= 2_000_000:
@@ -139,11 +146,10 @@ def load_template_grid(template_xlsx: str | Path) -> Tuple[Workbook, List[GridSl
     without altering their types or formatting. Supports cached formula values if present.
     """
     wb = openpyxl.load_workbook(template_xlsx)
-    ws = _find_submission_worksheet(wb)
+    ws: Worksheet = _find_submission_worksheet(wb)
     _validate_template_headers(ws)
     wb.active = wb.worksheets.index(ws)
 
-    # Lazy data_only workbook opened only if formulas appear in pre-filled timestamp columns
     wb_val: Optional[Workbook] = None
     ws_val: Optional[Worksheet] = None
 
@@ -176,7 +182,7 @@ def load_template_grid(template_xlsx: str | Path) -> Tuple[Workbook, List[GridSl
                     unix_cell_to_keep = u_eval
                     unix_ms = float(u_eval)
             elif unix_raw is not None:
-                unix_ms = float(unix_raw)
+                unix_ms = float(cast(float, unix_raw))
 
             if ts_raw is None and unix_ms is not None:
                 ts_ns = int(round(unix_ms * 1e6))
@@ -192,7 +198,7 @@ def load_template_grid(template_xlsx: str | Path) -> Tuple[Workbook, List[GridSl
             slots.append(
                 GridSlot(
                     timestamp_str=ts_str,
-                    unix_timestamp_ms=float(unix_ms),
+                    unix_timestamp_ms=float(cast(float, unix_ms)),
                     timestamp_ns=ts_ns,
                     raw_timestamp_cell=ts_raw,
                     raw_unix_cell=unix_cell_to_keep,
@@ -208,24 +214,26 @@ def load_template_grid(template_xlsx: str | Path) -> Tuple[Workbook, List[GridSl
 def build_synthetic_grid(start_ns: int, end_ns: int, step_ms: int = 100) -> Tuple[Workbook, List[GridSlot]]:
     """
     Create a fresh 19-column workbook & 100 ms UTC grid when no official template .xlsx is provided.
-    Grid ticks lie within [start_ns, end_ns] so pre-takeoff timestamps are not emitted before GT start.
+    Grid ticks lie on exact `step_ms` boundaries inside `[start_ns, end_ns]`; if a narrow extrapolation
+    span straddles no `step_ms` multiple, emits a single ceiling `step_ms` UTC boundary tick.
     """
     if end_ns < start_ns:
         raise ValueError(f"end_ns ({end_ns}) must be >= start_ns ({start_ns})")
 
     wb = Workbook()
-    ws = wb.active
+    ws: Worksheet = cast(Worksheet, wb.active)
     ws.title = "Submission"
-    cast(Worksheet, ws).append(SUBMISSION_COLUMNS)
+    ws.append(SUBMISSION_COLUMNS)
 
     step_ns = step_ms * 1_000_000
-    # First 100 ms boundary >= start_ns (avoids emitting a slot prior to first GT timestamp)
-    t = ((start_ns + step_ns - 1) // step_ns) * step_ns
-    if t > end_ns:
-        t = start_ns
+    t_first = ((start_ns + step_ns - 1) // step_ns) * step_ns
+    if t_first > end_ns:
+        tick_ns_list = [t_first]
+    else:
+        tick_ns_list = list(range(t_first, end_ns + 1, step_ns))
 
     slots: List[GridSlot] = []
-    while t <= end_ns:
+    for t in tick_ns_list:
         ts_str = pd.Timestamp(t, tz="UTC").strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         unix_ms = t / 1e6
         slots.append(
@@ -237,26 +245,22 @@ def build_synthetic_grid(start_ns: int, end_ns: int, step_ms: int = 100) -> Tupl
                 raw_unix_cell=unix_ms,
             )
         )
-        t += step_ns
 
     return wb, slots
 
 
 def _resolve_formula_list_options(wb: Workbook, ws: Worksheet, formula1: Optional[str]) -> Optional[Tuple[str, ...]]:
-    """Extract allowed list strings from an openpyxl DataValidation formula1 (inline or sheet range)."""
     if not formula1:
         return None
     f = str(formula1).strip()
     if not f:
         return None
 
-    # Case 1: Inline quoted comma-separated list, e.g. '"Fixed Wing UAS,Rotary Wing UAS,..."'
     if (f.startswith('"') and f.endswith('"')) or (not f.startswith("=") and "," in f and ":" not in f):
         inner = f[1:-1] if (f.startswith('"') and f.endswith('"')) else f
         opts = tuple(part.strip() for part in inner.split(",") if part.strip())
         return opts if opts else None
 
-    # Case 2: Worksheet / cross-sheet range reference, e.g. '=Lists!$A$2:$A$9' or '=$Z$2:$Z$10'
     ref = f[1:].strip() if f.startswith("=") else f
     target_ws = ws
     if "!" in ref:
@@ -287,10 +291,6 @@ def _resolve_formula_list_options(wb: Workbook, ws: Worksheet, formula1: Optiona
 
 
 def extract_workbook_dropdown_enums(wb: Workbook, ws: Optional[Worksheet] = None) -> Dict[int, Tuple[str, ...]]:
-    """
-    Inspect worksheet DataValidations on categorical columns (0-indexed 12, 14..18)
-    and return effective allowed enum tuples (falling back to Table C.2-C.4 defaults).
-    """
     ws = ws or _find_submission_worksheet(wb)
     effective: Dict[int, Tuple[str, ...]] = dict(DEFAULT_CATEGORICAL_ENUMS)
 
@@ -313,40 +313,38 @@ def extract_workbook_dropdown_enums(wb: Workbook, ws: Optional[Worksheet] = None
 
 
 def _harmonize_enum_value(val: str, allowed: Sequence[str]) -> str:
-    """Match categorical string to exact template dropdown spelling (e.g. 'Not applicable' vs 'Not Applicable')."""
     if val in allowed:
         return val
     val_low = val.strip().lower()
     for cand in allowed:
         if cand.strip().lower() == val_low:
             return cand
-    # Known DJI Ocusyinc / Ocusync spelling drift between Table C.4 and standard templates
     if val_low in ("dji ocusyinc", "dji ocusync"):
         for cand in allowed:
             if cand.strip().lower() in ("dji ocusyinc", "dji ocusync"):
                 return cand
+    if val_low in ("clutter", "none", ""):
+        for cand in allowed:
+            if cand.strip().lower() == "unknown":
+                return cand
     return val
 
 
-def _round_spd_upper_triangle(c_neu: np.ndarray, decimals: int = 6) -> Tuple[float, float, float, float, float, float]:
-    """
-    Symmetrize, clamp eigenvalues to MIN_EXPORT_COV_EIG_M2, and round to `decimals` places
-    while ensuring the rounded 3x3 matrix remains strictly positive-definite after rounding.
-    """
-    c_sym = 0.5 * (c_neu + c_neu.T)
-    eigvals, eigvecs = np.linalg.eigh(c_sym)
-    c_psd = (eigvecs * np.maximum(eigvals, MIN_EXPORT_COV_EIG_M2)) @ eigvecs.T
-    c_psd = 0.5 * (c_psd + c_psd.T)
+def _round_spd_upper_triangle(C_neu: np.ndarray, decimals: int = 6) -> Tuple[float, float, float, float, float, float]:
+    C_sym = 0.5 * (C_neu + C_neu.T)
+    eigvals, eigvecs = np.linalg.eigh(C_sym)
+    C_psd = (eigvecs * np.maximum(eigvals, MIN_EXPORT_COV_EIG_M2)) @ eigvecs.T
+    C_psd = 0.5 * (C_psd + C_psd.T)
 
-    c_nn = round(float(c_psd[0, 0]), decimals)
-    c_ne = round(float(c_psd[0, 1]), decimals)
-    c_nu = round(float(c_psd[0, 2]), decimals)
-    c_ee = round(float(c_psd[1, 1]), decimals)
-    c_eu = round(float(c_psd[1, 2]), decimals)
-    c_uu = round(float(c_psd[2, 2]), decimals)
+    c_nn = round(float(C_psd[0, 0]), decimals)
+    c_ne = round(float(C_psd[0, 1]), decimals)
+    c_nu = round(float(C_psd[0, 2]), decimals)
+    c_ee = round(float(C_psd[1, 1]), decimals)
+    c_eu = round(float(C_psd[1, 2]), decimals)
+    c_uu = round(float(C_psd[2, 2]), decimals)
 
-    c_chk = np.array([[c_nn, c_ne, c_nu], [c_ne, c_ee, c_eu], [c_nu, c_eu, c_uu]], dtype=np.float64)
-    min_eig = float(np.min(np.linalg.eigvalsh(c_chk)))
+    C_chk = np.array([[c_nn, c_ne, c_nu], [c_ne, c_ee, c_eu], [c_nu, c_eu, c_uu]], dtype=np.float64)
+    min_eig = float(np.min(np.linalg.eigvalsh(C_chk)))
     if min_eig < 1e-5:
         bump = max(MIN_EXPORT_COV_EIG_M2 - min_eig, MIN_EXPORT_COV_EIG_M2)
         c_nn = round(c_nn + bump, decimals)
@@ -356,23 +354,107 @@ def _round_spd_upper_triangle(c_neu: np.ndarray, decimals: int = 6) -> Tuple[flo
     return c_nn, c_ne, c_nu, c_ee, c_eu, c_uu
 
 
-def format_submission_row(
-    slot: GridSlot,
-    track: SampledTrackState,
+def _safe_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+        return f if np.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_sample_uuid(sample: TrackSampleLike) -> str:
+    uid = getattr(sample, "track_uuid", None)
+    if uid is None:
+        uid = getattr(sample, "track_id", "Unknown")
+    return str(uid).strip()
+
+
+def _extract_sample_pos_neu(sample: TrackSampleLike) -> np.ndarray:
+    pos = getattr(sample, "pos_neu", None)
+    if pos is not None:
+        return np.asarray(pos, dtype=np.float64)[:3]
+    for vec_attr in ("x_post", "x", "state"):
+        vec = getattr(sample, vec_attr, None)
+        if vec is not None:
+            return np.asarray(vec, dtype=np.float64)[:3]
+    raise AttributeError(f"Track sample {type(sample).__name__} has neither pos_neu nor x_post.")
+
+
+def _extract_sample_cov_pos_neu(sample: TrackSampleLike) -> np.ndarray:
+    for cov_attr in ("cov_pos_neu", "P_post", "P"):
+        cov = getattr(sample, cov_attr, None)
+        if cov is not None:
+            return np.asarray(cov, dtype=np.float64)[:3, :3]
+    raise AttributeError(f"Track sample {type(sample).__name__} has no 3x3 position covariance attribute.")
+
+
+def _extract_sample_attrs(sample: TrackSampleLike) -> Any:
+    for attr_name in ("attrs", "attributes", "attr_snapshot"):
+        sub = getattr(sample, attr_name, None)
+        if sub is not None:
+            return sub
+    return sample
+
+
+def _extract_sample_uas_confidence(sample: TrackSampleLike) -> float:
+    """
+    Resolve target identification confidence score s_UAS = 1 - P(Clutter | Z_{1:k})
+    for operating-point filtering and precision-recall threshold sweeps (Math Spec §2.3).
+    """
+    attrs = _extract_sample_attrs(sample)
+    for obj in (sample, attrs):
+        for field_name in ("uas_confidence", "uas_probability", "uas_prob"):
+            val = _safe_float(getattr(obj, field_name, None))
+            if val is not None:
+                return float(np.clip(val, 0.0, 1.0))
+
+    for obj in (attrs, sample):
+        for cl_name in ("clutter_prob", "clutter_probability"):
+            c_val = _safe_float(getattr(obj, cl_name, None))
+            if c_val is not None:
+                return float(np.clip(1.0 - c_val, 0.0, 1.0))
+
+    cls_conf = _safe_float(getattr(attrs, "classification_confidence", None))
+    if cls_conf is not None:
+        return float(np.clip(cls_conf, 0.0, 1.0))
+
+    cls_str = str(getattr(attrs, "classification", "Unknown")).strip().lower()
+    return 0.0 if cls_str == "clutter" else 1.0
+
+
+def _passes_conf_threshold(sample: TrackSampleLike, conf_threshold: Optional[float]) -> bool:
+    if conf_threshold is None or float(conf_threshold) <= 0.0:
+        return True
+    return _extract_sample_uas_confidence(sample) >= float(conf_threshold) - 1e-12
+
+
+def _format_track_row_cells(
+    ts_cell: Any,
+    unix_cell: Any,
+    sample: TrackSampleLike,
     frame: LocalNEUFrame,
     allowed_enums: Optional[Dict[int, Sequence[str]]] = None,
+    *,
+    use_uas_conf_column: bool = False,
 ) -> List[Any]:
-    """Convert a SampledTrackState into a 19-element submission row with target-centered NEU covariance."""
-    lla = frame.neu_to_lla(track.pos_neu)
+    pos_neu = _extract_sample_pos_neu(sample)
+    cov_pos_neu = _extract_sample_cov_pos_neu(sample)
+    lla = frame.neu_to_lla(pos_neu)
     lat_deg, lon_deg, alt_m = float(lla[0]), float(lla[1]), float(lla[2])
 
-    c_neu = frame.rotate_cov_to_target_neu(track.cov_pos_neu, lat_deg, lon_deg)
-    c_nn, c_ne, c_nu, c_ee, c_eu, c_uu = _round_spd_upper_triangle(c_neu, decimals=6)
+    C_neu = frame.rotate_cov_to_target_neu(cov_pos_neu, lat_deg, lon_deg)
+    c_nn, c_ne, c_nu, c_ee, c_eu, c_uu = _round_spd_upper_triangle(C_neu, decimals=6)
 
     enums = allowed_enums or DEFAULT_CATEGORICAL_ENUMS
-    a = track.attrs
-    ts_cell = slot.raw_timestamp_cell if slot.raw_timestamp_cell is not None else slot.timestamp_str
-    unix_cell = slot.raw_unix_cell if slot.raw_unix_cell is not None else slot.unix_timestamp_ms
+    a = _extract_sample_attrs(sample)
+
+    if use_uas_conf_column:
+        conf_val = _extract_sample_uas_confidence(sample)
+    else:
+        raw_cls_conf = _safe_float(getattr(a, "classification_confidence", None))
+        conf_val = raw_cls_conf if raw_cls_conf is not None else _extract_sample_uas_confidence(sample)
 
     return [
         ts_cell,
@@ -386,25 +468,81 @@ def format_submission_row(
         c_ee,
         c_eu,
         c_uu,
-        track.track_uuid,
-        _harmonize_enum_value(a.classification, cast(Sequence, enums.get(12, CLASSIFICATION_ENUM))),
-        round(float(np.clip(a.classification_confidence, 0.0, 1.0)), 4),
-        _harmonize_enum_value(a.identity, cast(Sequence, enums.get(14, IDENTITY_ENUM))),
-        _harmonize_enum_value(a.uav_model, cast(Sequence, enums.get(15, UAV_MODEL_ENUM))),
-        _harmonize_enum_value(a.protocol, cast(Sequence, enums.get(16, PROTOCOL_ENUM))),
-        _harmonize_enum_value(a.serial_number, cast(Sequence, enums.get(17, SERIAL_NUMBER_ENUM))),
-        _harmonize_enum_value(a.signal_frequency_band, cast(Sequence, enums.get(18, FREQ_BAND_ENUM))),
+        _extract_sample_uuid(sample),
+        _harmonize_enum_value(
+            str(getattr(a, "classification", "Unknown")),
+            cast(Sequence[str], enums.get(12, CLASSIFICATION_ENUM)),
+        ),
+        round(float(np.clip(conf_val, 0.0, 1.0)), 4),
+        _harmonize_enum_value(
+            str(getattr(a, "identity", "Unknown")),
+            cast(Sequence[str], enums.get(14, IDENTITY_ENUM)),
+        ),
+        _harmonize_enum_value(
+            str(getattr(a, "uav_model", "Unknown")),
+            cast(Sequence[str], enums.get(15, UAV_MODEL_ENUM)),
+        ),
+        _harmonize_enum_value(
+            str(getattr(a, "protocol", "Unknown")),
+            cast(Sequence[str], enums.get(16, PROTOCOL_ENUM)),
+        ),
+        _harmonize_enum_value(
+            str(getattr(a, "serial_number", "Unknown")),
+            cast(Sequence[str], enums.get(17, SERIAL_NUMBER_ENUM)),
+        ),
+        _harmonize_enum_value(
+            str(getattr(a, "signal_frequency_band", "Unknown")),
+            cast(Sequence[str], enums.get(18, FREQ_BAND_ENUM)),
+        ),
     ]
 
 
-def _safe_float(val: Any) -> Optional[float]:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        f = float(val)
-        return f if np.isfinite(f) else None
-    except (TypeError, ValueError):
-        return None
+def format_submission_row(
+    slot: GridSlot,
+    track: TrackSampleLike,
+    frame: LocalNEUFrame,
+    allowed_enums: Optional[Dict[int, Sequence[str]]] = None,
+) -> List[Any]:
+    ts_cell = slot.raw_timestamp_cell if slot.raw_timestamp_cell is not None else slot.timestamp_str
+    unix_cell = slot.raw_unix_cell if slot.raw_unix_cell is not None else slot.unix_timestamp_ms
+    return _format_track_row_cells(ts_cell, unix_cell, track, frame, allowed_enums=allowed_enums)
+
+
+def format_native_track_row(
+    sample: TrackSampleLike,
+    frame: LocalNEUFrame,
+    allowed_enums: Optional[Dict[int, Sequence[str]]] = None,
+    *,
+    use_uas_conf_column: bool = False,
+) -> List[Any]:
+    ts_ns = int(getattr(sample, "timestamp_ns"))
+    ts_str = pd.Timestamp(ts_ns, tz="UTC").strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    unix_ms = ts_ns / 1e6
+    return _format_track_row_cells(
+        ts_str,
+        unix_ms,
+        sample,
+        frame,
+        allowed_enums=allowed_enums,
+        use_uas_conf_column=use_uas_conf_column,
+    )
+
+
+def write_tracks_csv(rows: Sequence[Sequence[Any]], out_csv: str | Path) -> Path:
+    """Serialize 19-column native or 100 ms grid track rows to a UTF-8 CSV file."""
+    csv_target = Path(out_csv)
+    csv_target.parent.mkdir(parents=True, exist_ok=True)
+    normalized_rows: List[List[Any]] = []
+    for row in rows:
+        r_list = list(row)
+        if r_list and isinstance(r_list[0], datetime.datetime):
+            dt_utc = pd.Timestamp(r_list[0])
+            dt_utc = dt_utc.tz_localize("UTC") if dt_utc.tzinfo is None else dt_utc.tz_convert("UTC")
+            r_list[0] = dt_utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        normalized_rows.append(r_list)
+    df = pd.DataFrame(normalized_rows, columns=SUBMISSION_COLUMNS)
+    df.to_csv(csv_target, index=False)
+    return csv_target
 
 
 def validate_submission_rows(
@@ -412,7 +550,6 @@ def validate_submission_rows(
     allowed_enums: Optional[Dict[int, Sequence[str]]] = None,
     expected_slots: Optional[Sequence[GridSlot]] = None,
 ) -> List[str]:
-    """Run strict contract validation against Rules 1-5 and Tables C.1-C.4 before saving .xlsx."""
     errors: List[str] = []
     enums = allowed_enums or DEFAULT_CATEGORICAL_ENUMS
 
@@ -446,7 +583,6 @@ def validate_submission_rows(
             observed_slot_keys.append(slot_pair)
             last_slot_key = slot_pair
 
-        # Empty track row (Rule II: no active tracks -> only timestamp & unix_timestamp filled)
         if all(v is None for v in row[2:]):
             if ts_key in has_track_row_by_ts or ts_key in has_empty_row_by_ts:
                 if _add_err(f"Row {idx}: duplicate or mixed empty/populated rows at timestamp '{ts_key}'"):
@@ -480,8 +616,8 @@ def validate_submission_rows(
                 return errors
         else:
             c_nn, c_ne, c_nu, c_ee, c_eu, c_uu = [float(v) for v in cov_floats]  # type: ignore[arg-type]
-            c = np.array([[c_nn, c_ne, c_nu], [c_ne, c_ee, c_eu], [c_nu, c_eu, c_uu]], dtype=np.float64)
-            min_eig = float(np.min(np.linalg.eigvalsh(c)))
+            C = np.array([[c_nn, c_ne, c_nu], [c_ne, c_ee, c_eu], [c_nu, c_eu, c_uu]], dtype=np.float64)
+            min_eig = float(np.min(np.linalg.eigvalsh(C)))
             if c_nn < 0.0 or c_ee < 0.0 or c_uu < 0.0 or min_eig < -1e-9:
                 if _add_err(f"Row {idx}: non-PSD NEU covariance (min_eig={min_eig:.3e})"):
                     return errors
@@ -540,7 +676,6 @@ def validate_submission_rows(
 
 
 def _stretch_submission_data_validations(ws: Worksheet, final_row: int) -> None:
-    """Extend data-validation ranges on columns 1..19 without touching helper columns >= 20."""
     if final_row < 2:
         return
     for dv in ws.data_validations.dataValidation:
@@ -569,28 +704,209 @@ def _stretch_submission_data_validations(ws: Worksheet, final_row: int) -> None:
         dv.sqref = " ".join(updated_ranges)
 
 
+def _dedup_samples_by_uuid_keep_latest(samples: Sequence[TrackSampleLike]) -> List[TrackSampleLike]:
+    """Ensure at most one row per track_uuid at an identical timestamp, retaining the latest update."""
+    by_uid: Dict[str, TrackSampleLike] = {}
+    order: List[str] = []
+    for smp in samples:
+        uid = _extract_sample_uuid(smp)
+        if uid not in by_uid:
+            order.append(uid)
+        by_uid[uid] = smp
+    return [by_uid[uid] for uid in order]
+
+
+def write_native_tracks_workbook(
+    native_samples: Sequence[TrackSampleLike],
+    frame: LocalNEUFrame,
+    out_xlsx: str | Path,
+    *,
+    conf_threshold: float = 0.30,
+    allowed_enums: Optional[Dict[int, Sequence[str]]] = None,
+    write_csv: bool = False,
+    csv_path: Optional[str | Path] = None,
+    write_candidates_sidecar: bool = True,
+) -> Dict[str, Any]:
+    """
+    v3.0 Default Track Exporter (Functional Spec §3 Algorithm 5 & §5.2):
+    Serializes non-interpolated `NativeTrackSample` emissions chronologically by `timestamp_ns`
+    into the 19-column `scenario_<N>_iteration_<M>.xlsx` schema without synthetic 100 ms grid
+    resampling or empty grid rows. Cleanly saves a header-only 19-column workbook when zero
+    confirmed tracks meet `conf_threshold`.
+    """
+    eff_enums = dict(allowed_enums) if allowed_enums is not None else dict(DEFAULT_CATEGORICAL_ENUMS)
+
+    indexed_all = sorted(
+        enumerate(native_samples),
+        key=lambda pair: (int(getattr(pair[1], "timestamp_ns", 0)), pair[0]),
+    )
+    ordered_all = [smp for _, smp in indexed_all]
+
+    kept_samples: List[TrackSampleLike] = []
+    filtered_out_count = 0
+    has_distinct_uas_conf = False
+
+    for smp in ordered_all:
+        uas_c = _extract_sample_uas_confidence(smp)
+        attrs = _extract_sample_attrs(smp)
+        cls_c = _safe_float(getattr(attrs, "classification_confidence", None))
+        if cls_c is not None and abs(uas_c - cls_c) > 1e-4:
+            has_distinct_uas_conf = True
+
+        if _passes_conf_threshold(smp, conf_threshold):
+            kept_samples.append(smp)
+        else:
+            filtered_out_count += 1
+
+    # Group by formatted ISO-8601 UTC timestamp string so simultaneous multi-channel scans
+    # updating the same track_uuid emit a single consolidated posterior row at t_k.
+    grouped_kept: Dict[str, List[TrackSampleLike]] = {}
+    ts_key_order: List[str] = []
+    for smp in kept_samples:
+        ts_ns = int(getattr(smp, "timestamp_ns"))
+        ts_key = pd.Timestamp(ts_ns, tz="UTC").strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        if ts_key not in grouped_kept:
+            grouped_kept[ts_key] = []
+            ts_key_order.append(ts_key)
+        grouped_kept[ts_key].append(smp)
+
+    rows: List[List[Any]] = []
+    unique_uuids: Set[str] = set()
+    multi_target_timestamps = 0
+
+    for ts_key in ts_key_order:
+        dedup_at_ts = _dedup_samples_by_uuid_keep_latest(grouped_kept[ts_key])
+        if len(dedup_at_ts) > 1:
+            multi_target_timestamps += 1
+        for smp in dedup_at_ts:
+            unique_uuids.add(_extract_sample_uuid(smp))
+            rows.append(format_native_track_row(smp, frame, allowed_enums=eff_enums))
+
+    errors = validate_submission_rows(rows, allowed_enums=eff_enums, expected_slots=None)
+    if errors:
+        raise ValueError("Native track workbook validation failed:\n" + "\n".join(errors))
+
+    out_path = Path(out_xlsx)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    written_csv_path: Optional[Path] = None
+    ws_title = "Submission"
+
+    if out_path.suffix.lower() == ".csv":
+        written_csv_path = write_tracks_csv(rows, out_path)
+    else:
+        wb = Workbook()
+        ws: Worksheet = cast(Worksheet, wb.active)
+        ws.title = ws_title
+        ws.append(SUBMISSION_COLUMNS)
+        for row_vals in rows:
+            ws.append(row_vals)
+        wb.save(out_path)
+
+        if write_csv or csv_path is not None:
+            target_csv = Path(csv_path) if csv_path is not None else out_path.with_suffix(".csv")
+            written_csv_path = write_tracks_csv(rows, target_csv)
+
+    # Emit unthresholded sweep candidates sidecar when operating-point filtering truncated
+    # lower-confidence tracks (0 < s_UAS < conf_threshold) so Stage 4 PR sweeps span [0.05, 0.95].
+    candidates_sidecar_path: Optional[Path] = None
+    if (
+        write_candidates_sidecar
+        and out_path.suffix.lower() != ".csv"
+        and (filtered_out_count > 0 or has_distinct_uas_conf)
+    ):
+        grouped_cand: Dict[str, List[TrackSampleLike]] = {}
+        cand_ts_order: List[str] = []
+        for smp in ordered_all:
+            if _extract_sample_uas_confidence(smp) <= 0.0:
+                continue
+            ts_ns = int(getattr(smp, "timestamp_ns"))
+            ts_key = pd.Timestamp(ts_ns, tz="UTC").strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            if ts_key not in grouped_cand:
+                grouped_cand[ts_key] = []
+                cand_ts_order.append(ts_key)
+            grouped_cand[ts_key].append(smp)
+
+        cand_rows: List[List[Any]] = []
+        for ts_key in cand_ts_order:
+            for smp in _dedup_samples_by_uuid_keep_latest(grouped_cand[ts_key]):
+                cand_rows.append(
+                    format_native_track_row(
+                        smp,
+                        frame,
+                        allowed_enums=eff_enums,
+                        use_uas_conf_column=True,
+                    )
+                )
+        candidates_sidecar_path = write_tracks_csv(
+            cand_rows,
+            out_path.with_name(f"{out_path.stem}.candidates.csv"),
+        )
+
+    return {
+        "output_file": str(out_path),
+        "csv_file": str(written_csv_path) if written_csv_path is not None else None,
+        "candidates_file": str(candidates_sidecar_path) if candidates_sidecar_path is not None else None,
+        "worksheet": ws_title,
+        "interpolation_mode": "native_no_interpolation",
+        "conf_threshold": float(conf_threshold),
+        "native_timestamps": len(ts_key_order),
+        "grid_timestamps": len(ts_key_order),
+        "total_input_samples": len(ordered_all),
+        "filtered_below_conf_samples": int(filtered_out_count),
+        "total_output_rows": len(rows),
+        "empty_timestamps": 0,
+        "multi_target_timestamps": multi_target_timestamps,
+        "unique_confirmed_tracks": len(unique_uuids),
+    }
+
+
 def write_submission_workbook(
     wb: Workbook,
     slots: List[GridSlot],
     samples_by_slot: Dict[int, List[SampledTrackState]],
     frame: LocalNEUFrame,
     out_xlsx: str | Path,
+    *,
+    conf_threshold: float = 0.30,
+    allowed_enums: Optional[Dict[int, Sequence[str]]] = None,
+    write_csv: bool = False,
+    csv_path: Optional[str | Path] = None,
+    write_candidates_sidecar: bool = True,
 ) -> Dict[str, Any]:
     """
-    Populate workbook according to the 5 submission rules, synchronize dropdown spellings
-    with the template's DataValidations, validate every row, preserve styles & auxiliary columns,
-    and save to `out_xlsx`.
+    Write 100 ms UTC time-interpolated track states (`--time-interpolation` mode)
+    preserving template grid slots, cell formatting, and dropdown validations.
     """
     ws = _find_submission_worksheet(wb)
-    allowed_enums = extract_workbook_dropdown_enums(wb, ws)
+    eff_enums: Dict[int, Sequence[str]] = (
+        dict(allowed_enums)
+        if allowed_enums is not None
+        else cast(Dict[int, Sequence[str]], extract_workbook_dropdown_enums(wb, ws))
+    )
 
     rows: List[List[Any]] = []
     empty_timestamps = 0
     multi_target_timestamps = 0
     unique_uuids: Set[str] = set()
+    filtered_out_count = 0
+    has_distinct_uas_conf = False
 
     for slot_idx, slot in enumerate(slots):
-        active = samples_by_slot.get(slot_idx, [])
+        raw_slot_samples = samples_by_slot.get(slot_idx, [])
+        kept_slot: List[TrackSampleLike] = []
+        for tr in raw_slot_samples:
+            uas_c = _extract_sample_uas_confidence(tr)
+            attrs = _extract_sample_attrs(tr)
+            cls_c = _safe_float(getattr(attrs, "classification_confidence", None))
+            if cls_c is not None and abs(uas_c - cls_c) > 1e-4:
+                has_distinct_uas_conf = True
+
+            if _passes_conf_threshold(tr, conf_threshold):
+                kept_slot.append(tr)
+            else:
+                filtered_out_count += 1
+
+        active = _dedup_samples_by_uuid_keep_latest(kept_slot)
         if not active:
             ts_cell = slot.raw_timestamp_cell if slot.raw_timestamp_cell is not None else slot.timestamp_str
             unix_cell = slot.raw_unix_cell if slot.raw_unix_cell is not None else slot.unix_timestamp_ms
@@ -600,62 +916,105 @@ def write_submission_workbook(
             if len(active) > 1:
                 multi_target_timestamps += 1
             for tr in active:
-                unique_uuids.add(tr.track_uuid)
-                rows.append(format_submission_row(slot, tr, frame, allowed_enums=allowed_enums))
+                unique_uuids.add(_extract_sample_uuid(tr))
+                rows.append(format_submission_row(slot, tr, frame, allowed_enums=eff_enums))
 
-    errors = validate_submission_rows(rows, allowed_enums=allowed_enums, expected_slots=slots)
+    errors = validate_submission_rows(rows, allowed_enums=eff_enums, expected_slots=slots)
     if errors:
         raise ValueError("Submission validation failed:\n" + "\n".join(errors))
 
-    # Capture prototype cell formatting from Row 2 (columns 1..19) before overwriting
-    proto_styles: List[Dict[str, Any]] = []
-    has_proto = ws.max_row >= 2
-    if has_proto:
-        for c in range(1, 20):
-            cell = ws.cell(row=2, column=c)
-            proto_styles.append(
-                {
-                    "number_format": cell.number_format,
-                    "has_style": cell.has_style,
-                    "font": shallow_copy(cell.font) if cell.has_style else None,
-                    "fill": shallow_copy(cell.fill) if cell.has_style else None,
-                    "border": shallow_copy(cell.border) if cell.has_style else None,
-                    "alignment": shallow_copy(cell.alignment) if cell.has_style else None,
-                }
-            )
-
-    prev_max_row = ws.max_row
-    for r_offset, row_vals in enumerate(rows):
-        r_excel = 2 + r_offset
-        need_style = has_proto and (r_excel > prev_max_row)
-        for c_offset, val in enumerate(row_vals):
-            cell = ws.cell(row=r_excel, column=1 + c_offset, value=val)
-            if has_proto:
-                st = proto_styles[c_offset]
-                cell.number_format = st["number_format"]
-                if need_style and st["has_style"]:
-                    cell.font = shallow_copy(st["font"])
-                    cell.fill = shallow_copy(st["fill"])
-                    cell.border = shallow_copy(st["border"])
-                    cell.alignment = shallow_copy(st["alignment"])
-
-    # Clear columns 1..19 on any trailing pre-existing rows without deleting auxiliary columns >= 20
-    final_row = 1 + len(rows)
-    if prev_max_row > final_row:
-        for r_clear in range(final_row + 1, prev_max_row + 1):
-            for c_clear in range(1, 20):
-                ws.cell(row=r_clear, column=c_clear, value=None)
-
-    _stretch_submission_data_validations(ws, final_row=final_row)
-
     out_path = Path(out_xlsx)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    wb.save(out_path)
+    written_csv_path: Optional[Path] = None
+
+    if out_path.suffix.lower() == ".csv":
+        written_csv_path = write_tracks_csv(rows, out_path)
+    else:
+        proto_styles: List[Dict[str, Any]] = []
+        has_proto = ws.max_row >= 2
+        if has_proto:
+            for c in range(1, 20):
+                cell = ws.cell(row=2, column=c)
+                proto_styles.append(
+                    {
+                        "number_format": cell.number_format,
+                        "has_style": cell.has_style,
+                        "font": shallow_copy(cell.font) if cell.has_style else None,
+                        "fill": shallow_copy(cell.fill) if cell.has_style else None,
+                        "border": shallow_copy(cell.border) if cell.has_style else None,
+                        "alignment": shallow_copy(cell.alignment) if cell.has_style else None,
+                    }
+                )
+
+        prev_max_row = ws.max_row
+        for r_offset, row_vals in enumerate(rows):
+            r_excel = 2 + r_offset
+            need_style = has_proto and (r_excel > prev_max_row)
+            for c_offset, val in enumerate(row_vals):
+                cell = ws.cell(row=r_excel, column=1 + c_offset, value=val)
+                if has_proto:
+                    st = proto_styles[c_offset]
+                    cell.number_format = st["number_format"]
+                    if need_style and st["has_style"]:
+                        cell.font = shallow_copy(st["font"])
+                        cell.fill = shallow_copy(st["fill"])
+                        cell.border = shallow_copy(st["border"])
+                        cell.alignment = shallow_copy(st["alignment"])
+
+        final_row = 1 + len(rows)
+        if prev_max_row > final_row:
+            for r_clear in range(final_row + 1, prev_max_row + 1):
+                for c_clear in range(1, 20):
+                    ws.cell(row=r_clear, column=c_clear, value=None)
+
+        _stretch_submission_data_validations(ws, final_row=final_row)
+        wb.save(out_path)
+
+        if write_csv or csv_path is not None:
+            target_csv = Path(csv_path) if csv_path is not None else out_path.with_suffix(".csv")
+            written_csv_path = write_tracks_csv(rows, target_csv)
+
+    candidates_sidecar_path: Optional[Path] = None
+    if (
+        write_candidates_sidecar
+        and out_path.suffix.lower() != ".csv"
+        and (filtered_out_count > 0 or has_distinct_uas_conf)
+    ):
+        cand_rows: List[List[Any]] = []
+        for slot_idx, slot in enumerate(slots):
+            pos_cands = _dedup_samples_by_uuid_keep_latest(
+                [tr for tr in samples_by_slot.get(slot_idx, []) if _extract_sample_uas_confidence(tr) > 0.0]
+            )
+            ts_cell = slot.raw_timestamp_cell if slot.raw_timestamp_cell is not None else slot.timestamp_str
+            unix_cell = slot.raw_unix_cell if slot.raw_unix_cell is not None else slot.unix_timestamp_ms
+            if not pos_cands:
+                cand_rows.append([ts_cell, unix_cell] + [None] * 17)
+            else:
+                for tr in pos_cands:
+                    cand_rows.append(
+                        _format_track_row_cells(
+                            ts_cell,
+                            unix_cell,
+                            tr,
+                            frame,
+                            allowed_enums=eff_enums,
+                            use_uas_conf_column=True,
+                        )
+                    )
+        candidates_sidecar_path = write_tracks_csv(
+            cand_rows,
+            out_path.with_name(f"{out_path.stem}.candidates.csv"),
+        )
 
     return {
         "output_file": str(out_path),
+        "csv_file": str(written_csv_path) if written_csv_path is not None else None,
+        "candidates_file": str(candidates_sidecar_path) if candidates_sidecar_path is not None else None,
         "worksheet": ws.title,
+        "interpolation_mode": "time_interpolated_100ms",
+        "conf_threshold": float(conf_threshold),
         "grid_timestamps": len(slots),
+        "filtered_below_conf_samples": int(filtered_out_count),
         "total_output_rows": len(rows),
         "empty_timestamps": empty_timestamps,
         "multi_target_timestamps": multi_target_timestamps,

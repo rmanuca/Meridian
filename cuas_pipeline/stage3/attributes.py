@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import ast
 from collections import defaultdict
+import dataclasses
 from dataclasses import dataclass
 import json
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 import numpy as np
 
-from stage1.models import CanonicalMeasurement
+from stage1.models import CanonicalMeasurement, FriendlyUASPriors
 
 # Official submission dropdown enumerations (Tables C.2, C.3, C.4)
 CLASSIFICATION_ENUM = (
@@ -97,16 +98,17 @@ RAW_CLASS_LIKELIHOOD: Dict[str, np.ndarray] = {
 _LABEL_MATCH_RULES: List[Tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bmanned\s+fixed\s+wing\b"), "manned fixed wing"),
     (re.compile(r"\bmanned\s+rotary\s+wing\b"), "manned rotary wing"),
-    (re.compile(r"\buav\s+fixed\s+wing\b"), "uav fixed wing"),
-    (re.compile(r"\buav\s+rotary\s+wing\b"), "uav rotary wing"),
-    (re.compile(r"\buav\s+transmitter\b"), "uav transmitter"),
+    (re.compile(r"\b(?:uav|uas)\s+fixed\s+wing\b|\bfixed\s+wing\s+(?:uav|uas)\b"), "uav fixed wing"),
+    (re.compile(r"\b(?:uav|uas)\s+rotary\s+wing\b|\brotary\s+wing\s+(?:uav|uas)\b"), "uav rotary wing"),
+    (re.compile(r"\b(?:uav|uas)\s+transmitter\b|\btransmitter\s+(?:uav|uas)\b"), "uav transmitter"),
     (re.compile(r"\bem\s+transmitter\b"), "em transmitter"),
     (re.compile(r"\bfixed\s+object\b"), "fixed object"),
     (re.compile(r"\bland\s+vehicle\b"), "land vehicle"),
     (re.compile(r"\bsea\s+vessel\b"), "sea vessel"),
     (re.compile(r"\bair\s+vehicle\b"), "air vehicle"),
     (re.compile(r"\bfixed\s+wing\b"), "fixed_wing"),
-    (re.compile(r"\buav\b"), "uav"),
+    (re.compile(r"\brotary\s+wing\b|\bmulti\s*rotor\b|\bquadcopter\b"), "uav rotary wing"),
+    (re.compile(r"\b(?:uav|uas)\b"), "uav"),
     (re.compile(r"\bbird\b"), "bird"),
     (re.compile(r"\banimal\b"), "animal"),
     (re.compile(r"\bhome\b"), "home"),
@@ -114,15 +116,15 @@ _LABEL_MATCH_RULES: List[Tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bunknown\b"), "unknown"),
 ]
 
-# Modality reliability multipliers for classification log-odds updates
+# Modality reliability multipliers w_mod in [0.4, 1.2] (Math Spec v3.0 Section 2.3)
 MODALITY_CLASS_WEIGHT: Dict[str, float] = {
-    "PASSIVE-RF": 0.95,
-    "CYBER": 1.35,
-    "CAMERA": 1.25,
-    "EO/IR": 1.25,
-    "UTM": 1.30,
-    "RADAR": 0.55,
-    "ACOUSTIC": 0.65,
+    "PASSIVE-RF": 0.90,
+    "CYBER": 1.20,
+    "CAMERA": 1.10,
+    "EO/IR": 1.10,
+    "UTM": 1.20,
+    "RADAR": 0.50,
+    "ACOUSTIC": 0.60,
 }
 
 # Regex matchers mapping raw metadata text onto Table C.4 canonical dropdown values
@@ -137,8 +139,14 @@ MODEL_PATTERNS: List[Tuple[re.Pattern[str], str]] = [
 ]
 
 # Known out-of-vocabulary UAV models in scenario archives (map to "Unknown" rather than "Not Applicable")
-OOV_FIXED_WING_MODEL_RE = re.compile(r"\b(?:heidrun|vector)\b", re.I)
-OOV_ROTARY_MODEL_RE = re.compile(r"\bskyranger\b", re.I)
+OOV_FIXED_WING_MODEL_RE = re.compile(
+    r"\b(?:heidrun|quantum\s*vector|vector|rq(?:[-\s]?\d+[a-z0-9]*)?)\b",
+    re.I,
+)
+OOV_ROTARY_MODEL_RE = re.compile(
+    r"\b(?:skyranger|skydio(?:\s*x10d?)?|x10d)\b",
+    re.I,
+)
 EXPLICIT_MODEL_KEY_RE = re.compile(
     r"\b(?:uav_?model|manufacturer|platform|model)\s*['\"]?\s*[:=]\s*['\"]?([A-Za-z0-9_\- ]{2,})",
     re.I,
@@ -178,6 +186,25 @@ HOSTILE_ID_RE = re.compile(
     re.I,
 )
 
+_IGNORED_PRIOR_TOKENS = frozenset({
+    "",
+    "unknown",
+    "not applicable",
+    "n/a",
+    "na",
+    "none",
+    "null",
+    "nan",
+    "-",
+})
+
+_BROAD_ISM_BANDS = frozenset({"2400-2483.5", "5725-5850", "2200-2500"})
+
+_EXPLICIT_SERIAL_KEY_RE = re.compile(
+    r"\b(?:serial(?:_?number)?|serialnumber|drone_?id|uas_?id|sn)\s*['\"]?\s*[:=]\s*['\"]?([A-Za-z0-9\-]{4,})",
+    re.I,
+)
+
 
 @dataclass
 class TrackAttributesSnapshot:
@@ -189,6 +216,37 @@ class TrackAttributesSnapshot:
     serial_number: str
     signal_frequency_band: str
     clutter_prob: float
+    uas_confidence: float = -1.0
+    winning_class_prob: float = -1.0
+
+    def __post_init__(self) -> None:
+        if self.uas_confidence < 0.0:
+            self.uas_confidence = round(float(np.clip(1.0 - self.clutter_prob, 0.0, 1.0)), 4)
+        if self.winning_class_prob < 0.0:
+            self.winning_class_prob = float(self.classification_confidence)
+
+
+@dataclass(frozen=True)
+class _NormalizedFriendlyPriors:
+    serials: FrozenSet[str]
+    canonical_models: FrozenSet[str]
+    raw_model_patterns: Tuple[re.Pattern[str], ...]
+    protocols: FrozenSet[str]
+    freq_bands: FrozenSet[str]
+    freq_points_mhz: Tuple[float, ...]
+    freq_ranges_mhz: Tuple[Tuple[float, float], ...]
+
+    @property
+    def is_empty(self) -> bool:
+        return not (
+            self.serials
+            or self.canonical_models
+            or self.raw_model_patterns
+            or self.protocols
+            or self.freq_bands
+            or self.freq_points_mhz
+            or self.freq_ranges_mhz
+        )
 
 
 def _normalize_confidence(raw_conf: Any) -> Optional[float]:
@@ -213,7 +271,7 @@ def _modality_weight(modality: str, canonical_sensor_id: str = "") -> float:
         return MODALITY_CLASS_WEIGHT["CYBER"]
     if sid in {"VKYY", "QTVS"}:
         return MODALITY_CLASS_WEIGHT["UTM"]
-    if sid in {"WCFX", "NJQL", "FGIX"}:
+    if sid in {"WCFX", "WVFX", "NJQL", "FGIX"}:
         return MODALITY_CLASS_WEIGHT["CAMERA"]
     if sid in {"ILYS", "MMJJ", "ORFH", "SMFS", "IKJX", "OEPS", "GTYT"}:
         return MODALITY_CLASS_WEIGHT["PASSIVE-RF"]
@@ -227,7 +285,7 @@ def _modality_weight(modality: str, canonical_sensor_id: str = "") -> float:
     for k, w in MODALITY_CLASS_WEIGHT.items():
         if k in m:
             return w
-    return 0.6
+    return 0.60
 
 
 def _match_canonical_label(text: str) -> str:
@@ -364,24 +422,28 @@ def _freq_mhz_to_band(f_mhz: float, bw_mhz: float = 0.0) -> Optional[str]:
 def _numeric_to_mhz(val: float) -> Optional[float]:
     if not np.isfinite(val) or val <= 0.0:
         return None
-    if val >= 1e8:          # Hz (e.g., 2440000000 or 2.44e9)
+    if val >= 1e8:                # Hz (e.g., 2440000000 or 2.44e9)
         return val * 1e-6
-    if 1e5 <= val < 1e8:    # kHz
+    if 1e5 <= val < 1e8:          # kHz
         return val * 1e-3
     if 100.0 <= val <= 10_000.0:  # MHz
         return val
-    if 0.8 <= val <= 10.0:  # GHz
+    if 0.8 <= val <= 10.0:        # GHz
         return val * 1000.0
     return None
 
 
-def _extract_freq_band_with_evidence(text: str, signal_meta: Any = None) -> Tuple[Optional[str], bool]:
+def _extract_freq_details(
+    text: str,
+    signal_meta: Any = None,
+) -> Tuple[Optional[str], bool, List[float]]:
     """
-    Extract canonical Table C.4 frequency band and whether ANY explicit RF frequency
-    evidence (including out-of-vocabulary bands like 433 MHz) was observed.
-    Never matches bare meter distances ('2450 m').
+    Extract (canonical_band, has_any_rf_freq_evidence, observed_frequencies_mhz) from
+    structured SAPIENT `signal` metadata and text fields without matching meter distances.
     """
     has_freq_evidence = False
+    matched_band: Optional[str] = None
+    observed_mhz: List[float] = []
 
     if signal_meta is not None:
         sig_str = str(signal_meta).strip()
@@ -404,40 +466,42 @@ def _extract_freq_band_with_evidence(text: str, signal_meta: Any = None) -> Tupl
                                 f_mhz = _numeric_to_mhz(float(node[fk]))
                                 if f_mhz is not None:
                                     has_freq_evidence = True
-                                    band = _freq_mhz_to_band(f_mhz, bw_mhz=bw_mhz)
-                                    if band is not None:
-                                        return band, True
+                                    observed_mhz.append(f_mhz)
+                                    if matched_band is None:
+                                        matched_band = _freq_mhz_to_band(f_mhz, bw_mhz=bw_mhz)
                             except (TypeError, ValueError):
                                 pass
 
     if not text:
-        return None, has_freq_evidence
+        return matched_band, has_freq_evidence, observed_mhz
 
     for _, _, label in FREQ_BAND_RANGES:
         if re.search(rf"(?<![0-9.]){re.escape(label)}(?![0-9.])", text):
-            return label, True
+            has_freq_evidence = True
+            if matched_band is None:
+                matched_band = label
 
     for m in re.finditer(r"(?<![A-Za-z0-9_])(\d{2,4}(?:\.\d+)?)\s*mhz\b", text, re.I):
         f_mhz = float(m.group(1))
         has_freq_evidence = True
-        band = _freq_mhz_to_band(f_mhz)
-        if band is not None:
-            return band, True
+        observed_mhz.append(f_mhz)
+        if matched_band is None:
+            matched_band = _freq_mhz_to_band(f_mhz)
 
     for m in re.finditer(r"(?<![A-Za-z0-9_])(\d{1,2}(?:\.\d{1,6})?)\s*ghz\b", text, re.I):
         f_mhz = float(m.group(1)) * 1000.0
         has_freq_evidence = True
-        band = _freq_mhz_to_band(f_mhz)
-        if band is not None:
-            return band, True
+        observed_mhz.append(f_mhz)
+        if matched_band is None:
+            matched_band = _freq_mhz_to_band(f_mhz)
 
     for m in re.finditer(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?(?:e[+-]?\d+)?)\s*hz\b", text, re.I):
         f_mhz = _numeric_to_mhz(float(m.group(1)))
         if f_mhz is not None:
             has_freq_evidence = True
-            band = _freq_mhz_to_band(f_mhz)
-            if band is not None:
-                return band, True
+            observed_mhz.append(f_mhz)
+            if matched_band is None:
+                matched_band = _freq_mhz_to_band(f_mhz)
 
     for m in re.finditer(
         r"(?:center_?frequency|carrier_?frequency|frequency|freq)\s*['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?(?:e[+-]?\d+)?)\b",
@@ -447,11 +511,20 @@ def _extract_freq_band_with_evidence(text: str, signal_meta: Any = None) -> Tupl
         f_mhz = _numeric_to_mhz(float(m.group(1)))
         if f_mhz is not None:
             has_freq_evidence = True
-            band = _freq_mhz_to_band(f_mhz)
-            if band is not None:
-                return band, True
+            observed_mhz.append(f_mhz)
+            if matched_band is None:
+                matched_band = _freq_mhz_to_band(f_mhz)
 
-    return None, has_freq_evidence
+    return matched_band, has_freq_evidence, observed_mhz
+
+
+def _extract_freq_band_with_evidence(text: str, signal_meta: Any = None) -> Tuple[Optional[str], bool]:
+    """
+    Extract canonical Table C.4 frequency band and whether ANY explicit RF frequency
+    evidence (including out-of-vocabulary bands like 433 MHz) was observed.
+    """
+    band, has_ev, _ = _extract_freq_details(text, signal_meta=signal_meta)
+    return band, has_ev
 
 
 def _extract_freq_band(text: str) -> Optional[str]:
@@ -460,15 +533,223 @@ def _extract_freq_band(text: str) -> Optional[str]:
     return band
 
 
+def _iter_scalar_items(val: Any) -> Iterable[Any]:
+    if val is None:
+        return ()
+    if isinstance(val, (str, bytes, dict)):
+        return (val,)
+    if isinstance(val, Iterable):
+        return val
+    return (val,)
+
+
+def _normalize_friendly_priors(priors: Optional[Any]) -> Optional[_NormalizedFriendlyPriors]:
+    """
+    Normalize Stage 1 `FriendlyUASPriors` (or dict equivalent) into fast lookup sets/patterns
+    for Blue-force serial numbers, models, protocols, and RF frequencies/bands.
+    """
+    if priors is None:
+        return None
+    if isinstance(priors, _NormalizedFriendlyPriors):
+        return None if priors.is_empty else priors
+
+    serials: Set[str] = set()
+    canon_models: Set[str] = set()
+    raw_model_strings: Set[str] = set()
+    protocols: Set[str] = set()
+    freq_bands: Set[str] = set()
+    freq_points: Set[float] = set()
+    freq_ranges: Set[Tuple[float, float]] = set()
+
+    def add_serial(v: Any) -> None:
+        if v is None:
+            return
+        s = str(v).strip()
+        if s.lower() in _IGNORED_PRIOR_TOKENS or len(s) < 4:
+            return
+        serials.add(s.upper())
+
+    def add_model(v: Any) -> None:
+        if v is None:
+            return
+        s = str(v).strip()
+        if s.lower() in _IGNORED_PRIOR_TOKENS or len(s) < 2:
+            return
+        matched_canon = False
+        for pat, canon in MODEL_PATTERNS:
+            if pat.search(s):
+                canon_models.add(canon)
+                matched_canon = True
+                break
+        if s in UAV_MODEL_ENUM and s not in ("Unknown", "Not Applicable"):
+            canon_models.add(s)
+            matched_canon = True
+        if not matched_canon:
+            raw_model_strings.add(s)
+
+    def add_protocol(v: Any) -> None:
+        if v is None:
+            return
+        s = str(v).strip()
+        if s.lower() in _IGNORED_PRIOR_TOKENS:
+            return
+        for pat, canon in PROTOCOL_PATTERNS:
+            if pat.search(s):
+                protocols.add(canon)
+                return
+        if s in PROTOCOL_ENUM and s not in ("Unknown", "Not Applicable"):
+            protocols.add(s)
+
+    def add_freq(v: Any) -> None:
+        if v is None:
+            return
+        if isinstance(v, (int, float, np.number)):
+            f_mhz = _numeric_to_mhz(float(v))
+            if f_mhz is not None:
+                freq_points.add(round(f_mhz, 3))
+                band = _freq_mhz_to_band(f_mhz)
+                if band is not None:
+                    freq_bands.add(band)
+            return
+        if isinstance(v, (tuple, list)) and len(v) == 2:
+            try:
+                lo_mhz = _numeric_to_mhz(float(v[0]))
+                hi_mhz = _numeric_to_mhz(float(v[1]))
+                if lo_mhz is not None and hi_mhz is not None and lo_mhz <= hi_mhz:
+                    freq_ranges.add((round(lo_mhz, 3), round(hi_mhz, 3)))
+                    mid_band = _freq_mhz_to_band(0.5 * (lo_mhz + hi_mhz), bw_mhz=(hi_mhz - lo_mhz))
+                    if mid_band is not None:
+                        freq_bands.add(mid_band)
+                    return
+            except (TypeError, ValueError):
+                pass
+
+        s = str(v).strip()
+        if s.lower() in _IGNORED_PRIOR_TOKENS:
+            return
+        for _, _, label in FREQ_BAND_RANGES:
+            if label in s:
+                freq_bands.add(label)
+
+        # Parse explicit numeric intervals such as "2400-2483.5 MHz" or "2.4 - 2.4835 GHz"
+        rng_match = re.search(
+            r"(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)\s*(ghz|mhz|khz|hz)?",
+            s,
+            flags=re.I,
+        )
+        if rng_match:
+            lo_raw = float(rng_match.group(1))
+            hi_raw = float(rng_match.group(2))
+            unit = (rng_match.group(3) or "").lower()
+            scale = 1000.0 if unit == "ghz" else (1e-3 if unit == "khz" else (1e-6 if unit == "hz" else 1.0))
+            lo_mhz = _numeric_to_mhz(lo_raw * scale) if unit == "" else lo_raw * scale
+            hi_mhz = _numeric_to_mhz(hi_raw * scale) if unit == "" else hi_raw * scale
+            if lo_mhz is not None and hi_mhz is not None and lo_mhz <= hi_mhz:
+                freq_ranges.add((round(lo_mhz, 3), round(hi_mhz, 3)))
+                band = _freq_mhz_to_band(0.5 * (lo_mhz + hi_mhz), bw_mhz=(hi_mhz - lo_mhz))
+                if band is not None:
+                    freq_bands.add(band)
+                return
+
+        try:
+            f_num = _numeric_to_mhz(float(s))
+            if f_num is not None:
+                freq_points.add(round(f_num, 3))
+                band = _freq_mhz_to_band(f_num)
+                if band is not None:
+                    freq_bands.add(band)
+                return
+        except ValueError:
+            pass
+
+        band_det, _, obs_mhz = _extract_freq_details(s)
+        if band_det is not None:
+            freq_bands.add(band_det)
+        for fm in obs_mhz:
+            freq_points.add(round(fm, 3))
+
+    def harvest_mapping(mapping: Dict[str, Any]) -> None:
+        for raw_k, val in mapping.items():
+            if val is None or isinstance(val, bool):
+                continue
+            k = str(raw_k).strip().lower()
+            if any(tok in k for tok in ("entr", "record", "row", "drone", "item", "platform_list")):
+                for sub in _iter_scalar_items(val):
+                    harvest_object(sub)
+            elif "serial" in k or k in {"sn", "sns", "uas_id", "drone_id"}:
+                for item in _iter_scalar_items(val):
+                    add_serial(item)
+            elif any(tok in k for tok in ("model", "platform", "aircraft", "airframe", "drone_type", "uav_type")):
+                for item in _iter_scalar_items(val):
+                    add_model(item)
+            elif any(tok in k for tok in ("proto", "link")):
+                for item in _iter_scalar_items(val):
+                    add_protocol(item)
+            elif any(tok in k for tok in ("freq", "band", "channel", "mhz", "ghz")):
+                if isinstance(val, (tuple, list)) and len(val) == 2 and all(
+                    isinstance(x, (int, float, np.number)) for x in val
+                ):
+                    add_freq(val)
+                else:
+                    for item in _iter_scalar_items(val):
+                        add_freq(item)
+
+    def harvest_object(obj: Any) -> None:
+        if obj is None:
+            return
+        if isinstance(obj, dict):
+            harvest_mapping(obj)
+            return
+        if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+            field_map = {f.name: getattr(obj, f.name) for f in dataclasses.fields(obj)}
+            harvest_mapping(field_map)
+            return
+        if hasattr(obj, "__dict__") and not isinstance(obj, type):
+            harvest_mapping(vars(obj))
+
+    harvest_object(priors)
+
+    compiled_models: List[re.Pattern[str]] = []
+    for raw_m in sorted(raw_model_strings):
+        tokens = [re.escape(tok) for tok in re.split(r"[\s_\-]+", raw_m.strip()) if tok]
+        if tokens:
+            pat_str = r"\b" + r"[\s_\-]*".join(tokens) + r"\b"
+            compiled_models.append(re.compile(pat_str, re.I))
+
+    norm = _NormalizedFriendlyPriors(
+        serials=frozenset(serials),
+        canonical_models=frozenset(canon_models),
+        raw_model_patterns=tuple(compiled_models),
+        protocols=frozenset(protocols),
+        freq_bands=frozenset(freq_bands),
+        freq_points_mhz=tuple(sorted(freq_points)),
+        freq_ranges_mhz=tuple(sorted(freq_ranges)),
+    )
+    return None if norm.is_empty else norm
+
+
+def _serial_matches_friendly(obs_serial_upper: str, friendly_serials: FrozenSet[str]) -> bool:
+    if obs_serial_upper in friendly_serials:
+        return True
+    # Handle CTA-2063-A 4-char manufacturer prefix + serial payload variations (>= 12 chars)
+    for blue_sn in friendly_serials:
+        if len(obs_serial_upper) >= 12 and len(blue_sn) >= 12:
+            if obs_serial_upper.endswith(blue_sn) or blue_sn.endswith(obs_serial_upper):
+                return True
+    return False
+
+
 class AttributeFusionState:
     """Recursive Bayesian classifier, NATO 1241 identity tracker, and Table C.4 metadata store."""
 
-    def __init__(self) -> None:
+    def __init__(self, friendly_priors: Optional[FriendlyUASPriors] = None) -> None:
         self.class_log_probs = np.log(np.array([0.30, 0.35, 0.15, 0.20], dtype=np.float64))
         self.has_classifying_obs = False
+        self.has_explicit_unknown_class = False
 
         self.id_log_probs = np.log(np.array([0.50, 0.50], dtype=np.float64))
         self.has_identity_obs = False
+        self._friendly_priors = _normalize_friendly_priors(friendly_priors)
 
         self.model_votes: Dict[str, float] = defaultdict(float)
         self.protocol_votes: Dict[str, float] = defaultdict(float)
@@ -480,6 +761,9 @@ class AttributeFusionState:
         self.has_protocol_evidence = False
         self.has_serial_evidence = False
         self.has_freq_evidence = False
+
+    def set_friendly_priors(self, friendly_priors: Optional[FriendlyUASPriors]) -> None:
+        self._friendly_priors = _normalize_friendly_priors(friendly_priors)
 
     def posterior_probs(self) -> np.ndarray:
         probs = np.exp(self.class_log_probs - float(np.max(self.class_log_probs)))
@@ -500,7 +784,7 @@ class AttributeFusionState:
         lik_mix = sum(max(w, 1e-3) * RAW_CLASS_LIKELIHOOD[lbl] for lbl, w in weighted) / tot_w
 
         c_norm = _normalize_confidence(meas.detection_confidence)
-        conf = float(np.clip(c_norm if c_norm is not None else 0.65, 0.15, 0.95))
+        conf = float(np.clip(c_norm if c_norm is not None else 0.75, 0.15, 0.99))
         tempered = (1.0 - conf) * 0.25 + conf * lik_mix
 
         probs = self.posterior_probs()
@@ -512,20 +796,25 @@ class AttributeFusionState:
         if assoc_weight <= 0.05:
             return
 
-        mod_w = _modality_weight(meas.modality, meas.canonical_sensor_id) * assoc_weight
-        c_norm = _normalize_confidence(meas.detection_confidence)
-        conf = float(np.clip(c_norm if c_norm is not None else 0.70, 0.15, 0.99))
+        w_mod = _modality_weight(meas.modality, meas.canonical_sensor_id)
+        eff_w = float(assoc_weight) * w_mod
 
-        # 1. Classification update via confidence-weighted mixture across parsed SAPIENT labels
+        # 1. Pure Bayesian log-odds taxonomic update (Math Spec v3.0 Section 2.3)
         weighted_classes = _extract_weighted_classes(meas.raw_classification, meas.metadata)
+        non_unk: List[Tuple[str, float]] = []
+        has_transmitter_label = False
         if weighted_classes:
             non_unk = [(lbl, w) for lbl, w in weighted_classes if lbl != "unknown"]
             if non_unk:
                 self.has_classifying_obs = True
+                has_transmitter_label = any(
+                    lbl in {"uav transmitter", "em transmitter", "home"} for lbl, _ in non_unk
+                )
+            else:
+                self.has_explicit_unknown_class = True
             tot_w = sum(max(w, 1e-3) for _, w in weighted_classes)
-            lik_vec = sum(max(w, 1e-3) * RAW_CLASS_LIKELIHOOD[lbl] for lbl, w in weighted_classes) / tot_w
-            tempered = (1.0 - conf) * 0.25 + conf * lik_vec
-            self.class_log_probs += mod_w * np.log(np.maximum(tempered, 1e-6))
+            p_obs = sum(max(w, 1e-3) * RAW_CLASS_LIKELIHOOD[lbl] for lbl, w in weighted_classes) / tot_w
+            self.class_log_probs += eff_w * np.log(np.maximum(p_obs, 1e-6))
 
         self.class_log_probs -= float(np.max(self.class_log_probs))
 
@@ -548,70 +837,190 @@ class AttributeFusionState:
         if is_rf_or_cyber:
             self.has_rf_or_cyber_obs = True
 
-        # 3. NATO 1241 Identity cues (conservative: explicit affiliation or cooperative UTM)
-        if is_utm:
-            self.has_identity_obs = True
-            self.id_log_probs += assoc_weight * np.log(np.array([0.15, 0.85]))
-        if FRIENDLY_ID_RE.search(blob):
-            self.has_identity_obs = True
-            self.id_log_probs += mod_w * np.log(np.array([0.10, 0.90]))
-        elif HOSTILE_ID_RE.search(blob):
-            self.has_identity_obs = True
-            self.id_log_probs += mod_w * np.log(np.array([0.90, 0.10]))
-        self.id_log_probs -= float(np.max(self.id_log_probs))
-
-        # 4. Table C.4 metadata extraction (with OOV platform tracking)
-        matched_model = False
+        # 3. Table C.4 metadata extraction (with OOV platform & ground-transmitter protection)
+        matched_canon_model: Optional[str] = None
         for pat, canon in MODEL_PATTERNS:
             if pat.search(blob):
-                self.model_votes[canon] += mod_w
+                self.model_votes[canon] += eff_w
                 self.has_model_evidence = True
-                self.has_classifying_obs = True
-                self.class_log_probs += 0.6 * assoc_weight * np.log(np.array([0.05, 0.90, 0.03, 0.02]))
-                matched_model = True
+                matched_canon_model = canon
                 break
 
-        if not matched_model:
+        oov_fixed = False
+        oov_rotary = False
+        if matched_canon_model is None:
             if OOV_FIXED_WING_MODEL_RE.search(blob):
+                oov_fixed = True
                 self.has_model_evidence = True
-                self.has_classifying_obs = True
-                self.class_log_probs += 0.5 * assoc_weight * np.log(np.array([0.88, 0.07, 0.02, 0.03]))
             elif OOV_ROTARY_MODEL_RE.search(blob):
+                oov_rotary = True
                 self.has_model_evidence = True
-                self.has_classifying_obs = True
-                self.class_log_probs += 0.5 * assoc_weight * np.log(np.array([0.07, 0.88, 0.02, 0.03]))
             elif EXPLICIT_MODEL_KEY_RE.search(blob):
                 self.has_model_evidence = True
 
-        self.class_log_probs -= float(np.max(self.class_log_probs))
+        # Disambiguate airframe taxonomy from model metadata only when measurement is NOT a transmitter
+        # and SAPIENT label was absent or generic ("uav" / "air vehicle").
+        only_generic_air = all(lbl in {"uav", "air vehicle"} for lbl, _ in non_unk)
+        cur_probs = self.posterior_probs()
+        track_is_transmitter = bool(has_transmitter_label or cur_probs[2] >= 0.45)
+        if not track_is_transmitter and (not non_unk or only_generic_air):
+            if matched_canon_model is not None or oov_rotary:
+                self.has_classifying_obs = True
+                self.class_log_probs += 0.45 * float(assoc_weight) * np.log(
+                    np.array([0.06, 0.86, 0.05, 0.03])
+                )
+            elif oov_fixed:
+                self.has_classifying_obs = True
+                self.class_log_probs += 0.45 * float(assoc_weight) * np.log(
+                    np.array([0.86, 0.06, 0.05, 0.03])
+                )
+            self.class_log_probs -= float(np.max(self.class_log_probs))
 
         sig_text = str(meas.metadata.get("signal", ""))
+        matched_protocol: Optional[str] = None
         for pat, canon in PROTOCOL_PATTERNS:
             if pat.search(blob):
-                self.protocol_votes[canon] += mod_w
+                self.protocol_votes[canon] += eff_w
                 self.has_protocol_evidence = True
+                matched_protocol = canon
                 break
         else:
             if is_rf_or_cyber and re.search(r"\bvideo\b", sig_text, re.I):
-                self.protocol_votes["Video"] += mod_w
+                self.protocol_votes["Video"] += eff_w
                 self.has_protocol_evidence = True
+                matched_protocol = "Video"
             elif re.search(r"\bprotocol\s*['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9_\-]+", blob, re.I):
                 self.has_protocol_evidence = True
 
+        observed_serials: Set[str] = set()
         for sn in SERIAL_NUMBER_ENUM:
-            if sn not in ("Unknown", "Not Applicable") and sn in blob:
-                self.serial_votes[sn] += mod_w
+            if sn not in ("Unknown", "Not Applicable") and sn.lower() in blob.lower():
+                self.serial_votes[sn] += eff_w
                 self.has_serial_evidence = True
-                break
-        else:
-            if re.search(r"\b(?:serial|serial_?number|sn)\s*['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9\-]{5,}", blob, re.I):
-                self.has_serial_evidence = True
+                observed_serials.add(sn.upper())
 
-        band, freq_ev = _extract_freq_band_with_evidence(blob, signal_meta=meas.metadata.get("signal"))
+        for m_sn in _EXPLICIT_SERIAL_KEY_RE.finditer(blob):
+            sn_cand = m_sn.group(1).strip()
+            if sn_cand.lower() not in _IGNORED_PRIOR_TOKENS:
+                self.has_serial_evidence = True
+                observed_serials.add(sn_cand.upper())
+                for enum_sn in SERIAL_NUMBER_ENUM:
+                    if enum_sn not in ("Unknown", "Not Applicable") and (
+                        sn_cand.upper() == enum_sn.upper()
+                        or (len(sn_cand) >= 12 and sn_cand.upper().endswith(enum_sn.upper()))
+                    ):
+                        self.serial_votes[enum_sn] += eff_w
+
+        if self._friendly_priors is not None and blob:
+            for blue_sn in self._friendly_priors.serials:
+                if re.search(rf"(?<![A-Za-z0-9]){re.escape(blue_sn)}(?![A-Za-z0-9])", blob, re.I):
+                    observed_serials.add(blue_sn)
+                    self.has_serial_evidence = True
+
+        band, freq_ev, observed_mhz = _extract_freq_details(blob, signal_meta=meas.metadata.get("signal"))
         if freq_ev:
             self.has_freq_evidence = True
         if band is not None:
-            self.freq_votes[band] += mod_w
+            self.freq_votes[band] += eff_w
+
+        # 4. NATO 1241 Identity cues (UTM, explicit affiliation tags, and FriendDroneList priors)
+        explicit_friendly = bool(FRIENDLY_ID_RE.search(blob))
+        explicit_hostile = bool(HOSTILE_ID_RE.search(blob))
+
+        if is_utm:
+            self.has_identity_obs = True
+            self.id_log_probs += float(assoc_weight) * np.log(np.array([0.15, 0.85]))
+        if explicit_friendly:
+            self.has_identity_obs = True
+            self.id_log_probs += eff_w * np.log(np.array([0.10, 0.90]))
+        elif explicit_hostile:
+            self.has_identity_obs = True
+            self.id_log_probs += eff_w * np.log(np.array([0.90, 0.10]))
+
+        if self._friendly_priors is not None and not explicit_hostile:
+            self._apply_friendly_priors_update(
+                blob=blob,
+                eff_w=eff_w,
+                assoc_weight=float(assoc_weight),
+                observed_serials=observed_serials,
+                matched_canon_model=matched_canon_model,
+                matched_protocol=matched_protocol,
+                matched_band=band,
+                observed_mhz=observed_mhz,
+            )
+
+        self.id_log_probs -= float(np.max(self.id_log_probs))
+
+    def _apply_friendly_priors_update(
+        self,
+        *,
+        blob: str,
+        eff_w: float,
+        assoc_weight: float,
+        observed_serials: Set[str],
+        matched_canon_model: Optional[str],
+        matched_protocol: Optional[str],
+        matched_band: Optional[str],
+        observed_mhz: Sequence[float],
+    ) -> None:
+        fp = self._friendly_priors
+        if fp is None:
+            return
+
+        serial_match = any(_serial_matches_friendly(s, fp.serials) for s in observed_serials)
+        model_match = bool(
+            (matched_canon_model is not None and matched_canon_model in fp.canonical_models)
+            or any(pat.search(blob) for pat in fp.raw_model_patterns)
+        )
+        if model_match and not self.has_model_evidence:
+            self.has_model_evidence = True
+
+        exact_freq_match = False
+        for fm in observed_mhz:
+            if any(abs(fm - pt) <= 5.0 for pt in fp.freq_points_mhz):
+                exact_freq_match = True
+                break
+            if any((lo - 1.0) <= fm <= (hi + 1.0) for lo, hi in fp.freq_ranges_mhz):
+                exact_freq_match = True
+                break
+
+        band_match = bool(matched_band is not None and matched_band in fp.freq_bands)
+        proto_match = bool(matched_protocol is not None and matched_protocol in fp.protocols)
+
+        if serial_match:
+            # Unique airframe identifier match in FriendDroneList
+            self.has_identity_obs = True
+            self.id_log_probs += max(eff_w, assoc_weight) * np.log(np.array([0.04, 0.96]))
+            return
+
+        if model_match and (exact_freq_match or band_match or proto_match):
+            self.has_identity_obs = True
+            self.id_log_probs += max(eff_w, 0.85 * assoc_weight) * np.log(np.array([0.12, 0.88]))
+            return
+
+        if model_match:
+            self.has_identity_obs = True
+            self.id_log_probs += max(eff_w, 0.80 * assoc_weight) * np.log(np.array([0.22, 0.78]))
+            return
+
+        # Guard frequency-only Friendly priors against tracks already voted as a non-Blue model
+        has_conflicting_model = bool(
+            self.model_votes
+            and fp.canonical_models
+            and set(self.model_votes.keys()).isdisjoint(fp.canonical_models)
+        )
+        if has_conflicting_model:
+            return
+
+        if exact_freq_match:
+            self.has_identity_obs = True
+            self.id_log_probs += 0.75 * eff_w * np.log(np.array([0.25, 0.75]))
+        elif band_match:
+            self.has_identity_obs = True
+            if matched_band not in _BROAD_ISM_BANDS:
+                self.id_log_probs += 0.70 * eff_w * np.log(np.array([0.28, 0.72]))
+            else:
+                self.id_log_probs += 0.50 * eff_w * np.log(np.array([0.38, 0.62]))
 
     def apply_kinematic_hint(
         self,
@@ -621,8 +1030,8 @@ class AttributeFusionState:
         dt_s: float = 1.0,
     ) -> None:
         """
-        Time-normalized soft kinematic likelihood nudge (scaled by dt_s so 20 Hz radars
-        do not accumulate 20x the drift per second of 1 Hz sensors).
+        Optional time-normalized soft kinematic likelihood nudge (disabled by default in v3.0
+        TrackerConfig so taxonomic posteriors follow Math Spec Section 2.3 strictly).
         """
         w_dt = 0.05 * float(np.clip(dt_s, 0.05, 2.0))
         if speed_horiz > 14.0 and mode_probs[0] > 0.5:
@@ -632,24 +1041,25 @@ class AttributeFusionState:
         self.class_log_probs -= float(np.max(self.class_log_probs))
 
     def snapshot(self, class_conf_threshold: float = 0.40, id_conf_threshold: float = 0.65) -> TrackAttributesSnapshot:
-        """Produce standardized dropdown values and calibrated posterior confidence for export."""
+        """
+        Produce standardized dropdown values and calibrated target identification confidence
+        s_UAS = 1 - P(Clutter | Z_{1:k}) for native/interpolated export and PR sweeps.
+        """
         probs = self.posterior_probs()
         clutter_p = float(probs[3])
+        s_uas = round(float(np.clip(1.0 - clutter_p, 0.0, 1.0)), 4)
 
         uas_probs = probs[:3]
         best_idx = int(np.argmax(uas_probs))
-        # Use true posterior P(best_UAS_class | Z) = uas_norm[best_idx] * (1 - P(Clutter))
         true_best_conf = float(uas_probs[best_idx])
+        p_cls_star = round(true_best_conf, 4)
 
         if not self.has_classifying_obs:
-            cls_str = "Not Applicable"
-            cls_conf = 0.0
+            cls_str = "Unknown" if self.has_explicit_unknown_class else "Not Applicable"
         elif true_best_conf < class_conf_threshold:
             cls_str = "Unknown"
-            cls_conf = round(true_best_conf, 4)
         else:
             cls_str = HYPOTHESES[best_idx]
-            cls_conf = round(true_best_conf, 4)
 
         if not self.has_identity_obs:
             id_str = "Unknown" if self.has_rf_or_cyber_obs else "Not Applicable"
@@ -668,11 +1078,13 @@ class AttributeFusionState:
 
         return TrackAttributesSnapshot(
             classification=cls_str,
-            classification_confidence=cls_conf,
+            classification_confidence=s_uas,
             identity=id_str,
             uav_model=pick_vote(self.model_votes, self.has_model_evidence),
             protocol=pick_vote(self.protocol_votes, self.has_protocol_evidence),
             serial_number=pick_vote(self.serial_votes, self.has_serial_evidence),
             signal_frequency_band=pick_vote(self.freq_votes, self.has_freq_evidence),
             clutter_prob=clutter_p,
+            uas_confidence=s_uas,
+            winning_class_prob=p_cls_star,
         )

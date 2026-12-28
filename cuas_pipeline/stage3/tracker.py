@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, cast
 import uuid
 import numpy as np
 from scipy.optimize import linear_sum_assignment
@@ -23,6 +24,13 @@ from .imm_ukf import (
     run_imm_urts_smoother,
     safe_cholesky,
 )
+
+try:
+    from stage1.models import FriendlyUASPriors
+except ImportError:
+    FriendlyUASPriors = Any  # type: ignore[misc,assignment]
+
+EpisodeKey = Tuple[Optional[int], Optional[int]]
 
 DEFAULT_R_DIAG: Dict[MeasurementType, np.ndarray] = {
     MeasurementType.POS_3D: np.array([15.0**2, 15.0**2, 20.0**2]),
@@ -48,6 +56,39 @@ def _is_primary_cyber_or_utm(meas: CanonicalMeasurement) -> bool:
     return bool(parts and parts[0] in {"UTM", "CYBER"})
 
 
+def _coerce_cal_param_dict(
+    raw_map: Optional[Mapping[str, Any]],
+) -> Dict[str, SensorCalibrationParams]:
+    if not raw_map:
+        return {}
+    out: Dict[str, SensorCalibrationParams] = {}
+    for k, v in raw_map.items():
+        if isinstance(v, SensorCalibrationParams):
+            out[str(k)] = v
+        elif isinstance(v, Mapping):
+            out[str(k)] = SensorCalibrationParams(**dict(v))
+    return out
+
+
+def resolve_episode_cal_params(
+    global_cal_params: Optional[Mapping[str, Any]],
+    per_scenario_cal_params: Optional[Mapping[Any, Mapping[str, Any]]] = None,
+    scenario_id: Optional[int] = None,
+) -> Dict[str, SensorCalibrationParams]:
+    """
+    Merge global calibration parameters with scenario-specific overrides for `scenario_id`
+    (supporting int keys `1`, string keys `"1"`, or prefixed keys `"scenario_1"`).
+    """
+    merged = _coerce_cal_param_dict(global_cal_params)
+    if per_scenario_cal_params and scenario_id is not None:
+        candidate_keys = (scenario_id, str(scenario_id), f"scenario_{scenario_id}")
+        for ck in candidate_keys:
+            if ck in per_scenario_cal_params and per_scenario_cal_params[ck]:
+                merged.update(_coerce_cal_param_dict(per_scenario_cal_params[ck]))
+                break
+    return merged
+
+
 @dataclass
 class TrackerConfig:
     gate_prob: float = 0.99
@@ -58,31 +99,50 @@ class TrackerConfig:
     clutter_scale_min: float = 0.1
     clutter_scale_max: float = 50.0
     scan_window_ns: int = 25_000_000
+    slice_scans_at_grid: bool = False
+    grid_step_ns: int = 100_000_000
     confirm_hits: int = 3
     confirm_window_s: float = 4.0
     max_coast_s: float = 5.0
     max_tentative_coast_s: float = 2.0
     max_export_cov_trace_m2: float = 250_000.0
-    clutter_suppress_threshold: float = 0.70
+    # Retain tracks with s_UAS > 0.05 so threshold sweeps over [0.05, 0.95] are never truncated
+    clutter_suppress_threshold: float = 0.95
     bearing_triang_window_s: float = 1.5
     bearing_triang_min_angle_deg: float = 12.0
     bearing_triang_min_baseline_m: float = 25.0
-    bearing_triang_max_range_m: float = 4000.0
+    bearing_triang_min_range_m: float = 10.0
+    bearing_triang_max_range_m: float = 15_000.0
     associated_detection_r_inflation: float = 1.35
     oosm_max_age_s: float = 2.0
     stitch_max_gap_s: float = 12.0
     stitch_max_dist_m: float = 120.0
     use_quarantined_for_kinematics: bool = False
     use_quarantined_for_attributes: bool = True
+    enable_kinematic_class_hints: bool = False
+    object_id_continuity_bonus: float = 0.0
     jpda_max_exact_edges: int = 18
 
-    # IMM-URTS smoothing options
+    # Attribute snapshot thresholds
+    class_conf_threshold: float = 0.40
+    id_conf_threshold: float = 0.65
+
+    # IMM-URTS smoothing options (active when --time-interpolation is enabled)
     smoothing_mode: str = "none"                 # "none" | "fixed_lag" | "batch"
     smoothing_lag_s: float = 2.0
     smooth_attributes: bool = True
     retroactive_confirm_export: bool = False
 
     imm: IMMConfig = field(default_factory=IMMConfig)
+
+    def __post_init__(self) -> None:
+        """Reconstruct nested dataclass fields that were flattened to dicts by asdict/JSON round-trip."""
+        if isinstance(self.imm, dict):
+            valid = {f.name for f in IMMConfig.__dataclass_fields__}
+            self.imm = IMMConfig(**{k: v for k, v in self.imm.items() if k in valid})
+        if isinstance(self.imm, Mapping):
+            valid = {f.name for f in IMMConfig.__dataclass_fields__}
+            self.imm = IMMConfig(**{k: v for k, v in self.imm.items() if k in valid})
 
 
 @dataclass
@@ -100,18 +160,38 @@ class Track:
     sensor_object_links: Set[Tuple[str, str, str]] = field(default_factory=set)
     history: List[SmoothingCheckpoint] = field(default_factory=list)
     _pending_transition: Optional[PredictionTransition] = None
-    _stitch_gap_break: bool = field(default=False, init=False, repr=False)
 
     def age_since_hit_s(self, ts_ns: int) -> float:
         return (ts_ns - self.last_update_ts_ns) * 1e-9
 
 
 @dataclass
-class SampledTrackState:
+class NativeTrackSample:
+    """Non-interpolated native event-timestamp track posterior emission (default v3.0 output)."""
+    timestamp_ns: int
     track_uuid: str
-    pos_neu: np.ndarray          # [n, e, u] meters in scenario-origin NEU
-    cov_pos_neu: np.ndarray      # 3x3 positional covariance in scenario-origin NEU
+    x_post: np.ndarray          # (7,) posterior [n, e, u, vn, ve, vu, omega] in episode NEU
+    cov_pos_neu: np.ndarray     # (3, 3) positional covariance in episode NEU
     attrs: TrackAttributesSnapshot
+
+    @property
+    def pos_neu(self) -> np.ndarray:
+        return self.x_post[0:3]
+
+    @property
+    def vel_neu(self) -> np.ndarray:
+        return self.x_post[3:6]
+
+
+@dataclass
+class SampledTrackState:
+    """100 ms UTC time-interpolated grid track state (--time-interpolation output)."""
+    track_uuid: str
+    pos_neu: np.ndarray                      # [n, e, u] meters in episode NEU
+    cov_pos_neu: np.ndarray                  # 3x3 positional covariance in episode NEU
+    attrs: TrackAttributesSnapshot
+    vel_neu: Optional[np.ndarray] = None     # [vn, ve, vu] m/s in episode NEU
+    x_post: Optional[np.ndarray] = None      # Full 7D state [n, e, u, vn, ve, vu, omega]
 
 
 def _solve_jpda_cluster(
@@ -125,7 +205,7 @@ def _solve_jpda_cluster(
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Compute marginal association probabilities betas (n_tracks, n_meas) and beta_0 (n_tracks,)
-    for one connected component of gated tracks and measurements.
+    for one connected component of gated tracks and measurements (Math Spec v3.0 Section 3.3).
     """
     n_t, n_m = log_lik_matrix.shape
     num_edges = int(np.sum(gate_mask))
@@ -143,8 +223,9 @@ def _solve_jpda_cluster(
                 raise ValueError(f"clutter_density vector length {clutter_vec.shape} != n_m ({n_m})")
         log_clutter_vec = np.log(np.maximum(clutter_vec, 1e-300))
 
-    miss_weight = max((1.0 - p_d * p_g), 1e-6)
-    log_pd_over_miss = float(np.log(max(p_d, 1e-9)) - np.log(miss_weight))
+    detect_gate_prob = max(p_d * p_g, 1e-9)
+    miss_weight = max(1.0 - p_d * p_g, 1e-6)
+    log_pd_pg_over_miss = float(np.log(detect_gate_prob) - np.log(miss_weight))
 
     if num_edges > max_exact_edges or n_t > 6 or n_m > 10:
         # Augmented (n_t, n_m + n_t) assignment with explicit 0-cost missed-detection columns
@@ -153,7 +234,7 @@ def _solve_jpda_cluster(
             aug_cost[i, n_m + i] = 0.0
             for j in range(n_m):
                 if gate_mask[i, j]:
-                    log_lr = log_pd_over_miss + float(log_lik_matrix[i, j]) - float(log_clutter_vec[j])
+                    log_lr = log_pd_pg_over_miss + float(log_lik_matrix[i, j]) - float(log_clutter_vec[j])
                     aug_cost[i, j] = -log_lr
 
         r_ind, c_ind = linear_sum_assignment(aug_cost)
@@ -172,7 +253,7 @@ def _solve_jpda_cluster(
     for i in range(n_t):
         for j in range(n_m):
             if gate_mask[i, j]:
-                log_lr = log_pd_over_miss + float(log_lik_matrix[i, j]) - float(log_clutter_vec[j])
+                log_lr = log_pd_pg_over_miss + float(log_lik_matrix[i, j]) - float(log_clutter_vec[j])
                 edge_ratio[i, j] = float(np.exp(np.clip(log_lr, -80.0, 80.0)))
 
     used_meas = [False] * n_m
@@ -208,69 +289,178 @@ def _solve_jpda_cluster(
     return accum_beta / total_w, accum_miss / total_w
 
 
-def _triangulate_bearings(
+def _triangulate_bearings_with_cov(
     s1: np.ndarray,
     az1: float,
+    var_az1: float,
     s2: np.ndarray,
     az2: float,
+    var_az2: float,
     min_angle_deg: float,
-    max_range_m: float,
+    max_range_m: float = 15_000.0,
     min_baseline_m: float = 25.0,
-) -> Optional[np.ndarray]:
-    """2D horizontal intersection of two RF bearing rays from spatially separated sensors."""
+    min_range_m: float = 10.0,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """
+    2D horizontal intersection of two BEARING_1D rays with midpoint initialization and
+    first-order cross-range error covariance P_ne (Math Spec v3.0 Section 3.4).
+    """
     if s1.size < 3 or s2.size < 3 or not (np.all(np.isfinite(s1[:2])) and np.all(np.isfinite(s2[:2]))):
         return None
     dp = s2[:2] - s1[:2]
     if float(np.hypot(dp[0], dp[1])) < min_baseline_m:
         return None
 
-    d1 = np.array([np.cos(az1), np.sin(az1)], dtype=np.float64)
-    d2 = np.array([np.cos(az2), np.sin(az2)], dtype=np.float64)
-    cross = float(d1[0] * d2[1] - d1[1] * d2[0])
-    if abs(cross) < np.sin(np.deg2rad(min_angle_deg)):
+    u1 = np.array([np.cos(az1), np.sin(az1)], dtype=np.float64)
+    u2 = np.array([np.cos(az2), np.sin(az2)], dtype=np.float64)
+    det12 = float(u1[0] * u2[1] - u1[1] * u2[0])  # sin(az2 - az1)
+    min_sin = float(np.sin(np.deg2rad(min_angle_deg)))
+    if abs(det12) < min_sin:
         return None
 
-    t1 = float((dp[0] * d2[1] - dp[1] * d2[0]) / cross)
-    t2 = float((dp[0] * d1[1] - dp[1] * d1[0]) / cross)
-    if t1 <= 5.0 or t2 <= 5.0 or t1 > max_range_m or t2 > max_range_m:
+    rho1 = float((dp[0] * u2[1] - dp[1] * u2[0]) / det12)
+    rho2 = float((dp[0] * u1[1] - dp[1] * u1[0]) / det12)
+    if rho1 < min_range_m or rho2 < min_range_m or rho1 > max_range_m or rho2 > max_range_m:
         return None
 
-    pos_2d = s1[:2] + t1 * d1
-    u1 = float(s1[2]) if np.isfinite(s1[2]) else 0.0
-    u2 = float(s2[2]) if np.isfinite(s2[2]) else 0.0
-    alt_guess = 0.5 * (u1 + u2) + 40.0
-    return np.array([pos_2d[0], pos_2d[1], alt_guess], dtype=np.float64)
+    p1_ne = s1[:2] + rho1 * u1
+    p2_ne = s2[:2] + rho2 * u2
+    pos_2d = 0.5 * (p1_ne + p2_ne)
+
+    u1_perp = np.array([-u1[1], u1[0]], dtype=np.float64)
+    u2_perp = np.array([-u2[1], u2[0]], dtype=np.float64)
+    s_var1 = max(float(var_az1), np.deg2rad(0.5) ** 2)
+    s_var2 = max(float(var_az2), np.deg2rad(0.5) ** 2)
+    inv_sin2 = 1.0 / max(det12 * det12, 1e-6)
+    P_ne_raw = inv_sin2 * (
+        (rho1 * rho1) * s_var1 * np.outer(u1_perp, u1_perp)
+        + (rho2 * rho2) * s_var2 * np.outer(u2_perp, u2_perp)
+    )
+    eigvals, eigvecs = np.linalg.eigh(0.5 * (P_ne_raw + P_ne_raw.T))
+    eigvals = np.clip(eigvals, 15.0**2, 5_000.0**2)
+    P_ne = 0.5 * ((eigvecs * eigvals) @ eigvecs.T + ((eigvecs * eigvals) @ eigvecs.T).T)
+
+    u1_alt = float(s1[2]) if np.isfinite(s1[2]) else 0.0
+    u2_alt = float(s2[2]) if np.isfinite(s2[2]) else 0.0
+    alt_guess = 0.5 * (u1_alt + u2_alt) + 40.0
+    pos_3d = np.array([pos_2d[0], pos_2d[1], alt_guess], dtype=np.float64)
+    return pos_3d, P_ne
+
+
+def _triangulate_bearings(
+    s1: np.ndarray,
+    az1: float,
+    s2: np.ndarray,
+    az2: float,
+    min_angle_deg: float,
+    max_range_m: float = 15_000.0,
+    min_baseline_m: float = 25.0,
+    min_range_m: float = 10.0,
+) -> Optional[np.ndarray]:
+    """2D horizontal intersection midpoint of two BEARING_1D rays (backward-compatible wrapper)."""
+    res = _triangulate_bearings_with_cov(
+        s1=s1,
+        az1=az1,
+        var_az1=float(DEFAULT_R_DIAG[MeasurementType.BEARING_1D][0]),
+        s2=s2,
+        az2=az2,
+        var_az2=float(DEFAULT_R_DIAG[MeasurementType.BEARING_1D][0]),
+        min_angle_deg=min_angle_deg,
+        max_range_m=max_range_m,
+        min_baseline_m=min_baseline_m,
+        min_range_m=min_range_m,
+    )
+    return res[0] if res is not None else None
+
+
+def _grid_bucket_id(
+    ts_ns: int,
+    grid_step_ns: int,
+    sorted_grid_ts: Optional[Sequence[int]] = None,
+) -> int:
+    """
+    Assign timestamp `ts_ns` to its causal 100 ms UTC grid interval (t_{g-1}, t_g] so
+    measurements with ts_ns <= t_g are never batched with measurements at ts_ns > t_g.
+    """
+    if sorted_grid_ts is not None and len(sorted_grid_ts) > 0:
+        return int(bisect_left(sorted_grid_ts, ts_ns))
+    step = max(int(grid_step_ns), 1)
+    return int((ts_ns - 1) // step)
 
 
 class MultiTargetTracker:
     """
     Asynchronous multi-sensor C-UAS tracker with 7D IMM-UKF, Stage 2 clutter-aware
-    heterogeneous-R connected-component JPDA, Bayesian attribute fusion, and optional
-    fixed-lag or full-batch IMM-URTS smoothing.
+    heterogeneous-R connected-component JPDA, FriendDroneList/SAPIENT Bayesian attribute
+    fusion, default native event-timestamp emission, and optional 100 ms IMM-URTS smoothing.
     """
 
     def __init__(
         self,
         cfg: Optional[TrackerConfig] = None,
-        cal_params: Optional[Dict[str, SensorCalibrationParams]] = None,
+        cal_params: Optional[Mapping[str, Any]] = None,
+        friendly_priors: Optional[FriendlyUASPriors] = None,
+        *,
+        per_scenario_cal_params: Optional[Mapping[Any, Mapping[str, Any]]] = None,
+        scenario_id: Optional[int] = None,
     ) -> None:
         self.cfg = cfg or TrackerConfig()
         if self.cfg.smoothing_mode not in ("none", "fixed_lag", "batch"):
             raise ValueError(f"Invalid smoothing_mode: {self.cfg.smoothing_mode}")
 
-        self.cal_params = cal_params or {}
+        self._base_cal_params = _coerce_cal_param_dict(cal_params)
+        self._per_scenario_cal_params = per_scenario_cal_params
+        self.cal_params: Dict[str, SensorCalibrationParams] = resolve_episode_cal_params(
+            self._base_cal_params,
+            self._per_scenario_cal_params,
+            scenario_id=scenario_id,
+        )
+        self._indexed_cal_scenario_id: Optional[int] = scenario_id
         self._cal_exact: Dict[Tuple[str, str, str], SensorCalibrationParams] = {}
         self._cal_by_sensor: Dict[Tuple[str, str], List[SensorCalibrationParams]] = defaultdict(list)
         self._index_cal_params()
+
+        self.friendly_priors: Optional[FriendlyUASPriors] = friendly_priors
 
         self.tracks: List[Track] = []
         self.archived_tracks: List[Track] = []
         self._recently_expired: List[Track] = []
         self._emitted_smoothed: Dict[int, List[SampledTrackState]] = defaultdict(list)
+        self._native_emissions: List[NativeTrackSample] = []
+        self._native_emission_index: Dict[Tuple[int, str], int] = {}
         self._next_internal_id = 1
         self._bearing_buffer: List[CanonicalMeasurement] = []
+        self._active_episode_key: Optional[EpisodeKey] = None
+
+    def reset(self, friendly_priors: Optional[FriendlyUASPriors] = None) -> None:
+        """Clear all active, archived, expired, native, and buffered tracker state between episodes."""
+        self.tracks.clear()
+        self.archived_tracks.clear()
+        self._recently_expired.clear()
+        self._emitted_smoothed.clear()
+        self._native_emissions.clear()
+        self._native_emission_index.clear()
+        self._bearing_buffer.clear()
+        self._next_internal_id = 1
+        self._active_episode_key = None
+        if friendly_priors is not None:
+            self.friendly_priors = friendly_priors
+
+    def set_friendly_priors(self, friendly_priors: Optional[FriendlyUASPriors]) -> None:
+        """Update Blue-force FriendDroneList priors for active and future tracks in the episode."""
+        self.friendly_priors = friendly_priors
+        for tr in self.tracks:
+            tr.attrs.set_friendly_priors(friendly_priors)
+
+    def _snapshot_attrs(self, attrs: AttributeFusionState) -> TrackAttributesSnapshot:
+        return attrs.snapshot(
+            class_conf_threshold=self.cfg.class_conf_threshold,
+            id_conf_threshold=self.cfg.id_conf_threshold,
+        )
 
     def _index_cal_params(self) -> None:
+        self._cal_exact.clear()
+        dedup_by_sensor: Dict[Tuple[str, str], Dict[str, SensorCalibrationParams]] = defaultdict(dict)
         for p in self.cal_params.values():
             team_u = p.team.strip().upper()
             raw_u = p.sensor_id.strip().upper()
@@ -279,9 +469,13 @@ class MultiTargetTracker:
             mt = p.meas_type
             self._cal_exact[(team_u, canon_u, mt)] = p
             self._cal_exact[(team_u, raw_u, mt)] = p
-            self._cal_by_sensor[(canon_u, mt)].append(p)
+            dedup_by_sensor[(canon_u, mt)][team_u] = p
             if raw_u != canon_u:
-                self._cal_by_sensor[(raw_u, mt)].append(p)
+                dedup_by_sensor[(raw_u, mt)][team_u] = p
+        self._cal_by_sensor = defaultdict(
+            list,
+            {k: list(team_map.values()) for k, team_map in dedup_by_sensor.items()},
+        )
 
     def _lookup_cal(self, meas: CanonicalMeasurement) -> Optional[SensorCalibrationParams]:
         team_u = meas.team.strip().upper()
@@ -292,9 +486,15 @@ class MultiTargetTracker:
         if p is not None:
             return p
         cands = self._cal_by_sensor.get((canon_u, mt), [])
-        return cands[0] if len(cands) == 1 else None
+        if len(cands) == 1:
+            return cands[0]
+        if raw_u != canon_u:
+            cands_raw = self._cal_by_sensor.get((raw_u, mt), [])
+            if len(cands_raw) == 1:
+                return cands_raw[0]
+        return None
 
-    def _resolve_r(
+    def _resolve_R(
         self,
         meas: CanonicalMeasurement,
         oosm_lag_s: float = 0.0,
@@ -309,46 +509,45 @@ class MultiTargetTracker:
             base_var = default_var.copy()
 
         if meas.R is not None and meas.R.shape == (meas.z.size, meas.z.size):
-            r_out = meas.R.copy()
+            R_out = meas.R.copy()
             diag_idx = np.arange(meas.z.size)
-            r_out[diag_idx, diag_idx] = np.maximum(r_out[diag_idx, diag_idx], floor_var)
-            r_out = ensure_spd(r_out)
+            R_out[diag_idx, diag_idx] = np.maximum(R_out[diag_idx, diag_idx], floor_var)
+            R_out = ensure_spd(R_out)
         elif meas.reported_stds is not None and meas.reported_stds.shape == (meas.z.size,):
             has_rep = np.isfinite(meas.reported_stds) & (meas.reported_stds > 0.0)
             merged_var = np.where(has_rep, np.maximum(meas.reported_stds ** 2, floor_var), base_var)
-            r_out = np.diag(merged_var)
+            R_out = np.diag(merged_var)
         else:
-            r_out = np.diag(base_var)
+            R_out = np.diag(base_var)
 
         if apply_assoc_inflation and meas.has_associated_detections and self.cfg.associated_detection_r_inflation > 1.0:
-            r_out = r_out * float(self.cfg.associated_detection_r_inflation)
+            R_out = R_out * float(self.cfg.associated_detection_r_inflation)
 
         if oosm_lag_s > 0.0:
-            # First-order retrodiction uncertainty inflation for slightly delayed OOSM scans
             pos_lag_var = (15.0 * oosm_lag_s) ** 2
             vel_lag_var = (4.0 * oosm_lag_s) ** 2
             ang_lag_var = (np.deg2rad(3.0) * oosm_lag_s) ** 2
             mt = meas.meas_type
-            r_out = r_out.copy()
+            R_out = R_out.copy()
             if mt in (MeasurementType.POS_3D, MeasurementType.POS_3D_VEL_3D, MeasurementType.POS_3D_VEL_2D):
                 for d in range(3):
-                    r_out[d, d] += pos_lag_var
+                    R_out[d, d] += pos_lag_var
                 for d in range(3, meas.z.size):
-                    r_out[d, d] += vel_lag_var
+                    R_out[d, d] += vel_lag_var
             elif mt == MeasurementType.POS_2D:
-                r_out[0, 0] += pos_lag_var
-                r_out[1, 1] += pos_lag_var
+                R_out[0, 0] += pos_lag_var
+                R_out[1, 1] += pos_lag_var
             elif mt == MeasurementType.SPHERICAL_3D:
-                r_out[0, 0] += pos_lag_var
-                r_out[1, 1] += ang_lag_var
-                r_out[2, 2] += ang_lag_var
+                R_out[0, 0] += pos_lag_var
+                R_out[1, 1] += ang_lag_var
+                R_out[2, 2] += ang_lag_var
             elif mt == MeasurementType.POLAR_2D:
-                r_out[0, 0] += pos_lag_var
-                r_out[1, 1] += ang_lag_var
+                R_out[0, 0] += pos_lag_var
+                R_out[1, 1] += ang_lag_var
             elif mt == MeasurementType.BEARING_1D:
-                r_out[0, 0] += ang_lag_var
+                R_out[0, 0] += ang_lag_var
 
-        return r_out
+        return R_out
 
     def _use_2d_ground_range(self, meas: CanonicalMeasurement) -> bool:
         p = self._lookup_cal(meas)
@@ -359,27 +558,26 @@ class MultiTargetTracker:
         odds_ratio = (p_c / (1.0 - p_c)) * 4.0
         return float(np.clip(odds_ratio, self.cfg.clutter_scale_min, self.cfg.clutter_scale_max))
 
-    def _effective_log_clutter_density(self, meas: CanonicalMeasurement, r: np.ndarray) -> float:
+    def _effective_log_clutter_density(self, meas: CanonicalMeasurement, R: np.ndarray) -> float:
         mult = self._clutter_multiplier(meas)
         if not self.cfg.use_gate_normalized_clutter:
             return float(np.log(max(self.cfg.clutter_density * mult, 1e-300)))
 
         m = meas.z.size
         gamma_val = float(chi2.ppf(self.cfg.gate_prob, df=m))
-        l_r = safe_cholesky(r)
-        # Reference innovation volume V_G(S_ref) with S_ref = 4.0 * R (strictly track-independent)
-        half_log_det_s_ref = 0.5 * m * float(np.log(4.0)) + float(np.sum(np.log(np.diag(l_r))))
+        L_R = safe_cholesky(R)
+        half_log_det_S_ref = 0.5 * m * float(np.log(4.0)) + float(np.sum(np.log(np.diag(L_R))))
         log_v_gate = (
             0.5 * m * float(np.log(np.pi * max(gamma_val, 1e-9)))
             - float(gammaln(0.5 * m + 1.0))
-            + half_log_det_s_ref
+            + half_log_det_S_ref
         )
         expected_fa = max(self.cfg.expected_fa_per_gate * mult, 1e-12)
         return float(np.log(expected_fa) - log_v_gate)
 
     def _effective_clutter_density(self, meas: CanonicalMeasurement) -> float:
-        r = self._resolve_r(meas)
-        return float(np.exp(np.clip(self._effective_log_clutter_density(meas, r), -690.0, 690.0)))
+        R = self._resolve_R(meas)
+        return float(np.exp(np.clip(self._effective_log_clutter_density(meas, R), -690.0, 690.0)))
 
     def _handle_lost_cues(self, lost_cues: List[CanonicalMeasurement]) -> None:
         if not lost_cues or not self.tracks:
@@ -404,9 +602,13 @@ class MultiTargetTracker:
     def _update_attributes_only(self, meas_list: List[CanonicalMeasurement], scan_ts_ns: int) -> None:
         """
         Spatially gate quarantined rows (e.g., LJJX fusion nodes) against existing tracks
-        using mode-preserving predictions and 1-to-1 assignment, updating attributes only.
+        using mode-preserving predictions, OOSM lag inflation, and 1-to-1 assignment.
         """
         if not self.tracks or not meas_list:
+            return
+
+        max_pred_ts = max(tr.last_predict_ts_ns for tr in self.tracks)
+        if (max_pred_ts - scan_ts_ns) * 1e-9 > self.cfg.oosm_max_age_s:
             return
 
         n_t = len(self.tracks)
@@ -416,50 +618,88 @@ class MultiTargetTracker:
             cost[i, n_m + i] = 0.0
 
         predicted_clones: List[IMMUKF] = []
-        for tr in self.tracks:
-            dt = max((scan_ts_ns - tr.last_predict_ts_ns) * 1e-9, 0.0)
-            predicted_clones.append(tr.imm.predict_clone(dt) if dt > 0.0 else tr.imm)
+        oosm_lags = np.zeros(n_t, dtype=np.float64)
+        for i, tr in enumerate(self.tracks):
+            raw_dt = (scan_ts_ns - tr.last_predict_ts_ns) * 1e-9
+            if raw_dt < 0.0:
+                oosm_lags[i] = -raw_dt
+                predicted_clones.append(tr.imm)
+            elif raw_dt > 0.0:
+                predicted_clones.append(tr.imm.predict_clone(raw_dt))
+            else:
+                predicted_clones.append(tr.imm)
 
+        base_R_list = [self._resolve_R(m, oosm_lag_s=0.0) for m in meas_list]
         for j, meas in enumerate(meas_list):
-            r = self._resolve_r(meas)
             use_2d = self._use_2d_ground_range(meas)
             gamma = float(chi2.ppf(self.cfg.gate_prob, df=meas.z.size))
             for i, p_imm in enumerate(predicted_clones):
-                stats = p_imm.measurement_prediction(meas.meas_type, r, meas.sensor_neu, use_2d_ground_range=use_2d)
+                lag_i = float(oosm_lags[i])
+                R_ij = base_R_list[j] if lag_i == 0.0 else self._resolve_R(meas, oosm_lag_s=lag_i)
+                stats = p_imm.measurement_prediction(
+                    meas.meas_type, R_ij, meas.sensor_neu, use_2d_ground_range=use_2d
+                )
                 d2, _, _, _ = p_imm.innovation_likelihood(meas.z, meas.meas_type, stats)
                 if d2 <= gamma:
-                    # Negative cost when inside gate so optimal valid matches beat 0-cost unassigned dummy
                     cost[i, j] = d2 - gamma - 1e-3
 
         r_ind, c_ind = linear_sum_assignment(cost)
         for r, c in zip(r_ind, c_ind):
             if c < n_m and cost[r, c] < 0.0:
-                self.tracks[r].attrs.update(meas_list[c], assoc_weight=0.75)
+                self.tracks[r].attrs.update(cast(CanonicalMeasurement, meas_list[c]), assoc_weight=0.75)
 
-    @staticmethod
     def _split_homogeneous_subscans(
+        self,
         meas_list: List[CanonicalMeasurement],
     ) -> List[List[CanonicalMeasurement]]:
         """
-        Split measurements into chronological, single-(team, canonical_sensor_id, meas_type)
-        sub-scans where no two detections in the same sub-scan share a non-empty raw_object_id.
+        Split measurements into chronological, single-(episode, team, canonical_sensor_id,
+        meas_type, is_quarantined) sub-scans within `scan_window_ns` (and sliced at 100 ms UTC
+        grid boundaries if `slice_scans_at_grid` is active) with unique non-empty `raw_object_id`.
         """
         ordered = sorted(meas_list, key=lambda m: m.timestamp_ns)
-        by_channel: Dict[Tuple[str, str, MeasurementType], List[CanonicalMeasurement]] = defaultdict(list)
+        ChannelKey = Tuple[Optional[int], Optional[int], str, str, MeasurementType, bool]
+        by_channel: Dict[ChannelKey, List[CanonicalMeasurement]] = defaultdict(list)
         for m in ordered:
-            by_channel[(m.team.strip().upper(), _canonical_id(m), m.meas_type)].append(m)
+            by_channel[
+                (
+                    m.scenario_id,
+                    m.iteration_id,
+                    m.team.strip().upper(),
+                    _canonical_id(m),
+                    m.meas_type,
+                    m.is_quarantined,
+                )
+            ].append(m)
+
+        win_ns = self.cfg.scan_window_ns
+        slice_grid = bool(self.cfg.slice_scans_at_grid or self.cfg.smoothing_mode != "none")
+        grid_ns = self.cfg.grid_step_ns
 
         subscans: List[Tuple[int, List[CanonicalMeasurement]]] = []
         for ch_events in by_channel.values():
             cur_batch: List[CanonicalMeasurement] = []
             seen_obj_ids: Set[str] = set()
+            batch_grid_id: Optional[int] = None
             for ev in ch_events:
                 oid = ev.raw_object_id.strip() if ev.raw_object_id else ""
-                if cur_batch and oid and oid in seen_obj_ids:
+                ev_grid_id = _grid_bucket_id(ev.timestamp_ns, grid_ns) if slice_grid else None
+                must_split = bool(
+                    cur_batch
+                    and (
+                        (ev.timestamp_ns - cur_batch[0].timestamp_ns) > win_ns
+                        or (oid and oid in seen_obj_ids)
+                        or (slice_grid and ev_grid_id != batch_grid_id)
+                    )
+                )
+                if must_split:
                     subscans.append((cur_batch[-1].timestamp_ns, cur_batch))
                     cur_batch = [ev]
-                    seen_obj_ids = {oid}
+                    seen_obj_ids = {oid} if oid else set()
+                    batch_grid_id = ev_grid_id
                 else:
+                    if not cur_batch:
+                        batch_grid_id = ev_grid_id
                     cur_batch.append(ev)
                     if oid:
                         seen_obj_ids.add(oid)
@@ -469,10 +709,88 @@ class MultiTargetTracker:
         subscans.sort(key=lambda pair: pair[0])
         return [batch for _, batch in subscans]
 
+    def _validate_episode_boundary(self, scan_measurements: List[CanonicalMeasurement]) -> None:
+        for m in scan_measurements:
+            ep_key: EpisodeKey = (m.scenario_id, m.iteration_id)
+            if ep_key == (None, None):
+                continue
+            if self._active_episode_key is None:
+                self._active_episode_key = ep_key
+                if (
+                    self._per_scenario_cal_params
+                    and m.scenario_id is not None
+                    and m.scenario_id != self._indexed_cal_scenario_id
+                ):
+                    self.cal_params = resolve_episode_cal_params(
+                        self._base_cal_params,
+                        self._per_scenario_cal_params,
+                        scenario_id=m.scenario_id,
+                    )
+                    self._indexed_cal_scenario_id = m.scenario_id
+                    self._index_cal_params()
+            elif ep_key != self._active_episode_key:
+                raise ValueError(
+                    f"Cross-episode measurement {ep_key} passed to MultiTargetTracker already bound to "
+                    f"{self._active_episode_key}; instantiate a new tracker or call reset() between episodes."
+                )
+
+    def _record_native_emissions_for_scan(
+        self,
+        scan_ts_ns: int,
+        updated_internal_ids: Set[int],
+    ) -> None:
+        """
+        Record `NativeTrackSample` posterior emissions at `scan_ts_ns` for all confirmed,
+        trace-bounded, non-clutter tracks updated during the scan (Algorithm 5).
+        """
+        if not updated_internal_ids:
+            return
+
+        for tr in self.tracks:
+            if tr.internal_id not in updated_internal_ids or not tr.confirmed:
+                continue
+
+            x_post, P_post = tr.imm.combined_state()
+            cov_pos = P_post[0:3, 0:3]
+            if float(np.trace(cov_pos)) > self.cfg.max_export_cov_trace_m2:
+                continue
+
+            snap = self._snapshot_attrs(tr.attrs)
+            if snap.clutter_prob >= self.cfg.clutter_suppress_threshold:
+                continue
+
+            sample = NativeTrackSample(
+                timestamp_ns=scan_ts_ns,
+                track_uuid=tr.track_uuid,
+                x_post=x_post.copy(),
+                cov_pos_neu=cov_pos.copy(),
+                attrs=snap,
+            )
+            dedup_key = (scan_ts_ns, tr.track_uuid)
+            existing_idx = self._native_emission_index.get(dedup_key)
+            if existing_idx is not None:
+                self._native_emissions[existing_idx] = sample
+            else:
+                self._native_emission_index[dedup_key] = len(self._native_emissions)
+                self._native_emissions.append(sample)
+
+    def collect_native_scan_emissions(self, *, clear: bool = False) -> List[NativeTrackSample]:
+        """
+        Return chronological non-interpolated target identification and tracking states at
+        native sensor timestamps (default v3.0 output mode when --time-interpolation is off).
+        """
+        ordered = sorted(self._native_emissions, key=lambda s: s.timestamp_ns)
+        if clear:
+            self._native_emissions.clear()
+            self._native_emission_index.clear()
+        return ordered
+
     def process_scan(self, scan_measurements: List[CanonicalMeasurement]) -> None:
-        """Process a micro-batched scan (safely partitioning mixed channels or duplicate objectIds)."""
+        """Process a micro-batched scan (enforcing episode isolation and channel homogeneity)."""
         if not scan_measurements:
             return
+
+        self._validate_episode_boundary(scan_measurements)
 
         kinematic_meas: List[CanonicalMeasurement] = []
         attr_only_meas: List[CanonicalMeasurement] = []
@@ -526,12 +844,7 @@ class MultiTargetTracker:
                 dt = raw_dt
 
             if smoothing_enabled:
-                trans = tr.imm.predict_with_cross_cov(dt)
-                if tr._stitch_gap_break:
-                    tr._pending_transition = None
-                    tr._stitch_gap_break = False
-                else:
-                    tr._pending_transition = trans
+                tr._pending_transition = tr.imm.predict_with_cross_cov(dt)
             else:
                 tr.imm.predict(dt)
             tr.last_predict_ts_ns = max(tr.last_predict_ts_ns, scan_ts_ns)
@@ -542,11 +855,11 @@ class MultiTargetTracker:
         gate_mask = np.zeros((n_t, n_m), dtype=bool)
         log_lik = np.full((n_t, n_m), -1e6, dtype=np.float64)
         mode_stats_cache: Dict[Tuple[int, int], List[ModeMeasurementStats]] = {}
-        resolved_r_cache: Dict[Tuple[int, int], np.ndarray] = {}
+        resolved_R_cache: Dict[Tuple[int, int], np.ndarray] = {}
 
-        base_r_list = [self._resolve_r(m, oosm_lag_s=0.0) for m in valid_meas]
+        base_R_list = [self._resolve_R(m, oosm_lag_s=0.0) for m in valid_meas]
         log_clutter_all = np.array(
-            [self._effective_log_clutter_density(valid_meas[j], base_r_list[j]) for j in range(n_m)],
+            [self._effective_log_clutter_density(valid_meas[j], base_R_list[j]) for j in range(n_m)],
             dtype=np.float64,
         )
         gamma = float(chi2.ppf(self.cfg.gate_prob, df=valid_meas[0].z.size))
@@ -554,10 +867,10 @@ class MultiTargetTracker:
         for i, tr in enumerate(self.tracks):
             lag_i = float(track_oosm_lags[i])
             for j, meas in enumerate(valid_meas):
-                r_ij = base_r_list[j] if lag_i == 0.0 else self._resolve_r(meas, oosm_lag_s=lag_i)
+                R_ij = base_R_list[j] if lag_i == 0.0 else self._resolve_R(meas, oosm_lag_s=lag_i)
                 use_2d = self._use_2d_ground_range(meas)
                 stats = tr.imm.measurement_prediction(
-                    mtype, r_ij, meas.sensor_neu, use_2d_ground_range=use_2d
+                    mtype, R_ij, meas.sensor_neu, use_2d_ground_range=use_2d
                 )
                 min_d2, mix_ll, _, _ = tr.imm.innovation_likelihood(meas.z, mtype, stats)
                 compat_ll = tr.attrs.compatibility_log_likelihood(meas)
@@ -565,19 +878,19 @@ class MultiTargetTracker:
                 eff_d2 = min_d2 - 2.0 * compat_ll
                 if min_d2 <= gamma and eff_d2 <= gamma * 1.25:
                     gate_mask[i, j] = True
-                    link_key = (meas.team.strip().upper(), _canonical_id(meas), meas.raw_object_id or "")
-                    id_bonus = (
-                        0.75
-                        if (meas.raw_object_id and link_key in tr.sensor_object_links and min_d2 <= 0.75 * gamma)
-                        else 0.0
-                    )
+                    id_bonus = 0.0
+                    if self.cfg.object_id_continuity_bonus > 0.0 and meas.raw_object_id:
+                        link_key = (meas.team.strip().upper(), _canonical_id(meas), meas.raw_object_id)
+                        if link_key in tr.sensor_object_links and min_d2 <= 0.75 * gamma:
+                            id_bonus = float(self.cfg.object_id_continuity_bonus)
                     log_lik[i, j] = mix_ll + compat_ll + id_bonus
                     mode_stats_cache[(i, j)] = stats
-                    resolved_r_cache[(i, j)] = r_ij
+                    resolved_R_cache[(i, j)] = R_ij
 
         # 3. Connected-component decomposition -> clutter-aware heterogeneous-R JPDA updates
         visited_t: Set[int] = set()
         meas_assigned_prob = np.zeros(n_m, dtype=np.float64)
+        updated_internal_ids: Set[int] = set()
 
         for start_t in range(n_t):
             if start_t in visited_t or not np.any(gate_mask[start_t]):
@@ -628,20 +941,21 @@ class MultiTargetTracker:
                     z_list = [valid_meas[mj].z for mj, _ in pairs]
                     b_vec = np.array([b for _, b in pairs], dtype=np.float64)
                     b0_eff = max(1.0 - float(np.sum(b_vec)), 0.0)
-                    r_pair_list = [resolved_r_cache[(ti, mj)] for mj, _ in pairs]
+                    R_pair_list = [resolved_R_cache[(ti, mj)] for mj, _ in pairs]
                     stats_pair_list = [mode_stats_cache[(ti, mj)] for mj, _ in pairs]
                     tr.imm.update_jpda(
                         z_list=z_list,
                         betas=b_vec,
                         beta_0=b0_eff,
                         mtype=mtype,
-                        r_list=r_pair_list,
+                        R_list=R_pair_list,
                         mode_stats_list=stats_pair_list,
                         p_d=self.cfg.p_d,
                         p_g=self.cfg.gate_prob,
                     )
 
                 if float(beta_0[loc_i]) < 0.70:
+                    updated_internal_ids.add(tr.internal_id)
                     eff_hit_ts = max(tr.last_update_ts_ns, scan_ts_ns)
                     dt_hit_s = max((eff_hit_ts - prev_hit_ts) * 1e-9, 0.05)
                     tr.last_update_ts_ns = eff_hit_ts
@@ -659,18 +973,19 @@ class MultiTargetTracker:
                                     )
                                 )
 
-                    x_c, _ = tr.imm.combined_state()
-                    speed_h = float(np.hypot(x_c[3], x_c[4]))
-                    tr.attrs.apply_kinematic_hint(speed_h, float(x_c[2]), tr.imm.mu, dt_s=dt_hit_s)
+                    if self.cfg.enable_kinematic_class_hints:
+                        x_c, _ = tr.imm.combined_state()
+                        speed_h = float(np.hypot(x_c[3], x_c[4]))
+                        tr.attrs.apply_kinematic_hint(speed_h, float(x_c[2]), tr.imm.mu, dt_s=dt_hit_s)
 
         if smoothing_enabled:
             for tr in self.tracks:
-                x_f, p_f = tr.imm.combined_state()
+                x_f, P_f = tr.imm.combined_state()
                 tr.history.append(
                     SmoothingCheckpoint(
                         ts_ns=tr.last_predict_ts_ns,
                         x_filt=x_f,
-                        P_filt=p_f,
+                        P_filt=P_f,
                         transition=tr._pending_transition,
                     )
                 )
@@ -679,17 +994,22 @@ class MultiTargetTracker:
         # 4. Initiate (or stitch) tracks from unassociated, Stage-2-eligible measurements
         for j, meas in enumerate(valid_meas):
             if meas_assigned_prob[j] < 0.10:
-                self._try_initiate(meas, scan_ts_ns)
+                spawned = self._try_initiate(meas, scan_ts_ns)
+                if spawned is not None:
+                    updated_internal_ids.add(spawned.internal_id)
 
         # 5. Track lifecycle: M/N confirmation & coast-timeout pruning
         self._maintain_lifecycle(scan_ts_ns)
+
+        # 6. Record native event-timestamp posterior emissions after confirmation/pruning
+        self._record_native_emissions_for_scan(scan_ts_ns, updated_internal_ids)
 
     def _try_stitch_expired_track(
         self,
         meas: CanonicalMeasurement,
         scan_ts_ns: int,
         x0: np.ndarray,
-        p0: np.ndarray,
+        P0: np.ndarray,
         corroborating_meas: Optional[CanonicalMeasurement] = None,
     ) -> Optional[Track]:
         if not self._recently_expired:
@@ -734,10 +1054,16 @@ class MultiTargetTracker:
             return None
 
         revived = self._recently_expired.pop(best_idx)
-        revived.imm = IMMUKF(x0, p0, cfg=self.cfg.imm)
+        if self.archived_tracks:
+            self.archived_tracks = [
+                at for at in self.archived_tracks if at.internal_id != revived.internal_id
+            ]
+
+        revived.imm = IMMUKF(x0, P0, cfg=self.cfg.imm)
         revived.last_update_ts_ns = scan_ts_ns
         revived.last_predict_ts_ns = scan_ts_ns
         revived.hit_timestamps_ns.append(scan_ts_ns)
+        revived.attrs.set_friendly_priors(self.friendly_priors)
         revived.attrs.update(meas, assoc_weight=1.0)
         if link_key is not None:
             revived.sensor_object_links.add(link_key)
@@ -753,26 +1079,25 @@ class MultiTargetTracker:
                 )
 
         if self.cfg.smoothing_mode != "none":
-            x_f, p_f = revived.imm.combined_state()
-            # transition=None prevents backward RTS smoothing from bridging across an unobserved track dropout
+            x_f, P_f = revived.imm.combined_state()
             revived.history.append(
-                SmoothingCheckpoint(ts_ns=scan_ts_ns, x_filt=x_f, P_filt=p_f, transition=None)
+                SmoothingCheckpoint(ts_ns=scan_ts_ns, x_filt=x_f, P_filt=P_f, transition=None)
             )
             revived._pending_transition = None
-            revived._stitch_gap_break = False
 
         return revived
 
-    def _try_initiate(self, meas: CanonicalMeasurement, scan_ts_ns: int) -> None:
+    def _try_initiate(self, meas: CanonicalMeasurement, scan_ts_ns: int) -> Optional[Track]:
         if not meas.can_initiate:
-            return
+            return None
 
-        r_init = self._resolve_r(meas)
-        r_diag = np.diag(r_init)
+        R_init = self._resolve_R(meas)
+        r_diag = np.diag(R_init)
         pos_init: Optional[np.ndarray] = None
         vel_init = np.zeros(3, dtype=np.float64)
         p_pos = np.array([25.0**2, 25.0**2, 35.0**2], dtype=np.float64)
         p_vel = np.array([15.0**2, 15.0**2, 6.0**2], dtype=np.float64)
+        P_ne_triang: Optional[np.ndarray] = None
         corroborating_prev: Optional[CanonicalMeasurement] = None
 
         mt = meas.meas_type
@@ -812,23 +1137,28 @@ class MultiTargetTracker:
             cutoff = scan_ts_ns - int(self.cfg.bearing_triang_window_s * 1e9)
             self._bearing_buffer = [b for b in self._bearing_buffer if b.timestamp_ns >= cutoff]
             cur_sensor_key = (meas.team.strip().upper(), _canonical_id(meas))
+            var_az_cur = float(r_diag[0])
             matched_buf_idx = -1
             for buf_idx in range(len(self._bearing_buffer) - 1, -1, -1):
                 prev = self._bearing_buffer[buf_idx]
                 if (prev.team.strip().upper(), _canonical_id(prev)) == cur_sensor_key:
                     continue
-                tri = _triangulate_bearings(
-                    prev.sensor_neu,
-                    float(prev.z[0]),
-                    meas.sensor_neu,
-                    float(meas.z[0]),
+                var_az_prev = float(self._resolve_R(prev)[0, 0])
+                tri_res = _triangulate_bearings_with_cov(
+                    s1=prev.sensor_neu,
+                    az1=float(prev.z[0]),
+                    var_az1=var_az_prev,
+                    s2=meas.sensor_neu,
+                    az2=float(meas.z[0]),
+                    var_az2=var_az_cur,
                     min_angle_deg=self.cfg.bearing_triang_min_angle_deg,
                     max_range_m=self.cfg.bearing_triang_max_range_m,
                     min_baseline_m=self.cfg.bearing_triang_min_baseline_m,
+                    min_range_m=self.cfg.bearing_triang_min_range_m,
                 )
-                if tri is not None:
-                    pos_init = tri
-                    p_pos = np.array([60.0**2, 60.0**2, 100.0**2], dtype=np.float64)
+                if tri_res is not None:
+                    pos_init, P_ne_triang = tri_res
+                    p_pos = np.array([P_ne_triang[0, 0], P_ne_triang[1, 1], 100.0**2], dtype=np.float64)
                     corroborating_prev = prev
                     matched_buf_idx = buf_idx
                     break
@@ -839,18 +1169,21 @@ class MultiTargetTracker:
                 self._bearing_buffer.append(meas)
 
         if pos_init is None or not np.all(np.isfinite(pos_init)):
-            return
+            return None
 
         x0 = np.concatenate([pos_init, vel_init, [0.0]])
-        p0 = np.diag(np.concatenate([p_pos, p_vel, [0.35**2]]))
+        P0 = np.diag(np.concatenate([p_pos, p_vel, [0.35**2]]))
+        if P_ne_triang is not None:
+            P0[0:2, 0:2] = P_ne_triang
+            P0 = ensure_spd(P0)
 
         # Check if this initiates a recovery of a recently coasted-out confirmed track (UUID stitching)
-        stitched = self._try_stitch_expired_track(meas, scan_ts_ns, x0, p0, corroborating_meas=corroborating_prev)
+        stitched = self._try_stitch_expired_track(meas, scan_ts_ns, x0, P0, corroborating_meas=corroborating_prev)
         if stitched is not None:
             self.tracks.append(stitched)
-            return
+            return stitched
 
-        attrs = AttributeFusionState()
+        attrs = AttributeFusionState(friendly_priors=self.friendly_priors)
         attrs.update(meas, assoc_weight=1.0)
         if corroborating_prev is not None:
             attrs.update(corroborating_prev, assoc_weight=1.0)
@@ -865,7 +1198,7 @@ class MultiTargetTracker:
         tr = Track(
             internal_id=self._next_internal_id,
             track_uuid=str(uuid.uuid4()),
-            imm=IMMUKF(x0, p0, cfg=self.cfg.imm),
+            imm=IMMUKF(x0, P0, cfg=self.cfg.imm),
             attrs=attrs,
             created_ts_ns=scan_ts_ns,
             last_update_ts_ns=scan_ts_ns,
@@ -886,13 +1219,14 @@ class MultiTargetTracker:
             )
 
         if self.cfg.smoothing_mode != "none":
-            x_f, p_f = tr.imm.combined_state()
+            x_f, P_f = tr.imm.combined_state()
             tr.history.append(
-                SmoothingCheckpoint(ts_ns=scan_ts_ns, x_filt=x_f, P_filt=p_f, transition=None)
+                SmoothingCheckpoint(ts_ns=scan_ts_ns, x_filt=x_f, P_filt=P_f, transition=None)
             )
 
         self._next_internal_id += 1
         self.tracks.append(tr)
+        return tr
 
     def _maintain_lifecycle(self, now_ts_ns: int) -> None:
         win_ns = int(self.cfg.confirm_window_s * 1e9)
@@ -916,13 +1250,10 @@ class MultiTargetTracker:
         self.tracks = kept
 
     # -------------------------------------------------------------------------
-    # Causal 100 ms Grid Sampling (smoothing_mode == "none")
+    # Causal 100 ms Grid Sampling (--time-interpolation --smoothing none)
     # -------------------------------------------------------------------------
     def sample_active_tracks(self, grid_ts_ns: int) -> List[SampledTrackState]:
-        """
-        Non-destructively predict every confirmed, non-clutter active track to exact
-        100 ms grid timestamp `grid_ts_ns` for causal submission export.
-        """
+        """Non-destructively predict confirmed, non-clutter active tracks to 100 ms grid tick."""
         sampled: List[SampledTrackState] = []
         for tr in self.tracks:
             if not tr.confirmed:
@@ -932,12 +1263,12 @@ class MultiTargetTracker:
                 continue
 
             dt = max((grid_ts_ns - tr.last_predict_ts_ns) * 1e-9, 0.0)
-            x_g, p_g = tr.imm.predict_only(dt)
-            cov_pos = p_g[0:3, 0:3]
+            x_g, P_g = tr.imm.predict_only(dt)
+            cov_pos = P_g[0:3, 0:3]
             if float(np.trace(cov_pos)) > self.cfg.max_export_cov_trace_m2:
                 continue
 
-            snap = tr.attrs.snapshot()
+            snap = self._snapshot_attrs(tr.attrs)
             if snap.clutter_prob >= self.cfg.clutter_suppress_threshold:
                 continue
 
@@ -947,12 +1278,14 @@ class MultiTargetTracker:
                     pos_neu=x_g[0:3].copy(),
                     cov_pos_neu=cov_pos.copy(),
                     attrs=snap,
+                    vel_neu=x_g[3:6].copy(),
+                    x_post=x_g.copy(),
                 )
             )
         return sampled
 
     # -------------------------------------------------------------------------
-    # Fixed-Lag & Full-Batch IMM-URTS Smoothing (smoothing_mode != "none")
+    # Fixed-Lag & Full-Batch IMM-URTS Smoothing (--time-interpolation)
     # -------------------------------------------------------------------------
     def _emit_smoothed_window(self, tr: Track, up_to_ts_ns: Optional[int]) -> None:
         """
@@ -975,7 +1308,7 @@ class MultiTargetTracker:
             return
 
         smoothed = run_imm_urts_smoother(tr.history)
-        latest_attrs = tr.attrs.snapshot()
+        latest_attrs = self._snapshot_attrs(tr.attrs)
         last_ready_idx = -1
 
         for idx, (cp, (x_sm, P_sm)) in enumerate(zip(tr.history, smoothed)):
@@ -1002,6 +1335,8 @@ class MultiTargetTracker:
                         pos_neu=x_sm[0:3].copy(),
                         cov_pos_neu=cov_pos.copy(),
                         attrs=attrs,
+                        vel_neu=x_sm[3:6].copy(),
+                        x_post=x_sm.copy(),
                     )
                 )
 
@@ -1023,18 +1358,16 @@ class MultiTargetTracker:
             dt = max((grid_ts_ns - tr.last_predict_ts_ns) * 1e-9, 0.0)
             trans = tr.imm.predict_with_cross_cov(dt)
             tr.last_predict_ts_ns = max(tr.last_predict_ts_ns, grid_ts_ns)
-            x_f, p_f = tr.imm.combined_state()
+            x_f, P_f = tr.imm.combined_state()
 
             coast_s = (grid_ts_ns - tr.last_update_ts_ns) * 1e-9
-            snap = tr.attrs.snapshot()
-            # Evaluate temporal coasting window here; covariance trace & clutter_prob checks
-            # are evaluated against the URTS-smoothed state/attributes at emission time.
+            snap = self._snapshot_attrs(tr.attrs)
             coast_valid = bool(-0.25 <= coast_s <= self.cfg.max_coast_s)
             tr.history.append(
                 SmoothingCheckpoint(
                     ts_ns=tr.last_predict_ts_ns,
                     x_filt=x_f,
-                    P_filt=p_f,
+                    P_filt=P_f,
                     transition=trans,
                     grid_slot_idx=slot_idx,
                     exportable=bool(tr.confirmed and coast_valid),
@@ -1073,36 +1406,64 @@ class MultiTargetTracker:
 def group_measurements_into_scans(
     measurements: List[CanonicalMeasurement],
     scan_window_ns: int = 25_000_000,
+    *,
+    time_interpolation: bool = False,
+    grid_step_ns: int = 100_000_000,
+    grid_timestamps_ns: Optional[Sequence[int]] = None,
 ) -> List[Tuple[int, List[CanonicalMeasurement]]]:
     """
     Group a time-sorted stream into single-modality per-sensor scans keyed by
-    (team_upper, canonical_sensor_id, meas_type, is_quarantined) within `scan_window_ns`,
-    splitting sequential burst reports that share the same raw_object_id and preserving
-    explicit state == 'lost' track-drop cues when present.
+    (scenario_id, iteration_id, team_upper, canonical_sensor_id, meas_type, is_quarantined)
+    within `scan_window_ns`, splitting duplicate `raw_object_id` bursts and preserving
+    explicit `state == 'lost'` track-drop cues. When `time_interpolation` is active (or
+    `grid_timestamps_ns` is supplied), scans are additionally sliced at every 100 ms UTC
+    grid boundary `t_g` (Functional Spec v3.0 Algorithm 3).
     """
-    active_buckets: Dict[Tuple[str, str, MeasurementType, bool], List[CanonicalMeasurement]] = {}
-    bucket_obj_ids: Dict[Tuple[str, str, MeasurementType, bool], Set[str]] = defaultdict(set)
-    emitted: List[Tuple[int, List[CanonicalMeasurement]]] = []
+    BucketKey = Tuple[Optional[int], Optional[int], str, str, MeasurementType, bool]
+    active_buckets: Dict[BucketKey, List[CanonicalMeasurement]] = {}
+    bucket_obj_ids: Dict[BucketKey, Set[str]] = defaultdict(set)
+    bucket_grid_ids: Dict[BucketKey, int] = {}
+    emitted: List[Tuple[EpisodeKey, int, List[CanonicalMeasurement]]] = []
 
+    slice_grid = bool(time_interpolation or (grid_timestamps_ns is not None and len(grid_timestamps_ns) > 0))
+    sorted_grid_ts = sorted(int(t) for t in grid_timestamps_ns) if grid_timestamps_ns else None
+
+    has_episode_ids = False
     for m in measurements:
+        ep_key: EpisodeKey = (m.scenario_id, m.iteration_id)
+        if ep_key != (None, None):
+            has_episode_ids = True
+
         if m.state and m.state.strip().lower() == "lost":
             if m.raw_object_id:
-                emitted.append((m.timestamp_ns, [m]))
+                emitted.append((ep_key, m.timestamp_ns, [m]))
             continue
         if m.meas_type == MeasurementType.METADATA_ONLY or m.z.size == 0:
             continue
 
-        key = (m.team.strip().upper(), _canonical_id(m), m.meas_type, m.is_quarantined)
+        key: BucketKey = (
+            m.scenario_id,
+            m.iteration_id,
+            m.team.strip().upper(),
+            _canonical_id(m),
+            m.meas_type,
+            m.is_quarantined,
+        )
         oid = m.raw_object_id.strip() if m.raw_object_id else ""
+        m_grid_id = _grid_bucket_id(m.timestamp_ns, grid_step_ns, sorted_grid_ts) if slice_grid else 0
         bucket = active_buckets.get(key)
 
         if bucket and (
             (m.timestamp_ns - bucket[0].timestamp_ns) > scan_window_ns
             or (oid and oid in bucket_obj_ids[key])
+            or (slice_grid and m_grid_id != bucket_grid_ids[key])
         ):
-            emitted.append((max(ev.timestamp_ns for ev in bucket), bucket))
+            emitted.append(
+                ((bucket[0].scenario_id, bucket[0].iteration_id), max(ev.timestamp_ns for ev in bucket), bucket)
+            )
             active_buckets[key] = [m]
             bucket_obj_ids[key] = {oid} if oid else set()
+            bucket_grid_ids[key] = m_grid_id
         elif bucket:
             bucket.append(m)
             if oid:
@@ -1110,9 +1471,24 @@ def group_measurements_into_scans(
         else:
             active_buckets[key] = [m]
             bucket_obj_ids[key] = {oid} if oid else set()
+            bucket_grid_ids[key] = m_grid_id
 
     for bucket in active_buckets.values():
-        emitted.append((max(ev.timestamp_ns for ev in bucket), bucket))
+        emitted.append(
+            ((bucket[0].scenario_id, bucket[0].iteration_id), max(ev.timestamp_ns for ev in bucket), bucket)
+        )
 
-    emitted.sort(key=lambda pair: pair[0])
-    return emitted
+    if has_episode_ids:
+        emitted.sort(
+            key=lambda item: (
+                item[0][0] is None,
+                item[0][0] or 0,
+                item[0][1] is None,
+                item[0][1] or 0,
+                item[1],
+            )
+        )
+    else:
+        emitted.sort(key=lambda item: item[1])
+
+    return [(ts_ns, batch) for _, ts_ns, batch in emitted]

@@ -1,14 +1,28 @@
 from __future__ import annotations
 
-from collections import defaultdict
-from dataclasses import asdict, dataclass, fields
-from typing import Any, Dict, List, Optional, Tuple
+from collections import Counter, defaultdict
+from dataclasses import asdict, dataclass, fields, replace
+import math
+from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
+import warnings
 import numpy as np
 from scipy.optimize import least_squares
 
-from .geo import wrap_angle_rad
+from .geo import LocalNEUFrame, wrap_angle_rad
 from .ingest import SENSOR_ID_ALIASES
-from .models import CanonicalMeasurement, GroundTruthTrack, MeasurementType
+from .models import (
+    CanonicalMeasurement,
+    GroundTruthTrack,
+    IngestedEpisode,
+    MeasurementType,
+    TrainedModelArtifact,
+)
+
+EpisodeKey = Tuple[Optional[int], Optional[int]]
+
+DEFAULT_CONF_THRESHOLD_GRID: Tuple[float, ...] = tuple(
+    round(0.05 * i, 2) for i in range(1, 20)
+)
 
 # Nominal per-component normalization scales so mixed meter/radian residuals
 # are weighted comparably inside soft_l1 loss.
@@ -37,6 +51,8 @@ ANGULAR_INDICES_BY_TYPE: Dict[MeasurementType, Tuple[int, ...]] = {
     MeasurementType.POLAR_2D: (1,),
     MeasurementType.BEARING_1D: (0,),
 }
+
+AMBIGUOUS_BEARING_CROSSING_RAD: float = float(np.deg2rad(20.0))
 
 
 @dataclass
@@ -80,6 +96,9 @@ class _FastGTTrack:
     def __init__(self, track: GroundTruthTrack, t0_ns: int, max_gap_s: float = 2.0) -> None:
         self.drone_name = track.drone_name
         self.team = track.team
+        self.scenario_id = track.scenario_id
+        self.iteration_id = track.iteration_id
+        self.episode_key: EpisodeKey = (track.scenario_id, track.iteration_id)
         self.t0_ns = t0_ns
         self.max_gap_s = max_gap_s
 
@@ -93,7 +112,6 @@ class _FastGTTrack:
             ts_sorted = ts_raw[order]
             pos_sorted = pos_raw[order]
             vel_sorted = vel_raw[order]
-            # Keep last row among duplicate timestamps so every interval has strictly dt > 0
             keep = np.concatenate([np.diff(ts_sorted) > 0.0, np.array([True], dtype=bool)])
             self.ts_s = ts_sorted[keep]
             self.pos = pos_sorted[keep]
@@ -132,6 +150,17 @@ class _FastGTTrack:
         pos_out[valid] = pos_interp[valid]
         vel_out[valid] = vel_interp[valid]
         return pos_out, vel_out, valid
+
+
+@dataclass(frozen=True)
+class _EpisodeSlice:
+    episode_key: EpisodeKey
+    global_idx: np.ndarray
+    ts_s: np.ndarray
+    z_pos: np.ndarray
+    sensor_neu: np.ndarray
+    fast_gts: List[_FastGTTrack]
+    gt_offset: int
 
 
 def _residual_labels(mtype: MeasurementType) -> List[str]:
@@ -219,7 +248,6 @@ def _match_scores_batch(
     r_horiz = np.hypot(dp[:, 0], dp[:, 1])
     r_3d = np.linalg.norm(dp, axis=1)
     if mtype == MeasurementType.SPHERICAL_3D:
-        # Azimuth cross-range arc scales with horizontal range r_horiz = r_3d * cos(el)
         return np.sqrt(res[:, 0] ** 2 + (r_horiz * res[:, 1]) ** 2 + (r_3d * res[:, 2]) ** 2)
     if mtype == MeasurementType.POLAR_2D:
         return np.hypot(res[:, 0], r_horiz * res[:, 1])
@@ -227,7 +255,7 @@ def _match_scores_batch(
     return np.full(res.shape[0], np.inf)
 
 
-def _estimate_unassociated_bias_mode(
+def _collect_unassociated_diffs(
     mtype: MeasurementType,
     ts_s: np.ndarray,
     z_pos: np.ndarray,
@@ -235,16 +263,20 @@ def _estimate_unassociated_bias_mode(
     fast_gts: List[_FastGTTrack],
     dt_s: float,
     use_2d_ground_range: bool = False,
-) -> np.ndarray:
+) -> List[np.ndarray]:
     """
-    Estimate a coarse static bias vector prior to spatial gating using smoothed 1D histogram modes
-    over all active (measurement, GT) candidate differences. Recovers large static offsets
-    (e.g., >90 deg azimuth mounting bias or >300 m altitude offset) that would miss zero-bias gates.
+    Collect candidate differences z_k - h(x_gt(t_tilde_k - dt_s)) across active GT tracks.
+    Clock skew convention (Math Spec §2.2 & §3.1): t_tilde_k = t_k + dt_s => t_k = t_tilde_k - dt_s.
     """
     b_dim = z_pos.shape[1]
-    out = np.zeros(b_dim, dtype=np.float64)
-    q_ts = ts_s + dt_s
+    q_ts = ts_s - dt_s
     zero_bias = np.zeros(b_dim, dtype=np.float64)
+    is_cartesian = mtype in (
+        MeasurementType.POS_3D,
+        MeasurementType.POS_3D_VEL_3D,
+        MeasurementType.POS_3D_VEL_2D,
+        MeasurementType.POS_2D,
+    )
 
     diffs_list: List[np.ndarray] = []
     for gt in fast_gts:
@@ -252,19 +284,22 @@ def _estimate_unassociated_bias_mode(
         if not np.any(valid):
             continue
         v_idx = np.flatnonzero(valid)
-        s_valid = np.all(np.isfinite(sensor_neu[v_idx]), axis=1) if mtype not in (
-            MeasurementType.POS_3D,
-            MeasurementType.POS_3D_VEL_3D,
-            MeasurementType.POS_3D_VEL_2D,
-            MeasurementType.POS_2D,
-        ) else np.ones(v_idx.size, dtype=bool)
+        s_valid = (
+            np.ones(v_idx.size, dtype=bool)
+            if is_cartesian
+            else np.all(np.isfinite(sensor_neu[v_idx]), axis=1)
+        )
         v_idx = v_idx[s_valid]
         if v_idx.size == 0:
             continue
         h_pred = _predict_batch(mtype, sensor_neu[v_idx], gt_pos[v_idx], use_2d_ground_range)
         res = _compute_residuals_batch(mtype, z_pos[v_idx], h_pred, zero_bias)
         diffs_list.append(res)
+    return diffs_list
 
+
+def _histogram_mode_from_diffs(mtype: MeasurementType, b_dim: int, diffs_list: List[np.ndarray]) -> np.ndarray:
+    out = np.zeros(b_dim, dtype=np.float64)
     if not diffs_list:
         return out
 
@@ -306,6 +341,50 @@ def _estimate_unassociated_bias_mode(
     return out
 
 
+def _estimate_unassociated_bias_mode(
+    mtype: MeasurementType,
+    ts_s: np.ndarray,
+    z_pos: np.ndarray,
+    sensor_neu: np.ndarray,
+    fast_gts: List[_FastGTTrack],
+    dt_s: float,
+    use_2d_ground_range: bool = False,
+) -> np.ndarray:
+    diffs = _collect_unassociated_diffs(
+        mtype=mtype,
+        ts_s=ts_s,
+        z_pos=z_pos,
+        sensor_neu=sensor_neu,
+        fast_gts=fast_gts,
+        dt_s=dt_s,
+        use_2d_ground_range=use_2d_ground_range,
+    )
+    return _histogram_mode_from_diffs(mtype, z_pos.shape[1], diffs)
+
+
+def _estimate_unassociated_bias_mode_slices(
+    mtype: MeasurementType,
+    slices: List[_EpisodeSlice],
+    b_dim: int,
+    dt_s: float,
+    use_2d_ground_range: bool = False,
+) -> np.ndarray:
+    diffs: List[np.ndarray] = []
+    for sl in slices:
+        diffs.extend(
+            _collect_unassociated_diffs(
+                mtype=mtype,
+                ts_s=sl.ts_s,
+                z_pos=sl.z_pos,
+                sensor_neu=sl.sensor_neu,
+                fast_gts=sl.fast_gts,
+                dt_s=dt_s,
+                use_2d_ground_range=use_2d_ground_range,
+            )
+        )
+    return _histogram_mode_from_diffs(mtype, b_dim, diffs)
+
+
 def _associate_batch(
     mtype: MeasurementType,
     ts_s: np.ndarray,
@@ -319,11 +398,11 @@ def _associate_batch(
     reject_ambiguous_bearings: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
     """
-    Match each measurement to its nearest active GT track at (ts_s + dt_s).
+    Match each measurement stamped at ts_s to its nearest active GT track at true time (ts_s - dt_s).
     Returns (matched_meas_idx, matched_gt_idx, matched_gt_pos, matched_res, in_window_count).
     """
     n = ts_s.size
-    q_ts = ts_s + dt_s
+    q_ts = ts_s - dt_s
 
     best_score = np.full(n, np.inf, dtype=np.float64)
     second_best_score = np.full(n, np.inf, dtype=np.float64)
@@ -349,7 +428,7 @@ def _associate_batch(
         second_best_score[upd] = prev_best[improved]
         best_score[upd] = scores[improved]
         best_gt_idx[upd] = g_idx
-        best_gt_pos[upd] = gt_pos[upd]
+        best_gt_pos[upd] = gt_pos[v_idx[improved]]
         best_res[upd] = res[improved]
 
         not_imp = ~improved
@@ -358,13 +437,66 @@ def _associate_batch(
 
     matched = (best_gt_idx >= 0) & (best_score <= gate)
     if reject_ambiguous_bearings and mtype == MeasurementType.BEARING_1D:
-        # Exclude bearing detections where a second active UAV also falls near the gate
-        unambiguous = second_best_score > max(gate * 1.5, best_score + np.deg2rad(5.0))
-        if np.sum(matched & unambiguous) >= 10:
-            matched &= unambiguous
+        # Mathematical Spec §3.1 Step 1: strictly reject multi-UAV BEARING_1D crossings within 20 deg.
+        matched &= second_best_score > AMBIGUOUS_BEARING_CROSSING_RAD
 
     m_idx = np.flatnonzero(matched)
     return m_idx, best_gt_idx[m_idx], best_gt_pos[m_idx], best_res[m_idx], int(np.sum(any_valid))
+
+
+def _associate_slices(
+    mtype: MeasurementType,
+    slices: List[_EpisodeSlice],
+    b_dim: int,
+    dt_s: float,
+    bias: np.ndarray,
+    gate: float,
+    use_2d_ground_range: bool = False,
+    reject_ambiguous_bearings: bool = False,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Episode-isolated association mapping matched indices back to pooled channel arrays."""
+    m_idx_parts: List[np.ndarray] = []
+    gt_idx_parts: List[np.ndarray] = []
+    gt_pos_parts: List[np.ndarray] = []
+    res_parts: List[np.ndarray] = []
+    in_win_total = 0
+
+    for sl in slices:
+        loc_m, loc_gt, loc_pos, loc_res, loc_in_win = _associate_batch(
+            mtype=mtype,
+            ts_s=sl.ts_s,
+            z_pos=sl.z_pos,
+            sensor_neu=sl.sensor_neu,
+            fast_gts=sl.fast_gts,
+            dt_s=dt_s,
+            bias=bias,
+            gate=gate,
+            use_2d_ground_range=use_2d_ground_range,
+            reject_ambiguous_bearings=reject_ambiguous_bearings,
+        )
+        in_win_total += loc_in_win
+        if loc_m.size > 0:
+            m_idx_parts.append(sl.global_idx[loc_m])
+            gt_idx_parts.append(loc_gt + sl.gt_offset)
+            gt_pos_parts.append(loc_pos)
+            res_parts.append(loc_res)
+
+    if not m_idx_parts:
+        return (
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+            np.empty((0, 3), dtype=np.float64),
+            np.empty((0, b_dim), dtype=np.float64),
+            in_win_total,
+        )
+
+    return (
+        np.concatenate(m_idx_parts),
+        np.concatenate(gt_idx_parts),
+        np.vstack(gt_pos_parts),
+        np.vstack(res_parts),
+        in_win_total,
+    )
 
 
 def _circular_median(angles_rad: np.ndarray) -> float:
@@ -403,35 +535,30 @@ def _detect_polar_range_convention(
     return "2D_ground_range" if mad_2d < mad_3d else "3D_slant_range"
 
 
-def _coarse_clock_skew_search(
+def _coarse_clock_skew_search_with_obj(
     mtype: MeasurementType,
-    ts_s: np.ndarray,
-    z_pos: np.ndarray,
-    sensor_neu: np.ndarray,
-    fast_gts: List[_FastGTTrack],
+    slices: List[_EpisodeSlice],
+    total_events: int,
+    b_dim: int,
     nominal_gate: float,
     coarse_gate: float,
     max_skew_s: float,
     grid_points: int = 41,
     use_2d_ground_range: bool = False,
-) -> Tuple[float, np.ndarray]:
+) -> Tuple[float, np.ndarray, float]:
     """
-    1D coarse scan over dt in [-max_skew_s, +max_skew_s].
-    Seeds static bias via histogram-mode estimation before gating so large biases
-    (> coarse_gate) do not cause empty associations or truncated gate medians.
+    1D coarse scan over dt in [-max_skew_s, +max_skew_s] across episode-isolated slices.
+    Seeds static bias via histogram-mode estimation before gating and returns (best_dt, best_bias, best_obj).
     """
     scales = NOMINAL_RESIDUAL_SCALES[mtype]
-    zero_bias = np.zeros(z_pos.shape[1], dtype=np.float64)
+    zero_bias = np.zeros(b_dim, dtype=np.float64)
     ang_indices = ANGULAR_INDICES_BY_TYPE.get(mtype, ())
     grid = np.linspace(-max_skew_s, max_skew_s, grid_points)
 
-    # Seed coarse bias at dt = 0 via unassociated mode estimation
-    b_seed = _estimate_unassociated_bias_mode(
+    b_seed = _estimate_unassociated_bias_mode_slices(
         mtype=mtype,
-        ts_s=ts_s,
-        z_pos=z_pos,
-        sensor_neu=sensor_neu,
-        fast_gts=fast_gts,
+        slices=slices,
+        b_dim=b_dim,
         dt_s=0.0,
         use_2d_ground_range=use_2d_ground_range,
     )
@@ -442,12 +569,10 @@ def _coarse_clock_skew_search(
     best_obj = np.inf
 
     for dt_cand in grid:
-        m_idx, _, _, centered_res, _ = _associate_batch(
+        m_idx, _, _, centered_res, _ = _associate_slices(
             mtype=mtype,
-            ts_s=ts_s,
-            z_pos=z_pos,
-            sensor_neu=sensor_neu,
-            fast_gts=fast_gts,
+            slices=slices,
+            b_dim=b_dim,
             dt_s=float(dt_cand),
             bias=b_seed,
             gate=gate_for_scan,
@@ -468,7 +593,7 @@ def _coarse_clock_skew_search(
 
         norm_r = residual_centered / scales[None, :]
         huber_mean = float(np.mean(2.0 * (np.sqrt(1.0 + norm_r ** 2) - 1.0)))
-        coverage_penalty = 0.25 * (1.0 - m_idx.size / max(ts_s.size, 1))
+        coverage_penalty = 0.25 * (1.0 - m_idx.size / max(total_events, 1))
         obj = huber_mean + coverage_penalty
 
         if obj < best_obj:
@@ -477,8 +602,68 @@ def _coarse_clock_skew_search(
             best_bias = b_cand
 
     if not np.isfinite(best_obj):
-        return 0.0, zero_bias
+        return 0.0, zero_bias, np.inf
+    return best_dt, best_bias, best_obj
+
+
+def _coarse_clock_skew_search_slices(
+    mtype: MeasurementType,
+    slices: List[_EpisodeSlice],
+    total_events: int,
+    b_dim: int,
+    nominal_gate: float,
+    coarse_gate: float,
+    max_skew_s: float,
+    grid_points: int = 41,
+    use_2d_ground_range: bool = False,
+) -> Tuple[float, np.ndarray]:
+    best_dt, best_bias, _ = _coarse_clock_skew_search_with_obj(
+        mtype=mtype,
+        slices=slices,
+        total_events=total_events,
+        b_dim=b_dim,
+        nominal_gate=nominal_gate,
+        coarse_gate=coarse_gate,
+        max_skew_s=max_skew_s,
+        grid_points=grid_points,
+        use_2d_ground_range=use_2d_ground_range,
+    )
     return best_dt, best_bias
+
+
+def _coarse_clock_skew_search(
+    mtype: MeasurementType,
+    ts_s: np.ndarray,
+    z_pos: np.ndarray,
+    sensor_neu: np.ndarray,
+    fast_gts: List[_FastGTTrack],
+    nominal_gate: float,
+    coarse_gate: float,
+    max_skew_s: float,
+    grid_points: int = 41,
+    use_2d_ground_range: bool = False,
+) -> Tuple[float, np.ndarray]:
+    """Single-slice wrapper around episode-isolated coarse clock-skew search."""
+    single_slice = _EpisodeSlice(
+        episode_key=(None, None),
+        global_idx=np.arange(ts_s.size, dtype=np.int64),
+        ts_s=ts_s,
+        z_pos=z_pos,
+        sensor_neu=sensor_neu,
+        fast_gts=fast_gts,
+        gt_offset=0,
+    )
+    return _coarse_clock_skew_search_slices(
+        mtype=mtype,
+        slices=[single_slice],
+        total_events=ts_s.size,
+        b_dim=z_pos.shape[1],
+        nominal_gate=nominal_gate,
+        coarse_gate=coarse_gate,
+        max_skew_s=max_skew_s,
+        grid_points=grid_points,
+        use_2d_ground_range=use_2d_ground_range,
+    )
 
 
 def _solve_joint_least_squares(
@@ -495,7 +680,7 @@ def _solve_joint_least_squares(
 ) -> Tuple[float, np.ndarray, float, np.ndarray, bool]:
     """
     Jointly optimize [dt, bias...] on frozen matched (measurement, gt_track) pairs
-    using robust soft_l1 nonlinear least squares.
+    using robust soft_l1 nonlinear least squares with GT evaluated at (ts_s - dt).
     Returns (opt_dt, opt_bias, se_dt, se_bias, converged).
     """
     b_dim = z_pos.shape[1]
@@ -514,7 +699,6 @@ def _solve_joint_least_squares(
     lb[0], ub[0] = -max_skew_s, max_skew_s
     for j in range(b_dim):
         if j in ang_set:
-            # Allow full (-pi, pi] mounting offsets with generous unwrapped margin around init_bias
             lb[1 + j], ub[1 + j] = init_bias[j] - np.pi, init_bias[j] + np.pi
         else:
             lb[1 + j], ub[1 + j] = -2000.0, 2000.0
@@ -526,7 +710,7 @@ def _solve_joint_least_squares(
         out = np.zeros((n_pts, b_dim), dtype=np.float64)
 
         for g_idx, loc_idx in gt_groups:
-            gt_pos, _, valid = fast_gts[g_idx].interp_batch(ts_s[loc_idx] + dt)
+            gt_pos, _, valid = fast_gts[g_idx].interp_batch(ts_s[loc_idx] - dt)
             if not np.any(valid):
                 out[loc_idx] = 10.0
                 continue
@@ -553,7 +737,6 @@ def _solve_joint_least_squares(
     for j in ang_set:
         opt_bias[j] = float(wrap_angle_rad(opt_bias[j]))
 
-    # Estimate parameter standard errors using per-dimension residual variance weighted J^T W J
     se = np.full(1 + b_dim, np.inf, dtype=np.float64)
     dof = max(opt.fun.size - opt.x.size, 1)
     if opt.jac is not None and opt.fun.size > opt.x.size:
@@ -628,10 +811,23 @@ def _append_velocity_residuals(
     vel_res = np.full((m_idx.size, v_dim), np.nan, dtype=np.float64)
     for g_idx in np.unique(gt_idx):
         loc = np.flatnonzero(gt_idx == g_idx)
-        _, gt_vel, valid = fast_gts[int(g_idx)].interp_batch(ts_s[m_idx[loc]] + dt_s)
+        _, gt_vel, valid = fast_gts[int(g_idx)].interp_batch(ts_s[m_idx[loc]] - dt_s)
         v_loc = loc[valid]
         vel_res[v_loc] = z_full[m_idx[v_loc], 3 : 3 + v_dim] - gt_vel[valid, :v_dim]
     return np.hstack([pos_res, vel_res])
+
+
+def _resolve_measurement_episode_key(
+    m_ep: EpisodeKey,
+    fast_gts_by_ep: Dict[EpisodeKey, List[_FastGTTrack]],
+) -> Optional[EpisodeKey]:
+    if m_ep in fast_gts_by_ep:
+        return m_ep
+    if len(fast_gts_by_ep) == 1:
+        sole_ep = next(iter(fast_gts_by_ep))
+        if m_ep == (None, None) or sole_ep == (None, None):
+            return sole_ep
+    return None
 
 
 def calibrate_sensors_against_gt(
@@ -646,18 +842,34 @@ def calibrate_sensors_against_gt(
     geoid_undulation_m: Optional[float] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, SensorCalibrationParams]]:
     """
-    Associate sensor detections to nearest active Dronetag UAV, optionally run a two-pass
-    joint clock-skew + sensor-bias optimization, and return:
-      (detailed_summary_dict, per_sensor_calibration_params_dict)
+    Associate sensor detections to nearest active Dronetag UAV within the same
+    (scenario_id, iteration_id) episode using clock convention t_tilde = t + dt_s,
+    run 41-point coarse search (testing both 3D slant and 2D ground range for POLAR_2D)
+    + two-pass soft_l1 NLLS optimization, and return (summary_dict, cal_params_dict).
     """
     non_empty_gts = [gt for gt in gt_tracks if not gt.df.empty]
     if not non_empty_gts or not measurements:
         return {}, {}
 
-    t0_ns = min(int(gt.df["timestamp_ns"].iloc[0]) for gt in non_empty_gts)
-    fast_gts = [_FastGTTrack(gt, t0_ns=t0_ns) for gt in non_empty_gts]
+    gts_by_ep: Dict[EpisodeKey, List[GroundTruthTrack]] = defaultdict(list)
+    for gt in non_empty_gts:
+        gts_by_ep[(gt.scenario_id, gt.iteration_id)].append(gt)
 
-    grouped: Dict[Tuple[str, str, MeasurementType], List[CanonicalMeasurement]] = defaultdict(list)
+    t0_ns_by_ep: Dict[EpisodeKey, int] = {}
+    fast_gts_by_ep: Dict[EpisodeKey, List[_FastGTTrack]] = {}
+    gt_offset_by_ep: Dict[EpisodeKey, int] = {}
+    all_fast_gts: List[_FastGTTrack] = []
+
+    for ep_key in sorted(gts_by_ep.keys(), key=lambda k: (k[0] is None, k[0] or 0, k[1] is None, k[1] or 0)):
+        ep_tracks = gts_by_ep[ep_key]
+        ep_t0 = min(int(gt.df["timestamp_ns"].iloc[0]) for gt in ep_tracks)
+        t0_ns_by_ep[ep_key] = ep_t0
+        gt_offset_by_ep[ep_key] = len(all_fast_gts)
+        ep_fast = [_FastGTTrack(gt, t0_ns=ep_t0) for gt in ep_tracks]
+        fast_gts_by_ep[ep_key] = ep_fast
+        all_fast_gts.extend(ep_fast)
+
+    grouped: Dict[Tuple[str, str, MeasurementType], List[Tuple[EpisodeKey, CanonicalMeasurement]]] = defaultdict(list)
     for m in measurements:
         if m.meas_type == MeasurementType.METADATA_ONLY:
             continue
@@ -665,19 +877,22 @@ def calibrate_sensors_against_gt(
             continue
         if m.is_quarantined:
             continue
+        resolved_ep = _resolve_measurement_episode_key((m.scenario_id, m.iteration_id), fast_gts_by_ep)
+        if resolved_ep is None:
+            continue
         team_norm = m.team.strip().upper()
         canon_id = (m.canonical_sensor_id or SENSOR_ID_ALIASES.get(m.sensor_id.upper(), m.sensor_id.upper())).upper()
-        grouped[(team_norm, canon_id, m.meas_type)].append(m)
+        grouped[(team_norm, canon_id, m.meas_type)].append((resolved_ep, m))
 
     bearing_gate_rad = float(np.deg2rad(bearing_gate_deg))
     summary: Dict[str, Any] = {}
     cal_params: Dict[str, SensorCalibrationParams] = {}
 
-    for (team_norm, canon_id, mtype), meas_list in sorted(
+    for (team_norm, canon_id, mtype), ep_meas_pairs in sorted(
         grouped.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2].value)
     ):
-        display_team = meas_list[0].team.strip()
-        raw_sensor_id = meas_list[0].sensor_id
+        display_team = team_norm.title()
+        raw_sensor_id = ep_meas_pairs[0][1].sensor_id
         key = f"{display_team}_{canon_id}_{mtype.value}"
 
         b_dim = BIAS_DIM_BY_TYPE[mtype]
@@ -685,33 +900,53 @@ def calibrate_sensors_against_gt(
         gate = bearing_gate_rad if mtype == MeasurementType.BEARING_1D else pos_gate_m
         coarse_gate = gate * 2.0
 
-        ts_s = np.array([(m.timestamp_ns - t0_ns) * 1e-9 for m in meas_list], dtype=np.float64)
-        sensor_neu = np.vstack([m.sensor_neu for m in meas_list])
-        z_full = np.vstack([m.z for m in meas_list])
+        ts_s = np.array(
+            [(m.timestamp_ns - t0_ns_by_ep[ep_k]) * 1e-9 for ep_k, m in ep_meas_pairs],
+            dtype=np.float64,
+        )
+        sensor_neu = np.vstack([m.sensor_neu for _, m in ep_meas_pairs])
+        z_full = np.vstack([m.z for _, m in ep_meas_pairs])
         z_pos = z_full[:, :b_dim]
         zero_bias = np.zeros(b_dim, dtype=np.float64)
 
+        idx_by_ep: Dict[EpisodeKey, List[int]] = defaultdict(list)
+        for idx, (ep_k, _) in enumerate(ep_meas_pairs):
+            idx_by_ep[ep_k].append(idx)
+
+        slices: List[_EpisodeSlice] = []
+        for ep_k in sorted(idx_by_ep.keys(), key=lambda k: (k[0] is None, k[0] or 0, k[1] is None, k[1] or 0)):
+            g_idx_arr = np.asarray(idx_by_ep[ep_k], dtype=np.int64)
+            slices.append(
+                _EpisodeSlice(
+                    episode_key=ep_k,
+                    global_idx=g_idx_arr,
+                    ts_s=ts_s[g_idx_arr],
+                    z_pos=z_pos[g_idx_arr],
+                    sensor_neu=sensor_neu[g_idx_arr],
+                    fast_gts=fast_gts_by_ep[ep_k],
+                    gt_offset=gt_offset_by_ep[ep_k],
+                )
+            )
+
         # --- Pre-calibration baseline ---
-        pre_m_idx, pre_gt_idx, pre_gt_pos, pre_res, in_win_pre = _associate_batch(
+        pre_m_idx, pre_gt_idx, pre_gt_pos, pre_res, in_win_pre = _associate_slices(
             mtype=mtype,
-            ts_s=ts_s,
-            z_pos=z_pos,
-            sensor_neu=sensor_neu,
-            fast_gts=fast_gts,
+            slices=slices,
+            b_dim=b_dim,
             dt_s=0.0,
             bias=zero_bias,
             gate=gate,
             use_2d_ground_range=False,
         )
 
-        range_conv: Optional[str] = None
+        range_conv: Optional[str] = "3D_slant_range" if mtype == MeasurementType.POLAR_2D else None
         use_2d_range = False
         if mtype == MeasurementType.POLAR_2D and pre_m_idx.size >= 5:
             range_conv = _detect_polar_range_convention(sensor_neu[pre_m_idx], pre_gt_pos, z_pos[pre_m_idx, 0])
             use_2d_range = range_conv == "2D_ground_range"
             if use_2d_range:
-                pre_m_idx, pre_gt_idx, pre_gt_pos, pre_res, in_win_pre = _associate_batch(
-                    mtype, ts_s, z_pos, sensor_neu, fast_gts, 0.0, zero_bias, gate, use_2d_ground_range=True
+                pre_m_idx, pre_gt_idx, pre_gt_pos, pre_res, in_win_pre = _associate_slices(
+                    mtype, slices, b_dim, 0.0, zero_bias, gate, use_2d_ground_range=True
                 )
 
         scales = NOMINAL_RESIDUAL_SCALES[mtype]
@@ -727,25 +962,66 @@ def calibrate_sensors_against_gt(
         converged = False
 
         if optimize_bias_and_skew and ts_s.size >= min_samples_for_opt:
-            dt0, b0 = _coarse_clock_skew_search(
-                mtype=mtype,
-                ts_s=ts_s,
-                z_pos=z_pos,
-                sensor_neu=sensor_neu,
-                fast_gts=fast_gts,
-                nominal_gate=gate,
-                coarse_gate=coarse_gate,
-                max_skew_s=max_clock_skew_s,
-                use_2d_ground_range=use_2d_range,
-            )
+            if mtype == MeasurementType.POLAR_2D:
+                # Mathematical Spec §3.1 Step 1: evaluate BOTH 3D slant range (r_3) and
+                # 2D ground range (r_h) across the 41-point coarse clock scan.
+                dt0_3d, b0_3d, obj_3d = _coarse_clock_skew_search_with_obj(
+                    mtype=mtype,
+                    slices=slices,
+                    total_events=ts_s.size,
+                    b_dim=b_dim,
+                    nominal_gate=gate,
+                    coarse_gate=coarse_gate,
+                    max_skew_s=max_clock_skew_s,
+                    use_2d_ground_range=False,
+                )
+                dt0_2d, b0_2d, obj_2d = _coarse_clock_skew_search_with_obj(
+                    mtype=mtype,
+                    slices=slices,
+                    total_events=ts_s.size,
+                    b_dim=b_dim,
+                    nominal_gate=gate,
+                    coarse_gate=coarse_gate,
+                    max_skew_s=max_clock_skew_s,
+                    use_2d_ground_range=True,
+                )
+                if np.isfinite(obj_2d) and obj_2d < obj_3d:
+                    use_2d_range = True
+                    range_conv = "2D_ground_range"
+                    dt0, b0 = dt0_2d, b0_2d
+                elif np.isfinite(obj_3d):
+                    use_2d_range = False
+                    range_conv = "3D_slant_range"
+                    dt0, b0 = dt0_3d, b0_3d
+                else:
+                    dt0, b0 = 0.0, zero_bias.copy()
+
+                # Ensure pre-calibration baseline matches the winning range convention
+                pre_m_idx, pre_gt_idx, pre_gt_pos, pre_res, in_win_pre = _associate_slices(
+                    mtype, slices, b_dim, 0.0, zero_bias, gate, use_2d_ground_range=use_2d_range
+                )
+                rmse_norm_pre = (
+                    float(np.sqrt(np.mean((pre_res / scales[None, :]) ** 2)))
+                    if pre_m_idx.size > 0
+                    else float("inf")
+                )
+            else:
+                dt0, b0 = _coarse_clock_skew_search_slices(
+                    mtype=mtype,
+                    slices=slices,
+                    total_events=ts_s.size,
+                    b_dim=b_dim,
+                    nominal_gate=gate,
+                    coarse_gate=coarse_gate,
+                    max_skew_s=max_clock_skew_s,
+                    use_2d_ground_range=use_2d_range,
+                )
 
             p1_gate = gate if mtype == MeasurementType.BEARING_1D else coarse_gate
-            p1_m, p1_gt, p1_gt_pos, _, _ = _associate_batch(
+            p1_m, p1_gt, p1_gt_pos, _, _ = _associate_slices(
                 mtype,
-                ts_s,
-                z_pos,
-                sensor_neu,
-                fast_gts,
+                slices,
+                b_dim,
                 dt0,
                 b0,
                 p1_gate,
@@ -753,19 +1029,30 @@ def calibrate_sensors_against_gt(
                 reject_ambiguous_bearings=True,
             )
 
-            # Re-verify POLAR_2D range convention once coarse alignment unlocks gated matches
             if mtype == MeasurementType.POLAR_2D and p1_m.size >= 5:
                 refined_conv = _detect_polar_range_convention(sensor_neu[p1_m], p1_gt_pos, z_pos[p1_m, 0])
                 if refined_conv != range_conv:
                     range_conv = refined_conv
                     use_2d_range = range_conv == "2D_ground_range"
-                    dt0, b0 = _coarse_clock_skew_search(
-                        mtype, ts_s, z_pos, sensor_neu, fast_gts, gate, coarse_gate, max_clock_skew_s,
+                    dt0 = dt0_2d if use_2d_range else dt0_3d
+                    b0 = b0_2d if use_2d_range else b0_3d
+                    p1_m, p1_gt, _, _, _ = _associate_slices(
+                        mtype,
+                        slices,
+                        b_dim,
+                        dt0,
+                        b0,
+                        p1_gate,
                         use_2d_ground_range=use_2d_range,
+                        reject_ambiguous_bearings=True,
                     )
-                    p1_m, p1_gt, _, _, _ = _associate_batch(
-                        mtype, ts_s, z_pos, sensor_neu, fast_gts, dt0, b0, p1_gate,
-                        use_2d_ground_range=use_2d_range,
+                    pre_m_idx, pre_gt_idx, pre_gt_pos, pre_res, in_win_pre = _associate_slices(
+                        mtype, slices, b_dim, 0.0, zero_bias, gate, use_2d_ground_range=use_2d_range
+                    )
+                    rmse_norm_pre = (
+                        float(np.sqrt(np.mean((pre_res / scales[None, :]) ** 2)))
+                        if pre_m_idx.size > 0
+                        else float("inf")
                     )
 
             if p1_m.size >= min_samples_for_opt:
@@ -775,19 +1062,17 @@ def calibrate_sensors_against_gt(
                     z_pos=z_pos[p1_m],
                     sensor_neu=sensor_neu[p1_m],
                     matched_gt_idx=p1_gt,
-                    fast_gts=fast_gts,
+                    fast_gts=all_fast_gts,
                     init_dt=dt0,
                     init_bias=b0,
                     max_skew_s=max_clock_skew_s,
                     use_2d_ground_range=use_2d_range,
                 )
 
-                p2_m, p2_gt, _, _, _ = _associate_batch(
+                p2_m, p2_gt, _, _, _ = _associate_slices(
                     mtype,
-                    ts_s,
-                    z_pos,
-                    sensor_neu,
-                    fast_gts,
+                    slices,
+                    b_dim,
                     dt1,
                     b1,
                     gate,
@@ -801,7 +1086,7 @@ def calibrate_sensors_against_gt(
                         z_pos=z_pos[p2_m],
                         sensor_neu=sensor_neu[p2_m],
                         matched_gt_idx=p2_gt,
-                        fast_gts=fast_gts,
+                        fast_gts=all_fast_gts,
                         init_dt=dt1,
                         init_bias=b1,
                         max_skew_s=max_clock_skew_s,
@@ -811,12 +1096,10 @@ def calibrate_sensors_against_gt(
                     opt_dt, opt_bias = dt1, b1
 
         # --- Post-optimization evaluation & revert guard ---
-        post_m_idx, post_gt_idx, _, post_res_pos, in_win_post = _associate_batch(
+        post_m_idx, post_gt_idx, _, post_res_pos, in_win_post = _associate_slices(
             mtype=mtype,
-            ts_s=ts_s,
-            z_pos=z_pos,
-            sensor_neu=sensor_neu,
-            fast_gts=fast_gts,
+            slices=slices,
+            b_dim=b_dim,
             dt_s=opt_dt,
             bias=opt_bias,
             gate=gate,
@@ -843,16 +1126,12 @@ def calibrate_sensors_against_gt(
             sig = bool(converged and np.isfinite(se_bias[j]) and abs(opt_bias[j]) > max(2.5 * se_bias[j], deadband))
             apply_bias.append(sig)
 
-        # Evaluate residuals at the ACTUALLY APPLIED offsets (eff_dt, eff_bias) so recommended_R_diag
-        # properly accounts for any unsubtracted bias rather than under-estimating noise.
         eff_dt = opt_dt if apply_clock else 0.0
         eff_bias = np.array([opt_bias[j] if apply_bias[j] else 0.0 for j in range(b_dim)], dtype=np.float64)
-        eff_m_idx, eff_gt_idx, _, eff_res_pos, in_win_eff = _associate_batch(
+        eff_m_idx, eff_gt_idx, _, eff_res_pos, in_win_eff = _associate_slices(
             mtype=mtype,
-            ts_s=ts_s,
-            z_pos=z_pos,
-            sensor_neu=sensor_neu,
-            fast_gts=fast_gts,
+            slices=slices,
+            b_dim=b_dim,
             dt_s=eff_dt,
             bias=eff_bias,
             gate=gate,
@@ -861,21 +1140,26 @@ def calibrate_sensors_against_gt(
 
         full_labels = _residual_labels(mtype)
         post_res_full = _append_velocity_residuals(
-            mtype, post_m_idx, post_gt_idx, post_res_pos, ts_s, z_full, fast_gts, opt_dt
+            mtype, post_m_idx, post_gt_idx, post_res_pos, ts_s, z_full, all_fast_gts, opt_dt
         )
         eff_res_full = _append_velocity_residuals(
-            mtype, eff_m_idx, eff_gt_idx, eff_res_pos, ts_s, z_full, fast_gts, eff_dt
+            mtype, eff_m_idx, eff_gt_idx, eff_res_pos, ts_s, z_full, all_fast_gts, eff_dt
         )
 
+        qualify_ep = len(slices) > 1
         matched_drones: Dict[str, int] = defaultdict(int)
         for g_idx in eff_gt_idx:
-            matched_drones[fast_gts[int(g_idx)].drone_name] += 1
+            gt_obj = all_fast_gts[int(g_idx)]
+            if qualify_ep and gt_obj.episode_key != (None, None):
+                d_lbl = f"scenario_{gt_obj.scenario_id}_iteration_{gt_obj.iteration_id}:{gt_obj.drone_name}"
+            else:
+                d_lbl = gt_obj.drone_name
+            matched_drones[d_lbl] += 1
 
         pre_stats = _summarize_residual_matrix(pre_res, full_labels[:b_dim], ang_indices) if pre_m_idx.size else {}
         post_stats = _summarize_residual_matrix(post_res_full, full_labels, ang_indices) if post_m_idx.size else {}
         eff_stats = _summarize_residual_matrix(eff_res_full, full_labels, ang_indices) if eff_m_idx.size else {}
 
-        # Build recommended diagonal R from zero-centered MAD sigma under effective applied calibration
         rec_r_diag: List[float] = []
         for j, lbl in enumerate(full_labels):
             floor = _physical_variance_floor(mtype, j, lbl)
@@ -913,7 +1197,7 @@ def calibrate_sensors_against_gt(
         cal_params[key] = params
 
         summary[key] = {
-            "total_events": len(meas_list),
+            "total_events": len(ep_meas_pairs),
             "in_gt_window_events": in_win_eff,
             "matched_events_pre": int(pre_m_idx.size),
             "matched_events_post": int(eff_m_idx.size),
@@ -929,11 +1213,196 @@ def calibrate_sensors_against_gt(
     return summary, cal_params
 
 
-def _build_calibration_lookup(
+def _weighted_valid_metric(vals: np.ndarray, weights: np.ndarray) -> float:
+    valid = np.isfinite(vals) & (vals >= 0.0)
+    if not np.any(valid):
+        return -1.0
+    w_sub = weights[valid]
+    w_sum = float(np.sum(w_sub))
+    if w_sum <= 0.0:
+        return -1.0
+    return round(float(np.sum(w_sub * vals[valid]) / w_sum), 5)
+
+
+def pool_calibration_dicts(
+    cal_dicts: Sequence[Dict[str, SensorCalibrationParams]],
+) -> Dict[str, SensorCalibrationParams]:
+    """
+    Pool SensorCalibrationParams across multiple training episodes weighted by matched_events_post.
+    Enforces cross-scenario geoid divergence clearing (Math Spec §3.1 Step 3): if pooled training
+    scenarios diverge in geoid undulation by > 1.0 m, geoid_undulation_m is cleared to None across
+    ALL pooled channels (including single-episode channels) so validation/test episodes resolve
+    their local EGM96/EGM2008 geoid height directly.
+    """
+    if not cal_dicts:
+        return {}
+
+    global_geoid_vals: List[float] = []
+    by_channel: Dict[Tuple[str, str, str], List[SensorCalibrationParams]] = {}
+    for d in cal_dicts:
+        for v in d.values():
+            if v.geoid_undulation_m is not None and np.isfinite(v.geoid_undulation_m):
+                global_geoid_vals.append(float(v.geoid_undulation_m))
+            team_u = v.team.strip().upper()
+            raw_u = v.sensor_id.strip().upper()
+            canon_u = (v.canonical_sensor_id or SENSOR_ID_ALIASES.get(raw_u, raw_u)).strip().upper()
+            by_channel.setdefault((team_u, canon_u, v.meas_type), []).append(v)
+
+    geoid_diverges_globally = (
+        (max(global_geoid_vals) - min(global_geoid_vals) > 1.0) if len(global_geoid_vals) >= 2 else False
+    )
+
+    pooled: Dict[str, SensorCalibrationParams] = {}
+    ang_rad_deadband = math.radians(0.25)
+
+    for (team_u, canon_u, mt), records in sorted(by_channel.items()):
+        display_team = team_u.title()
+        canon_key = f"{display_team}_{canon_u}_{mt}"
+
+        if len(records) == 1:
+            rec = records[0]
+            pooled[canon_key] = replace(
+                rec,
+                sensor_key=canon_key,
+                team=display_team,
+                canonical_sensor_id=canon_u,
+                geoid_undulation_m=None if geoid_diverges_globally else rec.geoid_undulation_m,
+            )
+            continue
+
+        converged = [r for r in records if r.converged]
+        has_converged = len(converged) > 0
+        active = converged if has_converged else records
+        weights = np.array([max(int(r.matched_events_post), 1) for r in active], dtype=np.float64)
+        w_norm = weights / np.sum(weights)
+        base = active[0]
+
+        dt = round(float(np.sum(w_norm * np.array([r.clock_offset_s for r in active], dtype=np.float64))), 5)
+        dt_ses = np.array([r.clock_offset_se_s for r in active], dtype=np.float64)
+        if np.all(np.isfinite(dt_ses) & (dt_ses >= 0.0)):
+            dt_se = round(float(math.sqrt(np.sum((w_norm ** 2) * (dt_ses ** 2)))), 5)
+            apply_clock = bool(has_converged and abs(dt) > max(2.5 * dt_se, 0.03))
+        else:
+            dt_se = -1.0
+            apply_clock = False
+
+        dim = len(base.bias)
+        bias_out: List[float] = []
+        bias_se_out: List[float] = []
+        apply_bias_out: List[bool] = []
+
+        for d_idx in range(dim):
+            label = base.bias_labels[d_idx].lower() if d_idx < len(base.bias_labels) else ""
+            vals = np.array([r.bias[d_idx] for r in active], dtype=np.float64)
+            ses = np.array([r.bias_se[d_idx] for r in active], dtype=np.float64)
+            is_angle = ("az" in label) or ("el" in label) or ("rad" in label)
+
+            if is_angle:
+                b_val = float(
+                    wrap_angle_rad(
+                        math.atan2(float(np.sum(w_norm * np.sin(vals))), float(np.sum(w_norm * np.cos(vals))))
+                    )
+                )
+                deadband = ang_rad_deadband
+            else:
+                b_val = float(np.sum(w_norm * vals))
+                deadband = 1.5
+
+            b_val_rounded = round(b_val, 5)
+            bias_out.append(b_val_rounded)
+
+            if np.all(np.isfinite(ses) & (ses >= 0.0)):
+                b_se = round(float(math.sqrt(np.sum((w_norm ** 2) * (ses ** 2)))), 5)
+                bias_se_out.append(b_se)
+                apply_bias_out.append(bool(has_converged and abs(b_val_rounded) > max(2.5 * b_se, deadband)))
+            else:
+                bias_se_out.append(-1.0)
+                apply_bias_out.append(False)
+
+        r_diag = np.sum(
+            w_norm[:, None] * np.array([r.recommended_R_diag for r in active], dtype=np.float64),
+            axis=0,
+        )
+
+        rc_votes = [r.range_convention for r in active if r.range_convention is not None]
+        range_conv = Counter(rc_votes).most_common(1)[0][0] if rc_votes else None
+
+        rmse_pre = _weighted_valid_metric(
+            np.array([r.rmse_norm_pre for r in active], dtype=np.float64),
+            w_norm,
+        )
+        rmse_post = _weighted_valid_metric(
+            np.array([r.rmse_norm_post for r in active], dtype=np.float64),
+            w_norm,
+        )
+
+        msl_flags = [r.msl_harmonized for r in active if r.msl_harmonized is not None]
+        if not msl_flags:
+            pooled_msl: Optional[bool] = None
+        elif len(set(msl_flags)) == 1:
+            pooled_msl = msl_flags[0]
+        else:
+            warnings.warn(
+                f"Pooled calibration records for {canon_key} disagree on msl_harmonized; clearing flag.",
+                RuntimeWarning,
+            )
+            pooled_msl = None
+
+        if geoid_diverges_globally:
+            pooled_und: Optional[float] = None
+        else:
+            und_pairs = [
+                (w_norm[i], float(cast(float, r.geoid_undulation_m)))
+                for i, r in enumerate(active)
+                if r.geoid_undulation_m is not None and np.isfinite(r.geoid_undulation_m)
+            ]
+            if not und_pairs:
+                pooled_und = None
+            else:
+                und_vals = [u for _, u in und_pairs]
+                if max(und_vals) - min(und_vals) > 1.0:
+                    pooled_und = None
+                else:
+                    w_u = np.array([w for w, _ in und_pairs], dtype=np.float64)
+                    u_arr = np.array(und_vals, dtype=np.float64)
+                    pooled_und = round(float(np.sum(w_u * u_arr) / np.sum(w_u)), 4)
+
+        pooled[canon_key] = SensorCalibrationParams(
+            sensor_key=canon_key,
+            team=display_team,
+            sensor_id=base.sensor_id,
+            meas_type=base.meas_type,
+            clock_offset_s=dt,
+            clock_offset_se_s=dt_se,
+            bias=bias_out,
+            bias_se=bias_se_out,
+            bias_labels=list(base.bias_labels),
+            range_convention=range_conv,
+            recommended_R_diag=[round(float(x), 6) for x in r_diag],
+            apply_clock_offset=apply_clock,
+            apply_bias=apply_bias_out,
+            matched_events_pre=int(sum(r.matched_events_pre for r in active)),
+            matched_events_post=int(sum(r.matched_events_post for r in active)),
+            rmse_norm_pre=rmse_pre,
+            rmse_norm_post=rmse_post,
+            converged=has_converged,
+            canonical_sensor_id=canon_u,
+            msl_harmonized=pooled_msl,
+            geoid_undulation_m=pooled_und,
+        )
+
+    return pooled
+
+
+def build_calibration_lookup(
     cal_params: Dict[str, SensorCalibrationParams],
 ) -> Tuple[Dict[Tuple[str, str, str], SensorCalibrationParams], Dict[Tuple[str, str], List[SensorCalibrationParams]]]:
+    """
+    Build case-insensitive exact (team, sensor_id, meas_type) and deduplicated
+    cross-team (sensor_id, meas_type) calibration lookup tables.
+    """
     exact_map: Dict[Tuple[str, str, str], SensorCalibrationParams] = {}
-    by_sensor_only: Dict[Tuple[str, str], List[SensorCalibrationParams]] = defaultdict(list)
+    dedup_sensor_only: Dict[Tuple[str, str], Dict[str, SensorCalibrationParams]] = defaultdict(dict)
 
     for p in cal_params.values():
         team_u = p.team.strip().upper()
@@ -943,18 +1412,20 @@ def _build_calibration_lookup(
 
         exact_map[(team_u, canon_u, mt)] = p
         exact_map[(team_u, raw_u, mt)] = p
-        by_sensor_only[(canon_u, mt)].append(p)
+        dedup_sensor_only[(canon_u, mt)][team_u] = p
         if raw_u != canon_u:
-            by_sensor_only[(raw_u, mt)].append(p)
+            dedup_sensor_only[(raw_u, mt)][team_u] = p
 
+    by_sensor_only = {k: list(team_dict.values()) for k, team_dict in dedup_sensor_only.items()}
     return exact_map, by_sensor_only
 
 
-def _resolve_sensor_cal(
+def resolve_sensor_calibration(
     m: CanonicalMeasurement,
     exact_map: Dict[Tuple[str, str, str], SensorCalibrationParams],
     by_sensor_only: Dict[Tuple[str, str], List[SensorCalibrationParams]],
 ) -> Optional[SensorCalibrationParams]:
+    """Resolve calibration parameters for a measurement with unique cross-team fallback."""
     team_u = m.team.strip().upper()
     raw_u = m.sensor_id.strip().upper()
     canon_u = (m.canonical_sensor_id or SENSOR_ID_ALIASES.get(raw_u, raw_u)).strip().upper()
@@ -964,11 +1435,17 @@ def _resolve_sensor_cal(
     if p is not None:
         return p
 
-    # Cross-team fallback only when a unique sensor+modality entry exists in cal_params
     cands = by_sensor_only.get((canon_u, mt), [])
     if len(cands) == 1:
         return cands[0]
+    cands_raw = by_sensor_only.get((raw_u, mt), [])
+    if len(cands_raw) == 1:
+        return cands_raw[0]
     return None
+
+
+_build_calibration_lookup = build_calibration_lookup
+_resolve_sensor_cal = resolve_sensor_calibration
 
 
 def apply_calibration_to_measurements(
@@ -979,26 +1456,26 @@ def apply_calibration_to_measurements(
     reported_r_floor_ratio: float = 0.25,
 ) -> List[CanonicalMeasurement]:
     """
-    Apply learned clock offsets (t_corr = t_raw + dt) and spatial/angular biases
-    (z_corr = z_raw - b) to a measurement stream in-place once (guarded by calibration_applied),
+    Apply learned clock offsets (t_corr = t_tilde - dt_s) and spatial/angular biases
+    (z_corr = z_raw - b_s) to a measurement stream in-place once (guarded by calibration_applied),
     merge partial reported_stds with calibrated recommended_R_diag + minimum floors,
-    and re-sort by corrected timestamp.
+    and re-sort chronologically within each episode.
     """
     if not cal_params:
         return measurements
 
-    exact_map, by_sensor_only = _build_calibration_lookup(cal_params)
+    exact_map, by_sensor_only = build_calibration_lookup(cal_params)
 
     for m in measurements:
         if m.calibration_applied or m.z.size == 0:
             continue
 
-        p = _resolve_sensor_cal(m, exact_map, by_sensor_only)
+        p = resolve_sensor_calibration(m, exact_map, by_sensor_only)
         if p is None:
             continue
 
         if p.apply_clock_offset or (not only_significant and p.converged):
-            m.timestamp_ns += int(round(p.clock_offset_s * 1e9))
+            m.timestamp_ns -= int(round(p.clock_offset_s * 1e9))
 
         b_dim = len(p.bias)
         ang_set = set(ANGULAR_INDICES_BY_TYPE.get(m.meas_type, ()))
@@ -1030,5 +1507,363 @@ def apply_calibration_to_measurements(
 
         m.calibration_applied = True
 
-    measurements.sort(key=lambda m: m.timestamp_ns)
+    has_episode_ids = any(
+        (m.scenario_id is not None or m.iteration_id is not None) for m in measurements
+    )
+    if has_episode_ids:
+        ep_order: Dict[EpisodeKey, int] = {}
+        for m in measurements:
+            ek = (m.scenario_id, m.iteration_id)
+            if ek not in ep_order:
+                ep_order[ek] = len(ep_order)
+        measurements.sort(key=lambda m: (ep_order[(m.scenario_id, m.iteration_id)], m.timestamp_ns))
+    else:
+        measurements.sort(key=lambda m: m.timestamp_ns)
     return measurements
+
+
+def _clone_measurement_for_training(m: CanonicalMeasurement) -> CanonicalMeasurement:
+    return replace(
+        m,
+        z=m.z.copy(),
+        sensor_neu=m.sensor_neu.copy(),
+        R=m.R.copy() if m.R is not None else None,
+        reported_stds=m.reported_stds.copy() if m.reported_stds is not None else None,
+    )
+
+
+def _partition_homogeneous_scans(
+    raw_scans: Sequence[Tuple[int, List[CanonicalMeasurement]]],
+) -> List[Tuple[int, List[CanonicalMeasurement]]]:
+    """
+    Partition 25 ms scans strictly by (scenario_id, iteration_id, team_upper,
+    canonical_sensor_id, meas_type, is_quarantined) with at most one occurrence
+    of any non-empty raw_object_id per sub-scan (Functional Spec §3 Algorithm 3).
+    """
+    refined: List[Tuple[int, List[CanonicalMeasurement]]] = []
+    for _, batch in raw_scans:
+        if not batch:
+            continue
+        ordered = sorted(batch, key=lambda m: m.timestamp_ns)
+        by_channel: Dict[Tuple[Optional[int], Optional[int], str, str, str, bool], List[CanonicalMeasurement]] = {}
+        for m in ordered:
+            canon_id = (m.canonical_sensor_id or SENSOR_ID_ALIASES.get(m.sensor_id.upper(), m.sensor_id.upper())).upper()
+            ch_key = (
+                m.scenario_id,
+                m.iteration_id,
+                m.team.strip().upper(),
+                canon_id,
+                m.meas_type.value,
+                bool(m.is_quarantined),
+            )
+            by_channel.setdefault(ch_key, []).append(m)
+
+        sub_scans: List[Tuple[int, List[CanonicalMeasurement]]] = []
+        for grp in by_channel.values():
+            dedup_buckets: List[List[CanonicalMeasurement]] = []
+            seen_ids_per_bucket: List[set[str]] = []
+            for m in grp:
+                obj_id = (m.raw_object_id or "").strip() if getattr(m, "raw_object_id", None) else ""
+                placed = False
+                for b_idx, bucket in enumerate(dedup_buckets):
+                    if not obj_id or obj_id not in seen_ids_per_bucket[b_idx]:
+                        bucket.append(m)
+                        if obj_id:
+                            seen_ids_per_bucket[b_idx].add(obj_id)
+                        placed = True
+                        break
+                if not placed:
+                    dedup_buckets.append([m])
+                    seen_ids_per_bucket.append({obj_id} if obj_id else set())
+            for bucket in dedup_buckets:
+                sub_scans.append((bucket[0].timestamp_ns, bucket))
+
+        sub_scans.sort(key=lambda item: item[0])
+        refined.extend(sub_scans)
+
+    refined.sort(key=lambda item: item[0])
+    return refined
+
+
+def _extract_sample_uas_confidence(sample: Any) -> float:
+    """Extract s_UAS = 1 - P(Clutter | Z) in [0, 1] from a NativeTrackSample or SampledTrackState."""
+    for attr_name in ("uas_confidence", "confidence", "conf_score", "identification_confidence"):
+        val = getattr(sample, attr_name, None)
+        if val is not None and np.isfinite(float(val)):
+            return float(np.clip(float(val), 0.0, 1.0))
+
+    attrs = getattr(sample, "attributes", None)
+    if attrs is not None:
+        for attr_name in ("uas_confidence", "uas_prob", "confidence", "classification_confidence"):
+            val = getattr(attrs, attr_name, None)
+            if val is not None and np.isfinite(float(val)):
+                return float(np.clip(float(val), 0.0, 1.0))
+        clutter_p = getattr(attrs, "clutter_prob", None)
+        if clutter_p is not None and np.isfinite(float(clutter_p)):
+            return float(np.clip(1.0 - float(clutter_p), 0.0, 1.0))
+        probs = getattr(attrs, "class_probs", None)
+        if isinstance(probs, dict) and "Clutter" in probs:
+            return float(np.clip(1.0 - float(probs["Clutter"]), 0.0, 1.0))
+
+    return 0.5
+
+
+def _extract_sample_pos_neu(sample: Any, frame: LocalNEUFrame) -> Optional[np.ndarray]:
+    for attr_name in ("x_post", "state", "x", "pos_neu"):
+        arr = getattr(sample, attr_name, None)
+        if arr is not None:
+            vec = np.asarray(arr, dtype=np.float64).ravel()
+            if vec.size >= 3 and np.all(np.isfinite(vec[:3])):
+                return vec[:3]
+    lat = getattr(sample, "latitude_deg", None)
+    lon = getattr(sample, "longitude_deg", None)
+    alt = getattr(sample, "altitude_m", None)
+    if lat is not None and lon is not None and alt is not None:
+        return np.asarray(frame.lla_to_neu(float(lat), float(lon), float(alt)), dtype=np.float64).ravel()[:3]
+    return None
+
+
+def _sweep_optimal_confidence_threshold_native(
+    episode_emissions: Sequence[Tuple[List[Tuple[int, float, np.ndarray]], List[_FastGTTrack]]],
+    threshold_grid: Sequence[float],
+    gate_m: float = 50.0,
+    recall_match_window_s: float = 0.55,
+) -> float:
+    """
+    Evaluate global micro-F1 across E_train over threshold_grid using native event-timestamp
+    emissions (Math Spec §4.1 & §5.1) without synthetic time interpolation.
+    """
+    from scipy.optimize import linear_sum_assignment
+
+    if not episode_emissions:
+        return 0.30
+
+    best_tau = 0.30
+    best_f1 = -1.0
+
+    # Pre-group emissions by timestamp per episode
+    grouped_episodes: List[Tuple[Dict[int, List[Tuple[float, np.ndarray]]], List[_FastGTTrack], int]] = []
+    for samples, fast_gts in episode_emissions:
+        if not fast_gts:
+            continue
+        ep_t0 = fast_gts[0].t0_ns
+        by_ts: Dict[int, List[Tuple[float, np.ndarray]]] = defaultdict(list)
+        for ts_ns, conf, pos in samples:
+            by_ts[ts_ns].append((conf, pos))
+        grouped_episodes.append((by_ts, fast_gts, ep_t0))
+
+    if not grouped_episodes:
+        return 0.30
+
+    for tau in threshold_grid:
+        tp_total = 0
+        fp_total = 0
+        fn_total = 0
+
+        for by_ts, fast_gts, ep_t0 in grouped_episodes:
+            matched_gt_times: List[List[float]] = [[] for _ in fast_gts]
+
+            for ts_ns, items in sorted(by_ts.items()):
+                filt = [pos for conf, pos in items if conf >= tau]
+                if not filt:
+                    continue
+                t_rel_s = (ts_ns - ep_t0) * 1e-9
+                q_arr = np.array([t_rel_s], dtype=np.float64)
+
+                active_gt_indices: List[int] = []
+                active_gt_pos: List[np.ndarray] = []
+                any_in_span = False
+                for g_i, gt in enumerate(fast_gts):
+                    if gt.ts_s.size >= 2 and gt.ts_s[0] <= t_rel_s <= gt.ts_s[-1]:
+                        any_in_span = True
+                    g_pos, _, valid = gt.interp_batch(q_arr)
+                    if bool(valid[0]):
+                        active_gt_indices.append(g_i)
+                        active_gt_pos.append(g_pos[0])
+
+                if not active_gt_pos:
+                    # Exclude internal Dronetag GNSS dropout windows from FP penalty (Math Spec §5.1)
+                    if not any_in_span:
+                        fp_total += len(filt)
+                    continue
+
+                gt_mat = np.vstack(active_gt_pos)
+                est_mat = np.vstack(filt)
+                cost = np.linalg.norm(gt_mat[:, None, :] - est_mat[None, :, :], axis=2)
+                gated_cost = np.where(cost <= gate_m, cost, 1e6)
+                r_ind, c_ind = linear_sum_assignment(gated_cost)
+
+                matched_count = 0
+                for r_i, c_i in zip(r_ind, c_ind):
+                    if cost[r_i, c_i] <= gate_m:
+                        matched_count += 1
+                        matched_gt_times[active_gt_indices[r_i]].append(t_rel_s)
+
+                tp_total += matched_count
+                fp_total += len(filt) - matched_count
+
+            # Account for Recall across raw Dronetag telemetry epochs (Math Spec §4.1)
+            for g_i, gt in enumerate(fast_gts):
+                if gt.ts_s.size == 0:
+                    continue
+                m_times = np.asarray(sorted(matched_gt_times[g_i]), dtype=np.float64)
+                if m_times.size == 0:
+                    fn_total += int(gt.ts_s.size)
+                    continue
+                idx = np.searchsorted(m_times, gt.ts_s)
+                d_right = np.where(idx < m_times.size, np.abs(m_times[np.minimum(idx, m_times.size - 1)] - gt.ts_s), np.inf)
+                d_left = np.where(idx > 0, np.abs(gt.ts_s - m_times[np.maximum(idx - 1, 0)]), np.inf)
+                misses = int(np.sum(np.minimum(d_left, d_right) > recall_match_window_s))
+                fn_total += misses
+
+        prec = tp_total / max(tp_total + fp_total, 1)
+        rec = tp_total / max(tp_total + fn_total, 1)
+        f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0
+
+        if f1 > best_f1:
+            best_f1 = f1
+            best_tau = float(tau)
+
+    return round(best_tau, 4)
+
+
+def train_model_on_episodes(
+    train_episodes: Sequence[IngestedEpisode],
+    preprocess_cfg: Any,
+    tracker_cfg: Any,
+    *,
+    val_episode_ids: Sequence[str] = (),
+    threshold_grid: Sequence[float] = DEFAULT_CONF_THRESHOLD_GRID,
+) -> TrainedModelArtifact:
+    """
+    Functional Spec §3 Algorithm 1:
+      1. Run Stage 2 Pass A (sanitize_and_harmonize) independently on each training episode.
+      2. Run episode-isolated 2-pass soft_l1 NLLS sensor calibration across E_train.
+      3. Pool per-episode calibration dictionaries into per_scenario_cal_params & global_cal_params
+         (with -1.0 sentinel preservation and cross-scenario geoid divergence clearing).
+      4. Apply pooled calibration + Stage 2 Pass B + Stage 3 native tracking across E_train
+         to select optimal_conf_threshold = argmax_tau F1_global(tau; E_train).
+      5. Return a serializable TrainedModelArtifact.
+    """
+    from stage2.preprocess import sanitize_and_harmonize, score_and_mask_clutter
+    from stage3.tracker import MultiTargetTracker, group_measurements_into_scans
+
+    if not train_episodes:
+        raise ValueError("train_model_on_episodes requires at least one labeled training episode.")
+
+    harmonized_by_ep: List[Tuple[IngestedEpisode, List[CanonicalMeasurement], Any]] = []
+    per_episode_cals: List[Dict[str, SensorCalibrationParams]] = []
+    per_scenario_cal_lists: Dict[int, List[Dict[str, SensorCalibrationParams]]] = defaultdict(list)
+
+    for ep in train_episodes:
+        non_empty_gts = ep.non_empty_gt_tracks
+        if not non_empty_gts:
+            continue
+        cloned_raw = [_clone_measurement_for_training(m) for m in ep.measurements]
+        meas_pass_a, pre_report = sanitize_and_harmonize(cloned_raw, ep.frame, cfg=preprocess_cfg)
+        harmonized_by_ep.append((ep, meas_pass_a, pre_report))
+
+        _, ep_cal = calibrate_sensors_against_gt(
+            meas_pass_a,
+            non_empty_gts,
+            msl_harmonized=getattr(preprocess_cfg, "apply_msl_to_wgs84", True),
+            geoid_undulation_m=getattr(pre_report, "geoid_undulation_used_m", None),
+        )
+        if ep_cal:
+            per_episode_cals.append(ep_cal)
+            per_scenario_cal_lists[int(ep.scenario_id)].append(ep_cal)
+
+    global_cal = pool_calibration_dicts(per_episode_cals)
+    per_scenario_cal_raw: Dict[int, Dict[str, SensorCalibrationParams]] = {
+        scen_id: pool_calibration_dicts(cals)
+        for scen_id, cals in sorted(per_scenario_cal_lists.items())
+    }
+
+    # Sweep candidate confidence thresholds across E_train
+    episode_emissions: List[Tuple[List[Tuple[int, float, np.ndarray]], List[_FastGTTrack]]] = []
+    for ep, meas_pass_a, pre_report in harmonized_by_ep:
+        eff_cal = per_scenario_cal_raw.get(int(ep.scenario_id)) or global_cal
+        apply_calibration_to_measurements(meas_pass_a, eff_cal, only_significant=True, fill_missing_R=True)
+        meas_pass_b, _ = score_and_mask_clutter(meas_pass_a, cfg=preprocess_cfg, report=pre_report)
+
+        friendly_priors = getattr(ep, "friendly_uas_priors", None)
+        try:
+            tracker = MultiTargetTracker(
+                cfg=tracker_cfg,
+                cal_params=eff_cal,
+                friendly_priors=friendly_priors,
+            )
+        except TypeError:
+            tracker = MultiTargetTracker(cfg=tracker_cfg, cal_params=eff_cal)
+
+        raw_scans = group_measurements_into_scans(
+            meas_pass_b,
+            scan_window_ns=getattr(tracker_cfg, "scan_window_ns", 25_000_000),
+        )
+        scans = _partition_homogeneous_scans(raw_scans)
+
+        extracted_samples: List[Tuple[int, float, np.ndarray]] = []
+        has_native_api = hasattr(tracker, "collect_native_scan_emissions")
+
+        for scan_ts_ns, scan_batch in scans:
+            tracker.process_scan(scan_batch)
+            if not has_native_api:
+                for smp in tracker.sample_active_tracks(scan_ts_ns):
+                    pos = _extract_sample_pos_neu(smp, ep.frame)
+                    if pos is not None:
+                        extracted_samples.append((scan_ts_ns, _extract_sample_uas_confidence(smp), pos))
+
+        if has_native_api:
+            for nsmp in tracker.collect_native_scan_emissions():
+                pos = _extract_sample_pos_neu(nsmp, ep.frame)
+                if pos is not None:
+                    ts_val = int(getattr(nsmp, "timestamp_ns", 0))
+                    extracted_samples.append((ts_val, _extract_sample_uas_confidence(nsmp), pos))
+
+        non_empty_gts = ep.non_empty_gt_tracks
+        ep_t0 = min(int(gt.df["timestamp_ns"].iloc[0]) for gt in non_empty_gts)
+        fast_gts = [_FastGTTrack(gt, t0_ns=ep_t0) for gt in non_empty_gts]
+        episode_emissions.append((extracted_samples, fast_gts))
+
+    grid_list = [float(x) for x in threshold_grid]
+    opt_tau = _sweep_optimal_confidence_threshold_native(episode_emissions, grid_list)
+
+    train_ids = [ep.episode_id for ep in train_episodes]
+    val_ids = list(val_episode_ids)
+    pre_cfg_dict = asdict(preprocess_cfg) if hasattr(preprocess_cfg, "__dataclass_fields__") else {}
+    trk_cfg_dict = asdict(tracker_cfg) if hasattr(tracker_cfg, "__dataclass_fields__") else {}
+
+    # Adapt cleanly to TrainedModelArtifact field definitions in updated stage1/models.py
+    artifact_fields = {f.name: f for f in fields(TrainedModelArtifact)}
+    global_serialized_as_obj = dict(global_cal)
+    global_serialized_as_dict = {k: asdict(v) for k, v in global_cal.items()}
+    per_scen_str_obj = {str(k): v for k, v in per_scenario_cal_raw.items()}
+    per_scen_str_dict = {str(k): {ck: asdict(cv) for ck, cv in v.items()} for k, v in per_scenario_cal_raw.items()}
+
+    kwargs: Dict[str, Any] = {}
+    if "train_episode_ids" in artifact_fields:
+        kwargs["train_episode_ids"] = train_ids
+    if "val_episode_ids" in artifact_fields:
+        kwargs["val_episode_ids"] = val_ids
+    if "global_cal_params" in artifact_fields:
+        ann = str(artifact_fields["global_cal_params"].type)
+        kwargs["global_cal_params"] = (
+            global_serialized_as_obj if "SensorCalibrationParams" in ann else global_serialized_as_dict
+        )
+    if "per_scenario_cal_params" in artifact_fields:
+        ann_ps = str(artifact_fields["per_scenario_cal_params"].type)
+        kwargs["per_scenario_cal_params"] = (
+            per_scen_str_obj if "SensorCalibrationParams" in ann_ps else per_scen_str_dict
+        )
+    if "optimal_conf_threshold" in artifact_fields:
+        kwargs["optimal_conf_threshold"] = float(opt_tau)
+    if "threshold_grid" in artifact_fields:
+        kwargs["threshold_grid"] = grid_list
+    for pre_field_name in ("preprocess_config", "preprocess_cfg"):
+        if pre_field_name in artifact_fields:
+            kwargs[pre_field_name] = pre_cfg_dict
+    for trk_field_name in ("tracker_config", "tracker_cfg"):
+        if trk_field_name in artifact_fields:
+            kwargs[trk_field_name] = trk_cfg_dict
+
+    return TrainedModelArtifact(**kwargs)
