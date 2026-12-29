@@ -1,0 +1,6 @@
+[Split] mode=train_val | train=['scenario_1_iteration_1', 'scenario_2_iteration_2', 'scenario_3_iteration_1', 'scenario_4_iteration_4'] | val=['scenario_3_iteration_2', 'scenario_3_iteration_3'] | ignored_unlabeled=[]
+[Train] Fitting TrainedModelArtifact across 4 training episode(s) ...
+C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage2\preprocess.py:244: RuntimeWarning: Geoid undulation grid (EGM96/EGM2008) is unavailable in pyproj and geoid_undulation_m was not specified; falling back to 0.0 m. Supply --geoid-undulation-m if sensors report MSL altitudes.
+  warnings.warn(
+C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py:448: RuntimeWarning: invalid value encountered in subtract
+  matched &= (second_best_score - best_score) > np.maximum(25.0, 0.35 * best_score)

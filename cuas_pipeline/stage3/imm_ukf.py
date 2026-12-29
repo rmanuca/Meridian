@@ -340,7 +340,7 @@ class IMMUKF:
             P_comb += self.mu[j] * (self.P_modes[j] + np.outer(dx, dx))
         return x_comb, ensure_spd(P_comb)
 
-def _mix_and_predict(
+    def _mix_and_predict(
         self,
         dt: float,
     ) -> Tuple[List[np.ndarray], List[np.ndarray], np.ndarray]:
