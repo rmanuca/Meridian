@@ -519,12 +519,19 @@ class MultiTargetTracker:
     ) -> np.ndarray:
         default_var = DEFAULT_R_DIAG[meas.meas_type]
         p = self._lookup_cal(meas)
-        if p is not None and len(p.recommended_R_diag) == meas.z.size:
-            base_var = np.maximum(np.asarray(p.recommended_R_diag, dtype=np.float64), default_var * 0.04)
-            floor_var = np.maximum(default_var * 0.04, float(self.cfg.calibrated_r_floor_ratio) * base_var)
+        has_reliable_cal = bool(
+            p is not None
+            and len(p.recommended_R_diag) == meas.z.size
+            and (p.matched_events_post >= 20 or (p.converged and p.matched_events_post >= 10))
+        )
+        if has_reliable_cal and p is not None:
+            # Minimum 16% of default_var (~6 m pos / ~1.2 deg angle) prevents multi-sensor NEES collapse
+            reg_floor = default_var * 0.16
+            base_var = np.maximum(np.asarray(p.recommended_R_diag, dtype=np.float64), reg_floor)
+            floor_var = np.maximum(reg_floor, float(self.cfg.calibrated_r_floor_ratio) * base_var)
         else:
             base_var = default_var.copy()
-            floor_var = default_var * 0.04
+            floor_var = default_var * 0.25
 
         if meas.R is not None and meas.R.shape == (meas.z.size, meas.z.size):
             R_out = meas.R.copy()

@@ -294,8 +294,9 @@ def _select_calibration_for_scenario(
     scenario_id: int,
 ) -> Tuple[Dict[str, SensorCalibrationParams], bool]:
     """
-    Return (cal_params_for_episode, came_from_same_scenario), keeping converged global_cal
-    fits whenever a scenario-specific fit failed to converge on a sparse training iteration.
+    Use exact same-scenario calibration biases/clocks when Scenario <N> was present in training.
+    For sensors only seen in OTHER scenarios (global_cal fallback), inherit empirical noise
+    floors (recommended_R_diag & range_convention) without transferring site/mounting biases.
     """
     per_scen = getattr(artifact, "per_scenario_cal_params", None) or {}
     scen_entry = per_scen.get(scenario_id)
@@ -303,15 +304,23 @@ def _select_calibration_for_scenario(
         scen_entry = per_scen.get(str(scenario_id))
     scen_cal = _coerce_cal_dict(scen_entry)
     global_cal = _coerce_cal_dict(getattr(artifact, "global_cal_params", None))
+
+    noise_only_global: Dict[str, SensorCalibrationParams] = {}
+    for gk, gp in global_cal.items():
+        noise_only_global[gk] = replace(
+            gp,
+            apply_clock_offset=False,
+            apply_bias=[False] * len(gp.bias),
+            geoid_undulation_m=None,
+        )
+
     if scen_cal:
-        merged = dict(global_cal)
-        for ck, sp in scen_cal.items():
-            gp = merged.get(ck)
-            if gp is None or sp.converged or not gp.converged:
-                merged[ck] = sp
+        merged = dict(noise_only_global)
+        merged.update(scen_cal)
         has_scen_geoid = any(p.geoid_undulation_m is not None for p in scen_cal.values())
         return merged, has_scen_geoid
-    return global_cal, False
+
+    return noise_only_global, False
 
 
 def _extract_dataclass_overrides(artifact: Optional[TrainedModelArtifact], attr_names: Sequence[str], cls: Any) -> Dict[str, Any]:

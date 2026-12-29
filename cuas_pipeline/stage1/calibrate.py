@@ -1611,9 +1611,8 @@ def apply_calibration_to_measurements(
 ) -> List[CanonicalMeasurement]:
     """
     Apply learned clock offsets (t_corr = t_tilde - dt_s) and spatial/angular biases
-    (z_corr = z_raw - b_s) to a measurement stream in-place once (guarded by calibration_applied),
-    merge partial reported_stds with calibrated recommended_R_diag + minimum floors,
-    and re-sort chronologically within each episode.
+    (z_corr = z_raw - b_s) once, and populate R from recommended_R_diag ONLY when the
+    channel calibration converged on >= 20 matched events (preventing 0-match 2.0 m floors).
     """
     if not cal_params:
         return measurements
@@ -1639,7 +1638,12 @@ def apply_calibration_to_measurements(
                 if j in ang_set:
                     m.z[j] = float(wrap_angle_rad(m.z[j]))
 
-        if fill_missing_R and len(p.recommended_R_diag) == m.z.size:
+        has_reliable_r = bool(
+            fill_missing_R
+            and len(p.recommended_R_diag) == m.z.size
+            and (p.matched_events_post >= 20 or (p.converged and p.matched_events_post >= 10))
+        )
+        if has_reliable_r:
             rec_var = np.asarray(p.recommended_R_diag, dtype=np.float64)
             labels = _residual_labels(m.meas_type)
             phys_floors = np.array(
