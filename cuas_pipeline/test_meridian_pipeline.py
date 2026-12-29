@@ -524,7 +524,8 @@ class TestStage1Calibrate(unittest.TestCase):
         true_az_bias = np.deg2rad(128.0)
         meas_list = []
         for t_raw in np.linspace(2.5, 57.5, 75):
-            t_eff = t_raw + true_dt
+            # Math Spec v3.0 §2.2 convention: t_stamped = t_true + dt_s => t_true = t_raw - true_dt
+            t_eff = t_raw - true_dt
             n_t = float(np.interp(t_eff, ts_s, gt_n))
             e_t = float(np.interp(t_eff, ts_s, gt_e))
             u_t = float(np.interp(t_eff, ts_s, gt_u))
@@ -559,6 +560,11 @@ class TestStage1Calibrate(unittest.TestCase):
         )
         apply_calibration_to_measurements([m_blind], cal_params)
         self.assertTrue(m_blind.calibration_applied)
+        self.assertAlmostEqual(
+            (m_blind.timestamp_ns - meas_list[0].timestamp_ns) * 1e-9,
+            -p.clock_offset_s,
+            delta=0.01,
+        )
         self.assertIsNotNone(m_blind.R)
         self.assertAlmostEqual(float(cast(np.ndarray, m_blind.R)[0, 0]), p.recommended_R_diag[0], places=5)
         self.assertAlmostEqual(float(cast(np.ndarray, m_blind.R)[1, 1]), float(np.deg2rad(1.6) ** 2), places=6)

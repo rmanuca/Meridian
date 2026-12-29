@@ -37,6 +37,15 @@ ELLIPSOID_DATUM_PATTERNS = (
     r"\bepsg\s*:?\s*4979\b",
 )
 
+_COMPILED_MSL_PATTERNS: Tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pat) for pat in MSL_DATUM_PATTERNS
+)
+_COMPILED_ELLIPSOID_PATTERNS: Tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pat) for pat in ELLIPSOID_DATUM_PATTERNS
+)
+_MSL_DATUM_CACHE: Dict[str, bool] = {}
+_PRIMARY_CLASS_CACHE: Dict[Tuple[str, str, str], Tuple[str, Optional[float]]] = {}
+
 # Base prior P(clutter | primary SAPIENT classification label)
 # Note: All UAS/air/unknown priors are <= 0.30 and all non-UAS/clutter priors are >= 0.50,
 # sitting strictly on opposite sides of _NEUTRAL_CLUTTER_PRIOR = 0.45.
@@ -175,7 +184,7 @@ class PreprocessReport:
 
 
 def _clone_measurement(m: CanonicalMeasurement) -> CanonicalMeasurement:
-    """Copy CanonicalMeasurement while cloning mutable arrays, lists, and metadata dicts."""
+    """Copy CanonicalMeasurement while cloning mutable numeric arrays, flags, and top-level metadata dict."""
     c = copy.copy(m)
     c.z = m.z.copy()
     c.sensor_lla = m.sensor_lla.copy()
@@ -183,7 +192,7 @@ def _clone_measurement(m: CanonicalMeasurement) -> CanonicalMeasurement:
     c.R = m.R.copy() if m.R is not None else None
     c.reported_stds = m.reported_stds.copy() if m.reported_stds is not None else None
     c.preprocess_flags = list(m.preprocess_flags)
-    c.metadata = copy.deepcopy(m.metadata) if m.metadata else {}
+    c.metadata = dict(m.metadata) if m.metadata else {}
     return c
 
 
@@ -250,16 +259,24 @@ def _is_msl_datum(datum: Optional[str]) -> bool:
     """
     Detect orthometric / geoid (MSL) altitude datums, including standard SAPIENT
     LOCATION_DATUM_WGS84_G (geoid), EGM_96 / EGM-2008, Mean Sea Level, and EPSG:5773.
+    Memoized over distinct datum strings to eliminate per-event regex compilation.
     """
     if not datum:
         return False
+    cached = _MSL_DATUM_CACHE.get(datum)
+    if cached is not None:
+        return cached
+
     d_raw = datum.strip().lower()
-    if any(re.search(pat, d_raw) for pat in ELLIPSOID_DATUM_PATTERNS):
-        return False
-    d_norm = re.sub(r"[\s_-]+", " ", d_raw)
-    if any(re.search(pat, d_raw) or re.search(pat, d_norm) for pat in MSL_DATUM_PATTERNS):
-        return True
-    return False
+    if any(pat.search(d_raw) for pat in _COMPILED_ELLIPSOID_PATTERNS):
+        res = False
+    else:
+        d_norm = re.sub(r"[\s_-]+", " ", d_raw)
+        res = any(pat.search(d_raw) or pat.search(d_norm) for pat in _COMPILED_MSL_PATTERNS)
+
+    if len(_MSL_DATUM_CACHE) < 1024:
+        _MSL_DATUM_CACHE[datum] = res
+    return res
 
 
 def _normalize_label_text(text: str) -> str:
@@ -363,10 +380,29 @@ def _extract_primary_classification(
     optional class confidence in [0, 1] from scalar strings, JSON/Python serialized structures,
     nested SAPIENT subClass trees, or fallback objectInfo/trackInfo metadata.
     """
-    if raw_cls is not None and str(raw_cls).strip():
-        text = str(raw_cls).strip()
-        if text.startswith("[") or text.startswith("{"):
-            parsed = _parse_structured_text(text)
+    cls_str = str(raw_cls).strip() if (raw_cls is not None and str(raw_cls).strip()) else ""
+    obj_str = ""
+    trk_str = ""
+    if metadata:
+        v_obj = metadata.get("objectInfo")
+        if v_obj is not None:
+            obj_str = str(v_obj).strip()
+        v_trk = metadata.get("trackInfo")
+        if v_trk is not None:
+            trk_str = str(v_trk).strip()
+
+    if not cls_str and not obj_str and not trk_str:
+        return "unknown", None
+
+    cache_key = (cls_str, obj_str, trk_str)
+    cached = _PRIMARY_CLASS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    result: Tuple[str, Optional[float]] = ("unknown", None)
+    if cls_str:
+        if cls_str.startswith("[") or cls_str.startswith("{"):
+            parsed = _parse_structured_text(cls_str)
             if parsed is not None:
                 cands = _collect_classification_candidates(parsed)
                 if cands:
@@ -374,36 +410,39 @@ def _extract_primary_classification(
                     pool = non_unk if non_unk else cands
                     pool.sort(key=lambda item: (round(item[1], 4), item[0]), reverse=True)
                     _, best_conf, best_lbl = pool[0]
-                    return best_lbl, best_conf
+                    result = (best_lbl, best_conf)
+            if result[0] == "unknown" and result[1] is None:
+                pair_matches = re.finditer(
+                    r"(?:type|class|classification|name)\s*['\"]?\s*[:=]\s*['\"]([^'\"]+)['\"]"
+                    r"(?:[^}\]]*?(?:confidence|score)\s*['\"]?\s*[:=]\s*([0-9]*\.?[0-9]+))?",
+                    cls_str,
+                    flags=re.IGNORECASE,
+                )
+                fb_cands: List[Tuple[float, str]] = []
+                for pm in pair_matches:
+                    lbl = _match_canonical_label(pm.group(1))
+                    c_val = _normalize_confidence(pm.group(2))
+                    fb_cands.append((c_val if c_val is not None else 0.5, lbl))
+                if fb_cands:
+                    fb_cands.sort(key=lambda item: item[0], reverse=True)
+                    result = (fb_cands[0][1], fb_cands[0][0])
+        else:
+            lbl = _match_canonical_label(cls_str)
+            if lbl != "unknown":
+                result = (lbl, None)
 
-            pair_matches = re.finditer(
-                r"(?:type|class|classification|name)\s*['\"]?\s*[:=]\s*['\"]([^'\"]+)['\"]"
-                r"(?:[^}\]]*?(?:confidence|score)\s*['\"]?\s*[:=]\s*([0-9]*\.?[0-9]+))?",
-                text,
-                flags=re.IGNORECASE,
-            )
-            fb_cands: List[Tuple[float, str]] = []
-            for pm in pair_matches:
-                lbl = _match_canonical_label(pm.group(1))
-                c_val = _normalize_confidence(pm.group(2))
-                fb_cands.append((c_val if c_val is not None else 0.5, lbl))
-            if fb_cands:
-                fb_cands.sort(key=lambda item: item[0], reverse=True)
-                return fb_cands[0][1], fb_cands[0][0]
+    if result[0] == "unknown":
+        for fb_val in (obj_str, trk_str):
+            if fb_val:
+                lbl_fb, conf_fb = _extract_primary_classification(fb_val, metadata=None)
+                if lbl_fb != "unknown":
+                    result = (lbl_fb, conf_fb)
+                    break
 
-        lbl = _match_canonical_label(text)
-        if lbl != "unknown":
-            return lbl, None
-
-    if metadata:
-        for meta_key in ("objectInfo", "trackInfo"):
-            val = metadata.get(meta_key)
-            if val is not None and str(val).strip():
-                lbl, conf = _extract_primary_classification(str(val), metadata=None)
-                if lbl != "unknown":
-                    return lbl, conf
-
-    return "unknown", None
+    if len(_PRIMARY_CLASS_CACHE) > 16384:
+        _PRIMARY_CLASS_CACHE.clear()
+    _PRIMARY_CLASS_CACHE[cache_key] = result
+    return result
 
 
 def _has_flag_prefix(flags: Iterable[str], prefix: str) -> bool:
@@ -493,26 +532,38 @@ def _compute_episode_ground_ref_u_m(
 
 
 def _sanitize_noise_fields(meas: CanonicalMeasurement) -> None:
-    """Validate and sanitize both full covariance R and partial reported_stds."""
+    """Validate and sanitize both full covariance R and partial reported_stds with diagonal/Cholesky fast-paths."""
     dim = meas.z.size
     if meas.R is not None:
-        if meas.R.shape != (dim, dim) or not np.all(np.isfinite(meas.R)):
+        R_mat = meas.R
+        if R_mat.shape != (dim, dim) or not np.all(np.isfinite(R_mat)):
             meas.R = None
             meas.preprocess_flags.append("malformed_R_cleared")
-        elif float(np.min(np.diag(meas.R))) <= 0.0:
-            meas.R = None
-            meas.preprocess_flags.append("nonpositive_R_cleared")
         else:
-            sym_r = 0.5 * (meas.R + meas.R.T)
-            try:
-                min_eig = float(np.linalg.eigvalsh(sym_r)[0])
-            except np.linalg.LinAlgError:
-                min_eig = -1.0
-            if min_eig <= 0.0:
+            diag_vals = np.diag(R_mat)
+            if float(np.min(diag_vals)) <= 0.0:
                 meas.R = None
-                meas.preprocess_flags.append("non_psd_R_cleared")
+                meas.preprocess_flags.append("nonpositive_R_cleared")
             else:
-                meas.R = sym_r
+                sym_r = 0.5 * (R_mat + R_mat.T)
+                off_diag_norm = float(np.sum(np.abs(sym_r)) - np.sum(np.abs(diag_vals)))
+                if off_diag_norm == 0.0:
+                    meas.R = sym_r
+                else:
+                    is_psd = True
+                    try:
+                        np.linalg.cholesky(sym_r)
+                    except np.linalg.LinAlgError:
+                        try:
+                            min_eig = float(np.linalg.eigvalsh(sym_r)[0])
+                        except np.linalg.LinAlgError:
+                            min_eig = -1.0
+                        is_psd = min_eig > 0.0
+                    if not is_psd:
+                        meas.R = None
+                        meas.preprocess_flags.append("non_psd_R_cleared")
+                    else:
+                        meas.R = sym_r
 
     if meas.reported_stds is not None:
         if meas.reported_stds.shape != (dim,):
@@ -751,8 +802,9 @@ def _build_static_clutter_voxels(
 ) -> Set[RadarVoxelKey]:
     """
     Identify recurring stationary 3D radar clutter voxels (scen_id, iter_id, ix, iy, iz)
-    isolated per episode in scenario-origin NEU. Only radar hits with speed <= clutter_max_speed_mps
-    (or unmeasured speed on position-only radars) accumulate into candidate static voxels.
+    isolated per episode in scenario-origin NEU. Cross-modality whitelisting requires either
+    a trusted primary Cyber/UTM feed or positive UAS/air-vehicle taxonomy so non-radar
+    'bird'/'other'/'unknown' noise cannot unmask persistent static radar clutter cells.
     """
     cell_size = cfg.clutter_cell_size_m
     alt_size = cfg.clutter_alt_cell_size_m
@@ -768,8 +820,13 @@ def _build_static_clutter_voxels(
         primary_lbl, cls_conf = _extract_primary_classification(m.raw_classification, m.metadata)
 
         if any(k in mod for k in ("CYBER", "UTM", "CAMERA", "EO/IR", "PASSIVE-RF", "ACOUSTIC")) and "RADAR" not in mod:
-            if primary_lbl in NO_INIT_LABELS or primary_lbl == "home":
+            if primary_lbl in NO_INIT_LABELS or primary_lbl in ("home", "bird", "other"):
                 continue
+            is_trusted_cyber_utm = _is_primary_cyber_or_utm(m) and primary_lbl in CYBER_UTM_TRUSTED_LABELS
+            is_positive_air = primary_lbl in UAS_POSITIVE_LABELS or primary_lbl == "air vehicle"
+            if not (is_trusted_cyber_utm or is_positive_air):
+                continue
+
             proj = _project_for_whitelist(m)
             if proj is None:
                 continue
@@ -817,7 +874,6 @@ def _build_static_clutter_voxels(
             clutter_voxels.add(vox)
             continue
 
-        # Boundary-split check strictly within the same (scenario_id, iteration_id) episode
         if len(items) >= max(4, cfg.clutter_min_hits // 4):
             s_id, i_id, ix, iy, iz = vox
             merged: List[RadarClusterItem] = []
@@ -845,10 +901,10 @@ def _score_clutter_and_initiation(
 ) -> Tuple[float, bool]:
     """
     Compute per-detection P(clutter) in [0.01, 0.99] and track-initiation eligibility.
-    Guarantees monotonic prior scaling with classification confidence (increasing for clutter
-    labels with base_p > 0.45, decreasing for UAS/unknown labels with base_p < 0.45).
+    Uses memoized _extract_primary_classification and avoids list reallocation when no Pass B flags exist.
     """
-    meas.preprocess_flags = [f for f in meas.preprocess_flags if f not in _PASS_B_MANAGED_FLAGS]
+    if meas.preprocess_flags and any(f in _PASS_B_MANAGED_FLAGS for f in meas.preprocess_flags):
+        meas.preprocess_flags = [f for f in meas.preprocess_flags if f not in _PASS_B_MANAGED_FLAGS]
 
     primary_lbl, cls_conf = _extract_primary_classification(meas.raw_classification, meas.metadata)
     mod = meas.modality.upper()
@@ -871,8 +927,6 @@ def _score_clutter_and_initiation(
             base_p = base_p + (1.0 - c_det) * (0.80 - base_p)
 
     if in_static_clutter_cell:
-        # Noisy-OR combination with 0.85 static voxel clutter floor: enforces >= 0.85
-        # while preserving strict confidence/taxonomy monotonicity inside clutter cells.
         base_p = 0.85 + 0.15 * base_p
         meas.preprocess_flags.append("static_clutter_cell")
 

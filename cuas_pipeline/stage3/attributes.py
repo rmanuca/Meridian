@@ -759,10 +759,57 @@ class AttributeFusionState:
         self.freq_votes: Dict[str, float] = defaultdict(float)
 
         self.has_rf_or_cyber_obs = False
+        self.has_utm_obs = False
+        self.episode_has_utm = False
         self.has_model_evidence = False
         self.has_protocol_evidence = False
         self.has_serial_evidence = False
         self.has_freq_evidence = False
+
+        self._sensor_hits: Dict[str, int] = defaultdict(int)
+        self._sensor_last_ts_ns: Dict[str, int] = {}
+        self.distinct_modalities: Set[str] = set()
+        self.total_updates: int = 0
+        self.first_ts_ns: Optional[int] = None
+        self.last_ts_ns: Optional[int] = None
+        self._clutter_prior_sum: float = 0.0
+
+    @property
+    def mean_clutter_prior(self) -> float:
+        """Running mean Stage 2 clutter prior across detections associated to this track."""
+        return (self._clutter_prior_sum / self.total_updates) if self.total_updates > 0 else 0.30
+
+    def merge_from(self, other: "AttributeFusionState") -> None:
+        """Fold categorical votes, sensor diversity, and identity evidence from a merged shadow track."""
+        for k, v in other.model_votes.items():
+            self.model_votes[k] += v
+        for k, v in other.protocol_votes.items():
+            self.protocol_votes[k] += v
+        for k, v in other.serial_votes.items():
+            self.serial_votes[k] += v
+        for k, v in other.freq_votes.items():
+            self.freq_votes[k] += v
+
+        self.distinct_modalities |= other.distinct_modalities
+        self.has_rf_or_cyber_obs = self.has_rf_or_cyber_obs or other.has_rf_or_cyber_obs
+        self.has_utm_obs = self.has_utm_obs or other.has_utm_obs
+        self.has_model_evidence = self.has_model_evidence or other.has_model_evidence
+        self.has_protocol_evidence = self.has_protocol_evidence or other.has_protocol_evidence
+        self.has_serial_evidence = self.has_serial_evidence or other.has_serial_evidence
+        self.has_freq_evidence = self.has_freq_evidence or other.has_freq_evidence
+
+        if other.has_classifying_obs:
+            self.has_classifying_obs = True
+            self.class_log_probs += 0.5 * (
+                other.class_log_probs - np.log(np.array([0.30, 0.35, 0.15, 0.20], dtype=np.float64))
+            )
+            self.class_log_probs -= float(np.max(self.class_log_probs))
+        if other.has_identity_obs:
+            self.has_identity_obs = True
+            self.id_log_probs += 0.5 * (
+                other.id_log_probs - np.log(np.array([0.50, 0.50], dtype=np.float64))
+            )
+            self.id_log_probs -= float(np.max(self.id_log_probs))
 
     def set_friendly_priors(self, friendly_priors: Optional[FriendlyUASPriors]) -> None:
         self._friendly_priors = _normalize_friendly_priors(friendly_priors)
@@ -794,14 +841,44 @@ class AttributeFusionState:
         return float(np.clip(np.log(max(compat_ratio, 1e-3)), -3.5, 0.0))
 
     def update(self, meas: CanonicalMeasurement, assoc_weight: float = 1.0) -> None:
-        """Incorporate classification, identity, and RF/cyber metadata from an associated detection."""
+        """Incorporate rate-discounted, Stage-2-aligned classification, identity, and RF/cyber metadata."""
         if assoc_weight <= 0.05:
             return
 
-        w_mod = _modality_weight(meas.modality, meas.canonical_sensor_id)
-        eff_w = float(assoc_weight) * w_mod
+        sid_upper = (meas.canonical_sensor_id or meas.sensor_id or "").strip().upper()
+        mod_upper = meas.modality.strip().upper()
+        s_key = f"{meas.team.strip().upper()}:{sid_upper or mod_upper}"
 
-        # 1. Pure Bayesian log-odds taxonomic update (Math Spec v3.0 Section 2.3)
+        prev_hits = self._sensor_hits[s_key]
+        prev_ts = self._sensor_last_ts_ns.get(s_key)
+        if prev_ts is not None and meas.timestamp_ns >= prev_ts:
+            dt_same_s = (meas.timestamp_ns - prev_ts) * 1e-9
+        else:
+            dt_same_s = 2.0
+        self._sensor_hits[s_key] = prev_hits + 1
+        self._sensor_last_ts_ns[s_key] = meas.timestamp_ns
+
+        if self.first_ts_ns is None or meas.timestamp_ns < self.first_ts_ns:
+            self.first_ts_ns = meas.timestamp_ns
+        if self.last_ts_ns is None or meas.timestamp_ns > self.last_ts_ns:
+            self.last_ts_ns = meas.timestamp_ns
+        self.total_updates += 1
+
+        p_c = float(np.clip(getattr(meas, "clutter_prior", 0.30), 0.01, 0.99))
+        self._clutter_prior_sum += p_c
+        self.distinct_modalities.add(mod_upper.split("--")[0].strip() or "RADAR")
+
+        time_scale = min(1.0, max(dt_same_s, 0.20) / 0.80) if prev_hits >= 1 else 1.0
+        rate_discount = time_scale / float(np.sqrt(1.0 + 0.30 * prev_hits))
+
+        w_mod = _modality_weight(meas.modality, sid_upper)
+        eff_w = float(assoc_weight) * w_mod
+        eff_cls_w = eff_w * rate_discount
+
+        c_norm = _normalize_confidence(meas.detection_confidence)
+        det_conf = float(np.clip(c_norm if c_norm is not None else 0.85, 0.15, 0.99))
+
+        # 1. Stage-2-aligned Bayesian taxonomic update (penalize toward Clutter only when p_c >= 0.65)
         weighted_classes = _extract_weighted_classes(meas.raw_classification, meas.metadata)
         non_unk: List[Tuple[str, float]] = []
         has_transmitter_label = False
@@ -815,10 +892,24 @@ class AttributeFusionState:
             else:
                 self.has_explicit_unknown_class = True
             tot_w = sum(max(w, 1e-3) for _, w in weighted_classes)
-            p_obs = sum(max(w, 1e-3) * RAW_CLASS_LIKELIHOOD[lbl] for lbl, w in weighted_classes) / tot_w
-            self.class_log_probs += eff_w * np.log(np.maximum(p_obs, 1e-6))
+            p_raw = sum(max(w, 1e-3) * RAW_CLASS_LIKELIHOOD[lbl] for lbl, w in weighted_classes) / tot_w
+            p_obs = (1.0 - det_conf) * 0.25 + det_conf * p_raw
+        else:
+            p_obs = np.array([0.25, 0.25, 0.25, 0.25], dtype=np.float64)
 
-        self.class_log_probs -= float(np.max(self.class_log_probs))
+        in_static_voxel = "static_clutter_cell" in getattr(meas, "preprocess_flags", ())
+        is_high_clutter = in_static_voxel or p_c >= 0.65
+        if is_high_clutter:
+            alpha_c = float(np.clip((max(p_c, 0.85 if in_static_voxel else p_c) - 0.55) / 0.44, 0.15, 0.85))
+            p_obs = (1.0 - alpha_c) * p_obs + alpha_c * np.array([0.04, 0.04, 0.02, 0.90])
+        elif p_c < 0.15 and non_unk:
+            p_obs = p_obs.copy()
+            p_obs[3] *= max(p_c / 0.20, 0.15)
+            p_obs /= np.sum(p_obs)
+
+        if non_unk or is_high_clutter:
+            self.class_log_probs += eff_cls_w * np.log(np.maximum(p_obs, 1e-6))
+            self.class_log_probs -= float(np.max(self.class_log_probs))
 
         # 2. Gather metadata blob for structured & regex extraction
         parts = [meas.raw_classification or ""]
@@ -832,9 +923,9 @@ class AttributeFusionState:
                 parts.append(str(val))
         blob = " | ".join(p for p in parts if p)
 
-        mod_upper = meas.modality.upper()
-        sid_upper = meas.canonical_sensor_id.upper()
         is_utm = (sid_upper in {"VKYY", "QTVS"}) or (mod_upper.split("--")[0].strip() == "UTM")
+        if is_utm:
+            self.has_utm_obs = True
         is_rf_or_cyber = (
             any(k in mod_upper for k in ("RF", "CYBER", "UTM"))
             or sid_upper in {"CEQX", "STUG", "VKYY", "QTVS", "ILYS", "MMJJ", "ORFH", "SMFS", "IKJX", "OEPS", "GTYT"}
@@ -864,20 +955,18 @@ class AttributeFusionState:
             elif EXPLICIT_MODEL_KEY_RE.search(blob):
                 self.has_model_evidence = True
 
-        # Disambiguate airframe taxonomy from model metadata only when measurement is NOT a transmitter
-        # and SAPIENT label was absent or generic ("uav" / "air vehicle").
         only_generic_air = all(lbl in {"uav", "air vehicle"} for lbl, _ in non_unk)
         cur_probs = self.posterior_probs()
         track_is_transmitter = bool(has_transmitter_label or cur_probs[2] >= 0.45)
         if not track_is_transmitter and (not non_unk or only_generic_air):
             if matched_canon_model is not None or oov_rotary:
                 self.has_classifying_obs = True
-                self.class_log_probs += 0.45 * float(assoc_weight) * np.log(
+                self.class_log_probs += 0.45 * rate_discount * float(assoc_weight) * np.log(
                     np.array([0.06, 0.86, 0.05, 0.03])
                 )
             elif oov_fixed:
                 self.has_classifying_obs = True
-                self.class_log_probs += 0.45 * float(assoc_weight) * np.log(
+                self.class_log_probs += 0.45 * rate_discount * float(assoc_weight) * np.log(
                     np.array([0.86, 0.06, 0.05, 0.03])
                 )
             self.class_log_probs -= float(np.max(self.class_log_probs))
@@ -929,19 +1018,19 @@ class AttributeFusionState:
         if band is not None:
             self.freq_votes[band] += eff_w
 
-        # 4. NATO 1241 Identity cues (UTM, explicit affiliation tags, and FriendDroneList priors)
+        # 4. NATO 1241 Identity cues (UTM, explicit affiliation tags, FriendDroneList priors, and non-UTM Hostile)
         explicit_friendly = bool(FRIENDLY_ID_RE.search(blob))
         explicit_hostile = bool(HOSTILE_ID_RE.search(blob))
 
         if is_utm:
             self.has_identity_obs = True
-            self.id_log_probs += float(assoc_weight) * np.log(np.array([0.15, 0.85]))
+            self.id_log_probs += max(float(assoc_weight), 0.75) * np.log(np.array([0.08, 0.92]))
         if explicit_friendly:
             self.has_identity_obs = True
-            self.id_log_probs += eff_w * np.log(np.array([0.10, 0.90]))
+            self.id_log_probs += eff_w * np.log(np.array([0.08, 0.92]))
         elif explicit_hostile:
             self.has_identity_obs = True
-            self.id_log_probs += eff_w * np.log(np.array([0.90, 0.10]))
+            self.id_log_probs += eff_w * np.log(np.array([0.92, 0.08]))
 
         if self._friendly_priors is not None and not explicit_hostile:
             self._apply_friendly_priors_update(
@@ -954,6 +1043,33 @@ class AttributeFusionState:
                 matched_band=band,
                 observed_mhz=observed_mhz,
             )
+        elif not is_utm and not explicit_friendly and self._friendly_priors is None:
+            if (
+                is_rf_or_cyber
+                and not self.has_utm_obs
+                and (
+                    matched_canon_model in {"FPV", "FPV Chimera"}
+                    or matched_protocol in {"DIY Crossfire", "Video", "Digital video link type 2"}
+                )
+            ):
+                self.has_identity_obs = True
+                self.id_log_probs += 0.65 * rate_discount * float(assoc_weight) * np.log(np.array([0.84, 0.16]))
+
+        track_span_s = (
+            ((self.last_ts_ns - self.first_ts_ns) * 1e-9)
+            if (self.first_ts_ns is not None and self.last_ts_ns is not None)
+            else 0.0
+        )
+        if (
+            self.episode_has_utm
+            and not self.has_utm_obs
+            and self._friendly_priors is None
+            and not explicit_friendly
+            and self.total_updates >= 6
+            and track_span_s >= 4.0
+        ):
+            self.has_identity_obs = True
+            self.id_log_probs += 0.20 * rate_discount * np.log(np.array([0.82, 0.18]))
 
         self.id_log_probs -= float(np.max(self.id_log_probs))
 
@@ -1035,15 +1151,19 @@ class AttributeFusionState:
         mode_probs: np.ndarray,
         dt_s: float = 1.0,
     ) -> None:
-        """
-        Optional time-normalized soft kinematic likelihood nudge (disabled by default in v3.0
-        TrackerConfig so taxonomic posteriors follow Math Spec Section 2.3 strictly).
-        """
-        w_dt = 0.05 * float(np.clip(dt_s, 0.05, 2.0))
-        if speed_horiz > 14.0 and mode_probs[0] > 0.5:
-            self.class_log_probs += w_dt * np.log(np.array([0.65, 0.25, 0.02, 0.08]))
-        elif speed_horiz < 2.0 and alt_agl_proxy > 8.0 and mode_probs[2] > 0.5:
-            self.class_log_probs += w_dt * np.log(np.array([0.05, 0.75, 0.10, 0.10]))
+        """Time-normalized kinematic likelihood update for cruise, agile/hover, and stationary radar ghosts."""
+        w_dt = 0.12 * float(np.clip(dt_s, 0.05, 2.0))
+        if speed_horiz > 14.0 and mode_probs[0] > 0.45:
+            self.class_log_probs += w_dt * np.log(np.array([0.70, 0.22, 0.02, 0.06]))
+        elif 1.2 <= speed_horiz <= 11.0 and alt_agl_proxy > 8.0 and (mode_probs[1] + mode_probs[2]) > 0.55:
+            self.class_log_probs += 0.6 * w_dt * np.log(np.array([0.12, 0.72, 0.06, 0.10]))
+        elif (
+            speed_horiz < 0.9
+            and mode_probs[2] > 0.55
+            and not self.has_rf_or_cyber_obs
+            and not self.has_classifying_obs
+        ):
+            self.class_log_probs += 1.5 * w_dt * np.log(np.array([0.04, 0.06, 0.05, 0.85]))
         self.class_log_probs -= float(np.max(self.class_log_probs))
 
     def snapshot(self, class_conf_threshold: float = 0.40, id_conf_threshold: float = 0.65) -> TrackAttributesSnapshot:

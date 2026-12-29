@@ -43,6 +43,19 @@ DEFAULT_R_DIAG: Dict[MeasurementType, np.ndarray] = {
 }
 
 
+_CHI2_GATE_CACHE: Dict[Tuple[float, int], float] = {}
+
+
+def _chi2_ppf_cached(gate_prob: float, df: int) -> float:
+    """Memoized chi-square quantile lookup to avoid per-detection scipy.stats.chi2.ppf overhead."""
+    key = (round(float(gate_prob), 6), int(df))
+    val = _CHI2_GATE_CACHE.get(key)
+    if val is None:
+        val = float(chi2.ppf(gate_prob, df=df))
+        _CHI2_GATE_CACHE[key] = val
+    return val
+
+
 def _canonical_id(meas: CanonicalMeasurement) -> str:
     raw = (meas.canonical_sensor_id or meas.sensor_id).strip().upper()
     return SENSOR_ID_ALIASES.get(raw, raw)
@@ -103,6 +116,7 @@ class TrackerConfig:
     grid_step_ns: int = 100_000_000
     confirm_hits: int = 3
     confirm_window_s: float = 4.0
+    min_confirm_span_s: float = 0.15
     max_coast_s: float = 5.0
     max_tentative_coast_s: float = 2.0
     max_export_cov_trace_m2: float = 250_000.0
@@ -114,14 +128,19 @@ class TrackerConfig:
     bearing_triang_min_range_m: float = 10.0
     bearing_triang_max_range_m: float = 15_000.0
     associated_detection_r_inflation: float = 1.35
+    calibrated_r_floor_ratio: float = 0.75
     oosm_max_age_s: float = 2.0
     stitch_max_gap_s: float = 12.0
     stitch_max_dist_m: float = 120.0
+    duplicate_birth_horiz_m: float = 45.0
+    duplicate_birth_vert_m: float = 65.0
+    merge_duplicate_pos_m: float = 20.0
+    merge_duplicate_vel_mps: float = 5.5
     use_quarantined_for_kinematics: bool = False
     use_quarantined_for_attributes: bool = True
-    enable_kinematic_class_hints: bool = False
-    object_id_continuity_bonus: float = 0.0
-    jpda_max_exact_edges: int = 18
+    enable_kinematic_class_hints: bool = True
+    object_id_continuity_bonus: float = 1.25
+    jpda_max_exact_edges: int = 6
 
     # Attribute snapshot thresholds
     class_conf_threshold: float = 0.40
@@ -200,7 +219,7 @@ def _solve_jpda_cluster(
     p_d: float,
     p_g: float,
     clutter_density: float | np.ndarray = 1e-6,
-    max_exact_edges: int = 18,
+    max_exact_edges: int = 6,
     log_clutter_density: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
@@ -227,8 +246,7 @@ def _solve_jpda_cluster(
     miss_weight = max(1.0 - p_d * p_g, 1e-6)
     log_pd_pg_over_miss = float(np.log(detect_gate_prob) - np.log(miss_weight))
 
-    if num_edges > max_exact_edges or n_t > 6 or n_m > 10:
-        # Augmented (n_t, n_m + n_t) assignment with explicit 0-cost missed-detection columns
+    if num_edges > max_exact_edges or n_t > 4 or n_m > 6:
         aug_cost = np.full((n_t, n_m + n_t), 1e9, dtype=np.float64)
         for i in range(n_t):
             aug_cost[i, n_m + i] = 0.0
@@ -431,6 +449,7 @@ class MultiTargetTracker:
         self._next_internal_id = 1
         self._bearing_buffer: List[CanonicalMeasurement] = []
         self._active_episode_key: Optional[EpisodeKey] = None
+        self._episode_has_utm: bool = False
 
     def reset(self, friendly_priors: Optional[FriendlyUASPriors] = None) -> None:
         """Clear all active, archived, expired, native, and buffered tracker state between episodes."""
@@ -443,6 +462,7 @@ class MultiTargetTracker:
         self._bearing_buffer.clear()
         self._next_internal_id = 1
         self._active_episode_key = None
+        self._episode_has_utm = False
         if friendly_priors is not None:
             self.friendly_priors = friendly_priors
 
@@ -501,12 +521,13 @@ class MultiTargetTracker:
         apply_assoc_inflation: bool = True,
     ) -> np.ndarray:
         default_var = DEFAULT_R_DIAG[meas.meas_type]
-        floor_var = default_var * 0.04
         p = self._lookup_cal(meas)
         if p is not None and len(p.recommended_R_diag) == meas.z.size:
-            base_var = np.maximum(np.asarray(p.recommended_R_diag, dtype=np.float64), floor_var)
+            base_var = np.maximum(np.asarray(p.recommended_R_diag, dtype=np.float64), default_var * 0.04)
+            floor_var = np.maximum(default_var * 0.04, float(self.cfg.calibrated_r_floor_ratio) * base_var)
         else:
             base_var = default_var.copy()
+            floor_var = default_var * 0.04
 
         if meas.R is not None and meas.R.shape == (meas.z.size, meas.z.size):
             R_out = meas.R.copy()
@@ -564,7 +585,7 @@ class MultiTargetTracker:
             return float(np.log(max(self.cfg.clutter_density * mult, 1e-300)))
 
         m = meas.z.size
-        gamma_val = float(chi2.ppf(self.cfg.gate_prob, df=m))
+        gamma_val = _chi2_ppf_cached(self.cfg.gate_prob, m)
         L_R = safe_cholesky(R)
         half_log_det_S_ref = 0.5 * m * float(np.log(4.0)) + float(np.sum(np.log(np.diag(L_R))))
         log_v_gate = (
@@ -602,7 +623,7 @@ class MultiTargetTracker:
     def _update_attributes_only(self, meas_list: List[CanonicalMeasurement], scan_ts_ns: int) -> None:
         """
         Spatially gate quarantined rows (e.g., LJJX fusion nodes) against existing tracks
-        using mode-preserving predictions, OOSM lag inflation, and 1-to-1 assignment.
+        using coarse pre-gating, mode-preserving predictions, OOSM lag inflation, and 1-to-1 assignment.
         """
         if not self.tracks or not meas_list:
             return
@@ -619,23 +640,32 @@ class MultiTargetTracker:
 
         predicted_clones: List[IMMUKF] = []
         oosm_lags = np.zeros(n_t, dtype=np.float64)
+        track_pos = np.empty((n_t, 3), dtype=np.float64)
+        track_std = np.empty(n_t, dtype=np.float64)
+
         for i, tr in enumerate(self.tracks):
             raw_dt = (scan_ts_ns - tr.last_predict_ts_ns) * 1e-9
             if raw_dt < 0.0:
                 oosm_lags[i] = -raw_dt
-                predicted_clones.append(tr.imm)
+                p_imm = tr.imm
             elif raw_dt > 0.0:
-                predicted_clones.append(tr.imm.predict_clone(raw_dt))
+                p_imm = tr.imm.predict_clone(raw_dt)
             else:
-                predicted_clones.append(tr.imm)
+                p_imm = tr.imm
+            predicted_clones.append(p_imm)
+            xc, Pc = p_imm.combined_state()
+            track_pos[i] = xc[:3]
+            track_std[i] = float(np.sqrt(max(np.trace(Pc[:3, :3]), 1.0)))
 
         base_R_list = [self._resolve_R(m, oosm_lag_s=0.0) for m in meas_list]
         for j, meas in enumerate(meas_list):
             use_2d = self._use_2d_ground_range(meas)
-            gamma = float(chi2.ppf(self.cfg.gate_prob, df=meas.z.size))
+            gamma = _chi2_ppf_cached(self.cfg.gate_prob, meas.z.size)
             for i, p_imm in enumerate(predicted_clones):
                 lag_i = float(oosm_lags[i])
                 R_ij = base_R_list[j] if lag_i == 0.0 else self._resolve_R(meas, oosm_lag_s=lag_i)
+                if not self._passes_coarse_pregate(track_pos[i], track_std[i], meas, R_ij, use_2d):
+                    continue
                 stats = p_imm.measurement_prediction(
                     meas.meas_type, R_ij, meas.sensor_neu, use_2d_ground_range=use_2d
                 )
@@ -741,7 +771,7 @@ class MultiTargetTracker:
     ) -> None:
         """
         Record `NativeTrackSample` posterior emissions at `scan_ts_ns` for all confirmed,
-        trace-bounded, non-clutter tracks updated during the scan (Algorithm 5).
+        trace-bounded, non-clutter tracks updated during the scan (back-projecting OOSM lags).
         """
         if not updated_internal_ids:
             return
@@ -759,10 +789,15 @@ class MultiTargetTracker:
             if snap.clutter_prob >= self.cfg.clutter_suppress_threshold:
                 continue
 
+            x_emit = x_post.copy()
+            if scan_ts_ns < tr.last_predict_ts_ns:
+                lag_s = min((tr.last_predict_ts_ns - scan_ts_ns) * 1e-9, self.cfg.oosm_max_age_s)
+                x_emit[0:3] -= lag_s * x_emit[3:6]
+
             sample = NativeTrackSample(
                 timestamp_ns=scan_ts_ns,
                 track_uuid=tr.track_uuid,
-                x_post=x_post.copy(),
+                x_post=x_emit,
                 cov_pos_neu=cov_pos.copy(),
                 attrs=snap,
             )
@@ -822,19 +857,67 @@ class MultiTargetTracker:
         for sub_batch in self._split_homogeneous_subscans(kinematic_meas):
             self._process_single_type_scan(sub_batch)
 
+    def _passes_coarse_pregate(
+        self,
+        tr_pos: np.ndarray,
+        tr_pos_std: float,
+        meas: CanonicalMeasurement,
+        R_ij: np.ndarray,
+        use_2d: bool,
+    ) -> bool:
+        """Fast scalar spatial/angular pre-check to skip 3-mode UKF projections on far-away detections."""
+        mt = meas.meas_type
+        margin_m = 5.0 * tr_pos_std + 65.0
+        if mt in (MeasurementType.POS_3D, MeasurementType.POS_3D_VEL_3D, MeasurementType.POS_3D_VEL_2D):
+            r_std = float(np.sqrt(max(R_ij[0, 0], R_ij[1, 1], R_ij[2, 2])))
+            return float(np.linalg.norm(meas.z[:3] - tr_pos)) <= (margin_m + 5.0 * r_std)
+        if mt == MeasurementType.POS_2D:
+            r_std = float(np.sqrt(max(R_ij[0, 0], R_ij[1, 1])))
+            return float(np.hypot(meas.z[0] - tr_pos[0], meas.z[1] - tr_pos[1])) <= (margin_m + 5.0 * r_std)
+
+        if not np.all(np.isfinite(meas.sensor_neu[:3])):
+            return True
+
+        dp = tr_pos - meas.sensor_neu
+        r_h = float(np.hypot(dp[0], dp[1]))
+        if r_h > 25.0:
+            az_pred = float(np.arctan2(dp[1], dp[0]))
+            az_idx = 0 if mt == MeasurementType.BEARING_1D else 1
+            az_diff = abs(float(((meas.z[az_idx] - az_pred + np.pi) % (2.0 * np.pi)) - np.pi))
+            az_tol = 5.0 * float(np.sqrt(R_ij[az_idx, az_idx])) + float(np.arctan2(margin_m, r_h)) + 0.15
+            if az_diff > az_tol:
+                return False
+        if mt in (MeasurementType.SPHERICAL_3D, MeasurementType.POLAR_2D):
+            r_pred = r_h if (mt == MeasurementType.POLAR_2D and use_2d) else float(np.linalg.norm(dp))
+            r_tol = margin_m + 5.0 * float(np.sqrt(R_ij[0, 0]))
+            if abs(float(meas.z[0]) - r_pred) > r_tol:
+                return False
+        return True
+
     def _process_single_type_scan(self, valid_meas: List[CanonicalMeasurement]) -> None:
         scan_ts_ns = max(m.timestamp_ns for m in valid_meas)
         mtype = valid_meas[0].meas_type
         smoothing_enabled = self.cfg.smoothing_mode != "none"
 
-        # Drop severely stale out-of-sequence scans if tracks have already advanced far past scan_ts_ns
+        first_m = valid_meas[0]
+        if _canonical_id(first_m) in {"VKYY", "QTVS"} or first_m.modality.strip().upper().startswith("UTM"):
+            if not self._episode_has_utm:
+                self._episode_has_utm = True
+                for tr in self.tracks:
+                    setattr(tr.attrs, "episode_has_utm", True)
+
         if self.tracks:
             max_pred_ts = max(tr.last_predict_ts_ns for tr in self.tracks)
             if (max_pred_ts - scan_ts_ns) * 1e-9 > self.cfg.oosm_max_age_s:
                 return
 
         # 1. Advance all existing tracks to max(last_predict_ts_ns, scan_ts_ns)
-        track_oosm_lags = np.zeros(len(self.tracks), dtype=np.float64)
+        n_t = len(self.tracks)
+        n_m = len(valid_meas)
+        track_oosm_lags = np.zeros(n_t, dtype=np.float64)
+        track_pos = np.empty((n_t, 3), dtype=np.float64)
+        track_std = np.empty(n_t, dtype=np.float64)
+
         for idx_t, tr in enumerate(self.tracks):
             raw_dt = (scan_ts_ns - tr.last_predict_ts_ns) * 1e-9
             if raw_dt < 0.0:
@@ -849,9 +932,11 @@ class MultiTargetTracker:
                 tr.imm.predict(dt)
             tr.last_predict_ts_ns = max(tr.last_predict_ts_ns, scan_ts_ns)
 
-        # 2. Compute per-detection R, measurement predictions & validation gate matrix
-        n_t = len(self.tracks)
-        n_m = len(valid_meas)
+            xc, Pc = tr.imm.combined_state()
+            track_pos[idx_t] = xc[:3]
+            track_std[idx_t] = float(np.sqrt(max(np.trace(Pc[:3, :3]), 1.0)))
+
+        # 2. Compute per-detection R, coarse-pregated measurement predictions & validation gate matrix
         gate_mask = np.zeros((n_t, n_m), dtype=bool)
         log_lik = np.full((n_t, n_m), -1e6, dtype=np.float64)
         mode_stats_cache: Dict[Tuple[int, int], List[ModeMeasurementStats]] = {}
@@ -862,19 +947,35 @@ class MultiTargetTracker:
             [self._effective_log_clutter_density(valid_meas[j], base_R_list[j]) for j in range(n_m)],
             dtype=np.float64,
         )
-        gamma = float(chi2.ppf(self.cfg.gate_prob, df=valid_meas[0].z.size))
+        gamma = _chi2_ppf_cached(self.cfg.gate_prob, valid_meas[0].z.size)
+        is_linear_mtype = mtype in (
+            MeasurementType.POS_3D,
+            MeasurementType.POS_3D_VEL_3D,
+            MeasurementType.POS_3D_VEL_2D,
+            MeasurementType.POS_2D,
+        )
 
         for i, tr in enumerate(self.tracks):
             lag_i = float(track_oosm_lags[i])
+            per_track_stats_memo: Dict[Tuple[bytes, bytes, bool], List[ModeMeasurementStats]] = {}
+
             for j, meas in enumerate(valid_meas):
                 R_ij = base_R_list[j] if lag_i == 0.0 else self._resolve_R(meas, oosm_lag_s=lag_i)
                 use_2d = self._use_2d_ground_range(meas)
-                stats = tr.imm.measurement_prediction(
-                    mtype, R_ij, meas.sensor_neu, use_2d_ground_range=use_2d
-                )
+                if not self._passes_coarse_pregate(track_pos[i], track_std[i], meas, R_ij, use_2d):
+                    continue
+
+                s_bytes = b"" if is_linear_mtype else meas.sensor_neu.tobytes()
+                memo_key = (R_ij.tobytes(), s_bytes, use_2d)
+                stats = per_track_stats_memo.get(memo_key)
+                if stats is None:
+                    stats = tr.imm.measurement_prediction(
+                        mtype, R_ij, meas.sensor_neu, use_2d_ground_range=use_2d
+                    )
+                    per_track_stats_memo[memo_key] = stats
+
                 min_d2, mix_ll, _, _ = tr.imm.innovation_likelihood(meas.z, mtype, stats)
                 compat_ll = tr.attrs.compatibility_log_likelihood(meas)
-                # Augment kinematic Mahalanobis gate with attribute incompatibility penalty
                 eff_d2 = min_d2 - 2.0 * compat_ll
                 if min_d2 <= gamma and eff_d2 <= gamma * 1.25:
                     gate_mask[i, j] = True
@@ -998,7 +1099,7 @@ class MultiTargetTracker:
                 if spawned is not None:
                     updated_internal_ids.add(spawned.internal_id)
 
-        # 5. Track lifecycle: M/N confirmation & coast-timeout pruning
+        # 5. Track lifecycle: M/N confirmation, shadow-track merging & coast-timeout pruning
         self._maintain_lifecycle(scan_ts_ns)
 
         # 6. Record native event-timestamp posterior emissions after confirmation/pruning
@@ -1096,7 +1197,7 @@ class MultiTargetTracker:
         pos_init: Optional[np.ndarray] = None
         vel_init = np.zeros(3, dtype=np.float64)
         p_pos = np.array([25.0**2, 25.0**2, 35.0**2], dtype=np.float64)
-        p_vel = np.array([15.0**2, 15.0**2, 6.0**2], dtype=np.float64)
+        p_vel = np.array([22.0**2, 22.0**2, 8.0**2], dtype=np.float64)
         P_ne_triang: Optional[np.ndarray] = None
         corroborating_prev: Optional[CanonicalMeasurement] = None
 
@@ -1163,7 +1264,6 @@ class MultiTargetTracker:
                     matched_buf_idx = buf_idx
                     break
             if matched_buf_idx >= 0:
-                # Consume matched bearing ray rather than retaining it to spawn ghost intersections
                 self._bearing_buffer.pop(matched_buf_idx)
             else:
                 self._bearing_buffer.append(meas)
@@ -1171,19 +1271,32 @@ class MultiTargetTracker:
         if pos_init is None or not np.all(np.isfinite(pos_init)):
             return None
 
+        has_2d_only = mt in (MeasurementType.POS_2D, MeasurementType.POLAR_2D, MeasurementType.BEARING_1D)
+        for existing_tr in self.tracks:
+            ex_x, _ = existing_tr.imm.combined_state()
+            dh = float(np.hypot(pos_init[0] - ex_x[0], pos_init[1] - ex_x[1]))
+            du = abs(float(pos_init[2] - ex_x[2]))
+            if dh <= self.cfg.duplicate_birth_horiz_m and (has_2d_only or du <= self.cfg.duplicate_birth_vert_m):
+                existing_tr.attrs.update(meas, assoc_weight=0.50)
+                if meas.raw_object_id:
+                    existing_tr.sensor_object_links.add(
+                        (meas.team.strip().upper(), _canonical_id(meas), meas.raw_object_id)
+                    )
+                return None
+
         x0 = np.concatenate([pos_init, vel_init, [0.0]])
         P0 = np.diag(np.concatenate([p_pos, p_vel, [0.35**2]]))
         if P_ne_triang is not None:
             P0[0:2, 0:2] = P_ne_triang
             P0 = ensure_spd(P0)
 
-        # Check if this initiates a recovery of a recently coasted-out confirmed track (UUID stitching)
         stitched = self._try_stitch_expired_track(meas, scan_ts_ns, x0, P0, corroborating_meas=corroborating_prev)
         if stitched is not None:
             self.tracks.append(stitched)
             return stitched
 
         attrs = AttributeFusionState(friendly_priors=self.friendly_priors)
+        setattr(attrs, "episode_has_utm", self._episode_has_utm)
         attrs.update(meas, assoc_weight=1.0)
         if corroborating_prev is not None:
             attrs.update(corroborating_prev, assoc_weight=1.0)
@@ -1230,11 +1343,24 @@ class MultiTargetTracker:
 
     def _maintain_lifecycle(self, now_ts_ns: int) -> None:
         win_ns = int(self.cfg.confirm_window_s * 1e9)
+        min_span_ns = int(self.cfg.min_confirm_span_s * 1e9)
         kept: List[Track] = []
         for tr in self.tracks:
             if not tr.confirmed:
                 recent = [t for t in tr.hit_timestamps_ns if now_ts_ns - t <= win_ns]
-                if len(recent) >= self.cfg.confirm_hits:
+                mean_cp = float(getattr(tr.attrs, "mean_clutter_prior", 0.30))
+                req_hits = self.cfg.confirm_hits + (2 if mean_cp >= 0.65 else 0)
+                sensor_hits_map = getattr(tr.attrs, "_sensor_hits", None)
+                distinct_sensors = max(
+                    len(sensor_hits_map) if sensor_hits_map is not None else 0,
+                    len({k[1] for k in tr.sensor_object_links}),
+                )
+                span_ok = (
+                    (len(recent) >= 2 and (max(recent) - min(recent)) >= min_span_ns)
+                    or distinct_sensors >= 2
+                    or self.cfg.confirm_hits <= 1
+                )
+                if len(recent) >= req_hits and span_ok:
                     tr.confirmed = True
                     tr.confirmed_ts_ns = now_ts_ns
 
@@ -1247,6 +1373,32 @@ class MultiTargetTracker:
                     self._recently_expired.append(tr)
                     if self.cfg.smoothing_mode != "none" and tr.history:
                         self.archived_tracks.append(tr)
+
+        if len(kept) > 1 and self.cfg.merge_duplicate_pos_m > 0.0:
+            kept.sort(key=lambda t: (not t.confirmed, -len(t.hit_timestamps_ns), t.created_ts_ns))
+            states = [t.imm.combined_state()[0] for t in kept]
+            dropped_ids: Set[int] = set()
+            merged: List[Track] = []
+            for i, tr_hi in enumerate(kept):
+                if tr_hi.internal_id in dropped_ids:
+                    continue
+                merged.append(tr_hi)
+                xi = states[i]
+                for j in range(i + 1, len(kept)):
+                    tr_lo = kept[j]
+                    if tr_lo.internal_id in dropped_ids:
+                        continue
+                    xj = states[j]
+                    if (
+                        float(np.linalg.norm(xi[:3] - xj[:3])) <= self.cfg.merge_duplicate_pos_m
+                        and float(np.linalg.norm(xi[3:6] - xj[3:6])) <= self.cfg.merge_duplicate_vel_mps
+                    ):
+                        tr_hi.sensor_object_links |= tr_lo.sensor_object_links
+                        if hasattr(tr_hi.attrs, "merge_from"):
+                            tr_hi.attrs.merge_from(tr_lo.attrs)
+                        dropped_ids.add(tr_lo.internal_id)
+            kept = merged
+
         self.tracks = kept
 
     # -------------------------------------------------------------------------

@@ -125,10 +125,9 @@ def _generate_sigma_points(x: np.ndarray, P: np.ndarray, scale: float) -> np.nda
     L = safe_cholesky(P)
     pts = np.empty((2 * n + 1, n), dtype=np.float64)
     pts[0] = x
-    for i in range(n):
-        col = scale * L[:, i]
-        pts[1 + i] = x + col
-        pts[1 + n + i] = x - col
+    cols = (scale * L).T
+    pts[1 : 1 + n] = x + cols
+    pts[1 + n :] = x - cols
     return pts
 
 
@@ -286,6 +285,24 @@ class IMMUKF:
         self.scale, self.wm, self.wc = _ut_weights(STATE_DIM, self.cfg)
         self.gen = np.array(self.cfg.generator_matrix, dtype=np.float64)
 
+        self._use_eig_expm = False
+        self._gen_eigvals: Optional[np.ndarray] = None
+        self._gen_V: Optional[np.ndarray] = None
+        self._gen_V_inv: Optional[np.ndarray] = None
+        try:
+            eigvals, V = np.linalg.eig(self.gen)
+            V_inv = np.linalg.inv(V)
+            if np.all(np.isfinite(eigvals)) and np.all(np.isfinite(V)) and np.all(np.isfinite(V_inv)):
+                self._gen_eigvals = eigvals
+                self._gen_V = V
+                self._gen_V_inv = V_inv
+                self._use_eig_expm = True
+        except np.linalg.LinAlgError:
+            self._use_eig_expm = False
+
+        self._cached_dt: float = -1.0
+        self._cached_Pi: Optional[np.ndarray] = None
+
         self.x_modes: List[np.ndarray] = [x0.astype(np.float64).copy() for _ in range(3)]
         self.P_modes: List[np.ndarray] = [ensure_spd(P0) for _ in range(3)]
         if init_mode_probs is None:
@@ -296,6 +313,24 @@ class IMMUKF:
 
         self._bar_c = self.mu.copy()
 
+    def _transition_matrix(self, dt: float) -> np.ndarray:
+        """Compute continuous-time Markov transition matrix exp(Lambda * dt) via cached 3x3 eigendecomposition."""
+        if dt == self._cached_dt and self._cached_Pi is not None:
+            return self._cached_Pi
+
+        if self._use_eig_expm and self._gen_V is not None and self._gen_eigvals is not None and self._gen_V_inv is not None:
+            Pi_raw = (self._gen_V * np.exp(self._gen_eigvals * dt)) @ self._gen_V_inv
+            if np.iscomplexobj(Pi_raw):
+                Pi_raw = Pi_raw.real
+        else:
+            Pi_raw = expm(self.gen * dt)
+
+        Pi = np.clip(Pi_raw, 0.0, 1.0)
+        Pi /= Pi.sum(axis=1, keepdims=True)
+        self._cached_dt = dt
+        self._cached_Pi = Pi
+        return Pi
+
     def combined_state(self) -> Tuple[np.ndarray, np.ndarray]:
         """Step 4: Moment-matched combined IMM state vector and 7x7 covariance."""
         x_comb = sum(self.mu[j] * self.x_modes[j] for j in range(3))
@@ -305,7 +340,7 @@ class IMMUKF:
             P_comb += self.mu[j] * (self.P_modes[j] + np.outer(dx, dx))
         return x_comb, ensure_spd(P_comb)
 
-    def _mix_and_predict(
+def _mix_and_predict(
         self,
         dt: float,
     ) -> Tuple[List[np.ndarray], List[np.ndarray], np.ndarray]:
@@ -318,10 +353,7 @@ class IMMUKF:
                 self.mu.copy(),
             )
 
-        Pi = expm(self.gen * dt)
-        Pi = np.clip(Pi, 0.0, 1.0)
-        Pi /= Pi.sum(axis=1, keepdims=True)
-
+        Pi = self._transition_matrix(dt)
         bar_c = np.maximum(self.mu @ Pi, 1e-12)
         bar_c /= np.sum(bar_c)
 
@@ -371,6 +403,12 @@ class IMMUKF:
         clone.cfg = self.cfg
         clone.scale, clone.wm, clone.wc = self.scale, self.wm, self.wc
         clone.gen = self.gen
+        clone._use_eig_expm = self._use_eig_expm
+        clone._gen_eigvals = self._gen_eigvals
+        clone._gen_V = self._gen_V
+        clone._gen_V_inv = self._gen_V_inv
+        clone._cached_dt = self._cached_dt
+        clone._cached_Pi = self._cached_Pi
         clone.x_modes = x_p
         clone.P_modes = P_p
         clone.mu = bar_c.copy()
@@ -403,10 +441,7 @@ class IMMUKF:
                 C_cross=P_prev_comb.copy(),
             )
 
-        Pi = expm(self.gen * dt)
-        Pi = np.clip(Pi, 0.0, 1.0)
-        Pi /= Pi.sum(axis=1, keepdims=True)
-
+        Pi = self._transition_matrix(dt)
         bar_c = np.maximum(self.mu @ Pi, 1e-12)
         bar_c /= np.sum(bar_c)
 
