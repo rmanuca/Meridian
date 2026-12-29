@@ -117,28 +117,28 @@ class TrackerConfig:
     confirm_hits: int = 3
     confirm_window_s: float = 4.0
     min_confirm_span_s: float = 0.15
-    max_coast_s: float = 5.0
+    max_coast_s: float = 3.5
     max_tentative_coast_s: float = 2.0
-    max_export_cov_trace_m2: float = 250_000.0
+    max_export_cov_trace_m2: float = 14_000.0
     clutter_suppress_threshold: float = 0.95
     bearing_triang_window_s: float = 1.5
     bearing_triang_min_angle_deg: float = 12.0
     bearing_triang_min_baseline_m: float = 25.0
     bearing_triang_min_range_m: float = 10.0
-    bearing_triang_max_range_m: float = 15_000.0
+    bearing_triang_max_range_m: float = 6_000.0
     associated_detection_r_inflation: float = 1.35
-    calibrated_r_floor_ratio: float = 0.75
+    calibrated_r_floor_ratio: float = 0.85
     oosm_max_age_s: float = 10.0
     stitch_max_gap_s: float = 12.0
     stitch_max_dist_m: float = 120.0
-    duplicate_birth_horiz_m: float = 45.0
-    duplicate_birth_vert_m: float = 65.0
-    merge_duplicate_pos_m: float = 20.0
-    merge_duplicate_vel_mps: float = 5.5
+    duplicate_birth_horiz_m: float = 50.0
+    duplicate_birth_vert_m: float = 75.0
+    merge_duplicate_pos_m: float = 32.0
+    merge_duplicate_vel_mps: float = 8.0
     use_quarantined_for_kinematics: bool = False
     use_quarantined_for_attributes: bool = True
     enable_kinematic_class_hints: bool = True
-    object_id_continuity_bonus: float = 1.25
+    object_id_continuity_bonus: float = 1.50
     jpda_max_exact_edges: int = 6
 
     class_conf_threshold: float = 0.40
@@ -176,6 +176,8 @@ class Track:
     sensor_object_links: Set[Tuple[str, str, str]] = field(default_factory=set)
     history: List[SmoothingCheckpoint] = field(default_factory=list)
     _pending_transition: Optional[PredictionTransition] = None
+    has_range_or_pos_hit: bool = True
+    bearing_sensor_hits: Dict[str, int] = field(default_factory=dict)
 
     def age_since_hit_s(self, ts_ns: int) -> float:
         return (ts_ns - self.last_update_ts_ns) * 1e-9
@@ -910,7 +912,6 @@ class MultiTargetTracker:
                 for tr in self.tracks:
                     setattr(tr.attrs, "episode_has_utm", True)
 
-        # Only drop scan globally if ALL active tracks have already advanced > oosm_max_age_s past scan_ts_ns
         if self.tracks:
             min_pred_ts = min(tr.last_predict_ts_ns for tr in self.tracks)
             if (min_pred_ts - scan_ts_ns) * 1e-9 > self.cfg.oosm_max_age_s:
@@ -1065,16 +1066,22 @@ class MultiTargetTracker:
                     dt_hit_s = max((eff_hit_ts - prev_hit_ts) * 1e-9, 0.05)
                     tr.last_update_ts_ns = eff_hit_ts
                     tr.hit_timestamps_ns.append(tr.last_update_ts_ns)
+                    if mtype != MeasurementType.BEARING_1D:
+                        tr.has_range_or_pos_hit = True
                     for loc_j, mj in enumerate(comp_m):
                         b = float(betas[loc_i, loc_j])
                         if b > 0.15:
-                            tr.attrs.update(valid_meas[mj], assoc_weight=b)
-                            if valid_meas[mj].raw_object_id:
+                            m_hit = valid_meas[mj]
+                            tr.attrs.update(m_hit, assoc_weight=b)
+                            if mtype == MeasurementType.BEARING_1D:
+                                b_skey = f"{m_hit.team.strip().upper()}:{_canonical_id(m_hit)}"
+                                tr.bearing_sensor_hits[b_skey] = tr.bearing_sensor_hits.get(b_skey, 0) + 1
+                            if m_hit.raw_object_id:
                                 tr.sensor_object_links.add(
                                     (
-                                        valid_meas[mj].team.strip().upper(),
-                                        _canonical_id(valid_meas[mj]),
-                                        valid_meas[mj].raw_object_id,
+                                        m_hit.team.strip().upper(),
+                                        _canonical_id(m_hit),
+                                        m_hit.raw_object_id,
                                     )
                                 )
 
@@ -1201,15 +1208,16 @@ class MultiTargetTracker:
         P_ne_triang: Optional[np.ndarray] = None
         corroborating_prev: Optional[CanonicalMeasurement] = None
 
-        # Estimate realistic AGL/NEU altitude prior for 2D-only births from active 3D tracks (fallback 85 m)
         active_3d_alts = [
             float(t.imm.combined_state()[0][2])
             for t in self.tracks
-            if t.confirmed and float(t.imm.combined_state()[1][2, 2]) < (45.0 ** 2)
+            if t.confirmed and t.has_range_or_pos_hit and float(t.imm.combined_state()[1][2, 2]) < (45.0 ** 2)
         ]
         alt_prior_rel_m = float(np.clip(np.median(active_3d_alts), 35.0, 220.0)) if active_3d_alts else 85.0
 
         mt = meas.meas_type
+        is_bearing_birth = mt == MeasurementType.BEARING_1D
+
         if mt in (MeasurementType.POS_3D, MeasurementType.POS_3D_VEL_3D, MeasurementType.POS_3D_VEL_2D):
             pos_init = meas.z[:3].copy()
             p_pos = np.maximum(r_diag[:3] * 1.5, np.array([10.0**2, 10.0**2, 15.0**2]))
@@ -1222,7 +1230,7 @@ class MultiTargetTracker:
         elif mt == MeasurementType.POS_2D:
             base_u = float(meas.sensor_neu[2]) if (meas.sensor_neu.size >= 3 and np.isfinite(meas.sensor_neu[2])) else 0.0
             pos_init = np.array([meas.z[0], meas.z[1], max(base_u + 80.0, alt_prior_rel_m)], dtype=np.float64)
-            p_pos = np.array([max(r_diag[0] * 1.5, 25.0**2), max(r_diag[1] * 1.5, 25.0**2), 95.0**2])
+            p_pos = np.array([max(r_diag[0] * 1.5, 25.0**2), max(r_diag[1] * 1.5, 25.0**2), 85.0**2])
         elif mt == MeasurementType.SPHERICAL_3D:
             r, az, el = float(meas.z[0]), float(meas.z[1]), float(meas.z[2])
             r_h = r * np.cos(el)
@@ -1242,7 +1250,7 @@ class MultiTargetTracker:
                 r_h = float(np.sqrt(max(r * r - du_guess * du_guess, (0.5 * r) ** 2)))
             pos_init = np.array([meas.sensor_neu[0] + r_h * np.cos(az), meas.sensor_neu[1] + r_h * np.sin(az), s_u + du_guess])
             horiz_var = max(r_diag[0] * 1.5, (r_h * np.sqrt(r_diag[1])) ** 2, 25.0**2)
-            p_pos = np.array([horiz_var, horiz_var, 95.0**2], dtype=np.float64)
+            p_pos = np.array([horiz_var, horiz_var, 85.0**2], dtype=np.float64)
         elif mt == MeasurementType.BEARING_1D:
             cutoff = scan_ts_ns - int(self.cfg.bearing_triang_window_s * 1e9)
             self._bearing_buffer = [b for b in self._bearing_buffer if b.timestamp_ns >= cutoff]
@@ -1269,7 +1277,7 @@ class MultiTargetTracker:
                 if tri_res is not None:
                     pos_tri, P_ne_triang = tri_res
                     pos_init = np.array([pos_tri[0], pos_tri[1], max(pos_tri[2], alt_prior_rel_m)], dtype=np.float64)
-                    p_pos = np.array([P_ne_triang[0, 0], P_ne_triang[1, 1], 110.0**2], dtype=np.float64)
+                    p_pos = np.array([P_ne_triang[0, 0], P_ne_triang[1, 1], 95.0**2], dtype=np.float64)
                     corroborating_prev = prev
                     matched_buf_idx = buf_idx
                     break
@@ -1302,6 +1310,8 @@ class MultiTargetTracker:
 
         stitched = self._try_stitch_expired_track(meas, scan_ts_ns, x0, P0, corroborating_meas=corroborating_prev)
         if stitched is not None:
+            if not is_bearing_birth:
+                stitched.has_range_or_pos_hit = True
             self.tracks.append(stitched)
             return stitched
 
@@ -1311,12 +1321,20 @@ class MultiTargetTracker:
         if corroborating_prev is not None:
             attrs.update(corroborating_prev, assoc_weight=1.0)
 
-        auto_confirm = bool(_is_primary_cyber_or_utm(meas) and meas.clutter_prior < 0.35)
+        auto_confirm = bool((not is_bearing_birth) and _is_primary_cyber_or_utm(meas) and meas.clutter_prior < 0.35)
         hit_ts_init = (
             [corroborating_prev.timestamp_ns, scan_ts_ns]
             if corroborating_prev is not None
             else [scan_ts_ns]
         )
+
+        brg_hits: Dict[str, int] = {}
+        if is_bearing_birth:
+            k_cur = f"{meas.team.strip().upper()}:{_canonical_id(meas)}"
+            brg_hits[k_cur] = brg_hits.get(k_cur, 0) + 1
+            if corroborating_prev is not None:
+                k_prev = f"{corroborating_prev.team.strip().upper()}:{_canonical_id(corroborating_prev)}"
+                brg_hits[k_prev] = brg_hits.get(k_prev, 0) + 1
 
         tr = Track(
             internal_id=self._next_internal_id,
@@ -1329,6 +1347,8 @@ class MultiTargetTracker:
             confirmed=auto_confirm,
             confirmed_ts_ns=scan_ts_ns if auto_confirm else None,
             hit_timestamps_ns=hit_ts_init,
+            has_range_or_pos_hit=(not is_bearing_birth),
+            bearing_sensor_hits=brg_hits,
         )
         if meas.raw_object_id:
             tr.sensor_object_links.add((meas.team.strip().upper(), _canonical_id(meas), meas.raw_object_id))
@@ -1370,7 +1390,21 @@ class MultiTargetTracker:
                     or distinct_sensors >= 2
                     or self.cfg.confirm_hits <= 1
                 )
-                if len(recent) >= req_hits and span_ok:
+
+                if tr.has_range_or_pos_hit:
+                    can_confirm = len(recent) >= req_hits and span_ok
+                else:
+                    # Bearing-only tracks require >=2 bearing sensors with >=2 hits each AND bounded 2D covariance
+                    multi_ray_sensors = sum(1 for c in tr.bearing_sensor_hits.values() if c >= 2)
+                    _, P_cur = tr.imm.combined_state()
+                    horiz_trace = float(P_cur[0, 0] + P_cur[1, 1])
+                    can_confirm = (
+                        len(recent) >= max(req_hits, 4)
+                        and multi_ray_sensors >= 2
+                        and horiz_trace <= (40.0 ** 2)
+                    )
+
+                if can_confirm:
                     tr.confirmed = True
                     tr.confirmed_ts_ns = now_ts_ns
 
@@ -1385,7 +1419,14 @@ class MultiTargetTracker:
                         self.archived_tracks.append(tr)
 
         if len(kept) > 1 and self.cfg.merge_duplicate_pos_m > 0.0:
-            kept.sort(key=lambda t: (not t.confirmed, -len(t.hit_timestamps_ns), t.created_ts_ns))
+            kept.sort(
+                key=lambda t: (
+                    not t.confirmed,
+                    not t.has_range_or_pos_hit,
+                    -len(t.hit_timestamps_ns),
+                    t.created_ts_ns,
+                )
+            )
             states = [t.imm.combined_state()[0] for t in kept]
             dropped_ids: Set[int] = set()
             merged: List[Track] = []
@@ -1403,7 +1444,10 @@ class MultiTargetTracker:
                         float(np.linalg.norm(xi[:3] - xj[:3])) <= self.cfg.merge_duplicate_pos_m
                         and float(np.linalg.norm(xi[3:6] - xj[3:6])) <= self.cfg.merge_duplicate_vel_mps
                     ):
+                        tr_hi.has_range_or_pos_hit = tr_hi.has_range_or_pos_hit or tr_lo.has_range_or_pos_hit
                         tr_hi.sensor_object_links |= tr_lo.sensor_object_links
+                        for bk, bv in tr_lo.bearing_sensor_hits.items():
+                            tr_hi.bearing_sensor_hits[bk] = tr_hi.bearing_sensor_hits.get(bk, 0) + bv
                         if hasattr(tr_hi.attrs, "merge_from"):
                             tr_hi.attrs.merge_from(tr_lo.attrs)
                         dropped_ids.add(tr_lo.internal_id)

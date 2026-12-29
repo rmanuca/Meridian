@@ -1169,16 +1169,15 @@ class AttributeFusionState:
 
     def snapshot(self, class_conf_threshold: float = 0.40, id_conf_threshold: float = 0.65) -> TrackAttributesSnapshot:
         """
-        Produce standardized dropdown values and persistence-/corroboration-calibrated
-        s_UAS confidence so short single-sensor clutter ghosts separate cleanly from
-        sustained radar/multi-sensor UAV trajectories across [0.05, 0.95].
+        Produce standardized dropdown values and multi-sensor-corroborated s_UAS confidence:
+          - Multi-sensor (>=2 sensors) or cooperative UTM tracks scale up to 0.99.
+          - Single-sensor uncorroborated tracks cap at <= 0.86 so single-sensor ghosts
+            cannot saturate the 0.90-0.95 confidence bins.
         """
         probs = self.posterior_probs()
         raw_clutter_p = float(probs[3])
         bayesian_s_uas = float(np.clip(1.0 - raw_clutter_p, 0.0, 1.0))
 
-        # Modulate identification confidence by track persistence & multi-sensor corroboration
-        # (only active once update() has populated total_updates > 0, keeping direct unit-test states exact)
         if self.total_updates > 0:
             n_sensors = len(self._sensor_hits)
             span_s = (
@@ -1186,10 +1185,15 @@ class AttributeFusionState:
                 if (self.first_ts_ns is not None and self.last_ts_ns is not None)
                 else 0.0
             )
-            persistence = 1.0 - float(np.exp(-(self.total_updates / 6.0) - (span_s / 5.0)))
-            sensor_bonus = 0.18 if n_sensors >= 2 else (0.10 if self.has_rf_or_cyber_obs else 0.0)
-            quality_factor = float(np.clip(0.32 + 0.68 * persistence + sensor_bonus, 0.15, 1.0))
-            eff_s_uas = float(np.clip(bayesian_s_uas * quality_factor, 0.01, 0.99))
+            persistence = 1.0 - float(np.exp(-(self.total_updates / 8.0) - (span_s / 6.0)))
+            if n_sensors >= 2 or self.has_utm_obs:
+                corrob_bonus = min(0.14 * (n_sensors - 1) + (0.15 if self.has_utm_obs else 0.0), 0.28)
+                quality_factor = float(np.clip(0.38 + 0.62 * persistence + corrob_bonus, 0.20, 1.0))
+                cap_s_uas = 0.99
+            else:
+                quality_factor = float(np.clip(0.28 + 0.58 * persistence, 0.15, 0.86))
+                cap_s_uas = 0.86
+            eff_s_uas = float(np.clip(bayesian_s_uas * quality_factor, 0.01, cap_s_uas))
             clutter_p = float(np.clip(1.0 - eff_s_uas, 0.01, 0.99))
         else:
             eff_s_uas = bayesian_s_uas

@@ -270,7 +270,9 @@ def _collect_unassociated_diffs(
 ) -> List[np.ndarray]:
     """
     Collect candidate differences z_k - h(x_gt(t_tilde_k - dt_s)) across active GT tracks.
-    Clock skew convention (Math Spec §2.2 & §3.1): t_tilde_k = t_k + dt_s => t_k = t_tilde_k - dt_s.
+    For SPHERICAL_3D and POLAR_2D in multi-UAV episodes, pre-filters candidate pairs by
+    range compatibility (|dr| <= 200 m) when available so unrelated drones at other ranges
+    do not corrupt mounting azimuth/elevation histogram modes.
     """
     b_dim = z_pos.shape[1]
     q_ts = ts_s - dt_s
@@ -281,8 +283,11 @@ def _collect_unassociated_diffs(
         MeasurementType.POS_3D_VEL_2D,
         MeasurementType.POS_2D,
     )
+    has_range_col = mtype in (MeasurementType.SPHERICAL_3D, MeasurementType.POLAR_2D)
 
-    diffs_list: List[np.ndarray] = []
+    raw_diffs_list: List[np.ndarray] = []
+    range_gated_list: List[np.ndarray] = []
+
     for gt in fast_gts:
         gt_pos, _, valid = gt.interp_batch(q_ts)
         if not np.any(valid):
@@ -298,8 +303,15 @@ def _collect_unassociated_diffs(
             continue
         h_pred = _predict_batch(mtype, sensor_neu[v_idx], gt_pos[v_idx], use_2d_ground_range)
         res = _compute_residuals_batch(mtype, z_pos[v_idx], h_pred, zero_bias)
-        diffs_list.append(res)
-    return diffs_list
+        raw_diffs_list.append(res)
+        if has_range_col and len(fast_gts) > 1:
+            r_ok = np.abs(res[:, 0]) <= 200.0
+            if np.any(r_ok):
+                range_gated_list.append(res[r_ok])
+
+    if range_gated_list and sum(arr.shape[0] for arr in range_gated_list) >= 5:
+        return range_gated_list
+    return raw_diffs_list
 
 
 def _histogram_mode_from_diffs(mtype: MeasurementType, b_dim: int, diffs_list: List[np.ndarray]) -> np.ndarray:
