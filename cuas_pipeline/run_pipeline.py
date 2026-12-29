@@ -228,6 +228,9 @@ def _validate_loaded_cal_msl_consistency(
     cal_params: Dict[str, SensorCalibrationParams],
     apply_msl_to_wgs84: bool,
     geoid_undulation_used_m: float,
+    *,
+    same_scenario_cal: bool = True,
+    geoid_resolution_source: str = "",
 ) -> None:
     recorded_msl = [p.msl_harmonized for p in cal_params.values() if p.msl_harmonized is not None]
     if recorded_msl and any(flag != apply_msl_to_wgs84 for flag in recorded_msl):
@@ -236,6 +239,15 @@ def _validate_loaded_cal_msl_consistency(
             f"but current run uses apply_msl_to_wgs84={apply_msl_to_wgs84}. Vertical biases may be shifted!",
             RuntimeWarning,
         )
+
+    unresolved_sources = {
+        "disabled",
+        "fallback_zero_missing_proj_grid",
+        "not_needed_all_ellipsoidal",
+    }
+    if not same_scenario_cal or geoid_resolution_source in unresolved_sources:
+        return
+
     recorded_und = [float(p.geoid_undulation_m) for p in cal_params.values() if p.geoid_undulation_m is not None]
     if (
         apply_msl_to_wgs84
@@ -696,6 +708,9 @@ def _run_episode_inference_and_eval(
         eff_geoid_m = _extract_inherited_geoid_undulation_same_scenario(cal_params, same_scenario_cal)
 
     pre_cfg = _build_preprocess_config(artifact, args, eff_geoid_m)
+    cfg = _build_tracker_config(artifact, args, conf_threshold, is_labeled_split)
+    floor_ratio = float(getattr(cfg, "calibrated_r_floor_ratio", 0.75))
+
     measurements, pre_report = sanitize_and_harmonize(raw_measurements, frame, cfg=pre_cfg)
 
     if cal_params:
@@ -703,16 +718,22 @@ def _run_episode_inference_and_eval(
             cal_params,
             apply_msl_to_wgs84=pre_cfg.apply_msl_to_wgs84,
             geoid_undulation_used_m=pre_report.geoid_undulation_used_m,
+            same_scenario_cal=same_scenario_cal,
+            geoid_resolution_source=pre_report.geoid_resolution_source,
         )
-        apply_calibration_to_measurements(measurements, cal_params, only_significant=True, fill_missing_R=True)
+        apply_calibration_to_measurements(
+            measurements,
+            cal_params,
+            only_significant=True,
+            fill_missing_R=True,
+            reported_r_floor_ratio=floor_ratio,
+        )
 
     measurements, pre_report = score_and_mask_clutter(measurements, cfg=pre_cfg, report=pre_report)
     out_xlsx_path.with_suffix(".stage2.json").write_text(
         _json_dumps(pre_report.to_dict()),
         encoding="utf-8",
     )
-
-    cfg = _build_tracker_config(artifact, args, conf_threshold, is_labeled_split)
 
     try:
         tracker = MultiTargetTracker(cfg=cfg, cal_params=cal_params, friendly_priors=friendly_priors)
@@ -730,7 +751,6 @@ def _run_episode_inference_and_eval(
     eval_raw_samples: List[Any] = []
 
     if not args.time_interpolation:
-        # Default v3.0 mode: Native event-timestamp tracking without synthetic 100 ms interpolation
         scans = _partition_scans_homogeneous(raw_scans, boundary_timestamps_ns=None)
         for _, scan_batch in scans:
             tracker.process_scan(scan_batch)
@@ -766,7 +786,6 @@ def _run_episode_inference_and_eval(
         if is_labeled_split and native_samples:
             eval_raw_samples = _build_native_eval_samples(native_samples, frame)
     else:
-        # Optional --time-interpolation mode: 100 ms UTC template/synthetic grid resampling
         if template_path is not None:
             wb, slots = s4_export.load_template_grid(template_path)
         else:
@@ -987,6 +1006,7 @@ def _run_episode_inference_and_eval(
         ep_record["plots_dir"] = str(ep_plot_dir)
 
     return ep_record, ep_eval_obj
+
 
 
 def _extract_sweep_df(obj: Any, kind: str) -> Optional[pd.DataFrame]:

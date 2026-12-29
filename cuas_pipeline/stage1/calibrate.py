@@ -403,7 +403,8 @@ def _associate_batch(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
     """
     Match each measurement stamped at ts_s to its nearest active GT track at true time (ts_s - dt_s),
-    rejecting ambiguous multi-UAV crossings across both bearing and positional modalities when requested.
+    rejecting ambiguous multi-UAV crossings across both bearing and positional modalities without
+    evaluating inf - inf on unmatched detections.
     Returns (matched_meas_idx, matched_gt_idx, matched_gt_pos, matched_res, in_window_count).
     """
     n = ts_s.size
@@ -416,16 +417,42 @@ def _associate_batch(
     best_res = np.full((n, z_pos.shape[1]), np.nan, dtype=np.float64)
     any_valid = np.zeros(n, dtype=bool)
 
+    is_cartesian = mtype in (
+        MeasurementType.POS_3D,
+        MeasurementType.POS_3D_VEL_3D,
+        MeasurementType.POS_3D_VEL_2D,
+        MeasurementType.POS_2D,
+    )
+    z_finite_mask = np.all(np.isfinite(z_pos), axis=1)
+    s_finite_mask = (
+        np.ones(n, dtype=bool)
+        if is_cartesian
+        else np.all(np.isfinite(sensor_neu), axis=1)
+    )
+    meas_ok_mask = z_finite_mask & s_finite_mask
+
     for g_idx, gt in enumerate(fast_gts):
         gt_pos, _, valid = gt.interp_batch(q_ts)
         if not np.any(valid):
             continue
         any_valid |= valid
 
-        v_idx = np.flatnonzero(valid)
+        eff_valid = valid & meas_ok_mask
+        if not np.any(eff_valid):
+            continue
+
+        v_idx = np.flatnonzero(eff_valid)
         h_pred = _predict_batch(mtype, sensor_neu[v_idx], gt_pos[v_idx], use_2d_ground_range)
         res = _compute_residuals_batch(mtype, z_pos[v_idx], h_pred, bias)
         scores = _match_scores_batch(mtype, res, sensor_neu[v_idx], gt_pos[v_idx])
+
+        fin_scores = np.isfinite(scores)
+        if not np.any(fin_scores):
+            continue
+        if not np.all(fin_scores):
+            v_idx = v_idx[fin_scores]
+            res = res[fin_scores]
+            scores = scores[fin_scores]
 
         prev_best = best_score[v_idx]
         improved = scores < prev_best
@@ -433,19 +460,26 @@ def _associate_batch(
         second_best_score[upd] = prev_best[improved]
         best_score[upd] = scores[improved]
         best_gt_idx[upd] = g_idx
-        best_gt_pos[upd] = gt_pos[v_idx[improved]]
+        best_gt_pos[upd] = gt_pos[upd]
         best_res[upd] = res[improved]
 
         not_imp = ~improved
         upd2 = v_idx[not_imp]
         second_best_score[upd2] = np.minimum(second_best_score[upd2], scores[not_imp])
 
-    matched = (best_gt_idx >= 0) & (best_score <= gate)
-    if reject_ambiguous_bearings:
+    matched = (best_gt_idx >= 0) & np.isfinite(best_score) & (best_score <= gate)
+    if reject_ambiguous_bearings and np.any(matched):
+        cand_idx = np.flatnonzero(matched)
+        sb = second_best_score[cand_idx]
         if mtype == MeasurementType.BEARING_1D:
-            matched &= second_best_score > AMBIGUOUS_BEARING_CROSSING_RAD
+            matched[cand_idx] = (~np.isnan(sb)) & (sb > AMBIGUOUS_BEARING_CROSSING_RAD)
         elif len(fast_gts) > 1:
-            matched &= (second_best_score - best_score) > np.maximum(25.0, 0.35 * best_score)
+            bs = best_score[cand_idx]
+            keep = np.isinf(sb)  # Only 1 GT track active at q_ts -> no multi-UAV ambiguity
+            fin_sb = np.isfinite(sb)
+            if np.any(fin_sb):
+                keep[fin_sb] = (sb[fin_sb] - bs[fin_sb]) > np.maximum(25.0, 0.35 * bs[fin_sb])
+            matched[cand_idx] = keep
 
     m_idx = np.flatnonzero(matched)
     return m_idx, best_gt_idx[m_idx], best_gt_pos[m_idx], best_res[m_idx], int(np.sum(any_valid))
@@ -1712,8 +1746,10 @@ def _sweep_optimal_confidence_threshold_native(
     recall_match_window_s: float = 0.55,
 ) -> float:
     """
-    Evaluate global micro-F1 across E_train over threshold_grid using native event-timestamp
-    emissions (Math Spec §4.1 & §5.1) while pre-interpolating Dronetag GT once per episode.
+    Evaluate global micro-F1 across E_train over threshold_grid using the exact Math Spec §4.1
+    native evaluation contract:
+      - FP counted at native scan timestamps t_k (excluding internal Dronetag GNSS dropout gaps).
+      - TP and FN counted uniformly across raw Dronetag telemetry epochs within +-0.55 s.
     """
     from scipy.optimize import linear_sum_assignment
 
@@ -1807,15 +1843,16 @@ def _sweep_optimal_confidence_threshold_native(
                         matched_count += 1
                         matched_gt_times[act_idx[r_i]].append(t_r)
 
-                tp_total += matched_count
                 fp_total += n_est - matched_count
 
+            # Count BOTH TP and FN uniformly on raw Dronetag telemetry epochs (matching stage4.evaluate)
             for g_i, gt in enumerate(fast_gts):
-                if gt.ts_s.size == 0:
+                n_epochs = int(gt.ts_s.size)
+                if n_epochs == 0:
                     continue
                 m_times = np.asarray(sorted(matched_gt_times[g_i]), dtype=np.float64)
                 if m_times.size == 0:
-                    fn_total += int(gt.ts_s.size)
+                    fn_total += n_epochs
                     continue
                 idx = np.searchsorted(m_times, gt.ts_s)
                 d_right = np.where(
@@ -1828,7 +1865,9 @@ def _sweep_optimal_confidence_threshold_native(
                     np.abs(gt.ts_s - m_times[np.maximum(idx - 1, 0)]),
                     np.inf,
                 )
-                fn_total += int(np.sum(np.minimum(d_left, d_right) > recall_match_window_s))
+                misses = int(np.sum(np.minimum(d_left, d_right) > recall_match_window_s))
+                fn_total += misses
+                tp_total += n_epochs - misses
 
         prec = tp_total / max(tp_total + fp_total, 1)
         rec = tp_total / max(tp_total + fn_total, 1)
@@ -1869,6 +1908,12 @@ def train_model_on_episodes(
     per_episode_cals: List[Dict[str, SensorCalibrationParams]] = []
     per_scenario_cal_lists: Dict[int, List[Dict[str, SensorCalibrationParams]]] = defaultdict(list)
 
+    unresolved_geoid_sources = {
+        "disabled",
+        "fallback_zero_missing_proj_grid",
+        "not_needed_all_ellipsoidal",
+    }
+
     for ep in train_episodes:
         non_empty_gts = ep.non_empty_gt_tracks
         if not non_empty_gts:
@@ -1877,11 +1922,18 @@ def train_model_on_episodes(
         meas_pass_a, pre_report = sanitize_and_harmonize(cloned_raw, ep.frame, cfg=preprocess_cfg)
         harmonized_by_ep.append((ep, meas_pass_a, pre_report))
 
+        geoid_src = str(getattr(pre_report, "geoid_resolution_source", "disabled"))
+        recorded_geoid_m = (
+            getattr(pre_report, "geoid_undulation_used_m", None)
+            if geoid_src not in unresolved_geoid_sources
+            else None
+        )
+
         _, ep_cal = calibrate_sensors_against_gt(
             meas_pass_a,
             non_empty_gts,
             msl_harmonized=getattr(preprocess_cfg, "apply_msl_to_wgs84", True),
-            geoid_undulation_m=getattr(pre_report, "geoid_undulation_used_m", None),
+            geoid_undulation_m=recorded_geoid_m,
         )
         if ep_cal:
             per_episode_cals.append(ep_cal)

@@ -45,6 +45,8 @@ _COMPILED_ELLIPSOID_PATTERNS: Tuple[re.Pattern[str], ...] = tuple(
 )
 _MSL_DATUM_CACHE: Dict[str, bool] = {}
 _PRIMARY_CLASS_CACHE: Dict[Tuple[str, str, str], Tuple[str, Optional[float]]] = {}
+_GEOID_UNDULATION_CACHE: Dict[Tuple[float, float], Tuple[float, str]] = {}
+_GEOID_WARNED_ORIGINS: Set[Tuple[float, float]] = set()
 
 # Base prior P(clutter | primary SAPIENT classification label)
 # Note: All UAS/air/unknown priors are <= 0.30 and all non-UAS/clutter priors are >= 0.50,
@@ -216,15 +218,27 @@ def _sort_measurements_episode_chronological(events: List[CanonicalMeasurement])
 def _resolve_geoid_undulation(frame: LocalNEUFrame, cfg: PreprocessConfig) -> Tuple[float, str]:
     """
     Determine geoid undulation N = h_WGS84 - H_MSL at scenario origin.
-    Enforces allow_ballpark=False so pyproj does not silently return a 0.0 m noop transform
-    when vertical geoid grids (e.g., us_nga_egm96_15.tif) are absent.
+    1. Uses explicit cfg.geoid_undulation_m when provided.
+    2. Queries local pyproj EGM96/EGM2008 vertical grids with allow_ballpark=False.
+    3. If local grids are missing and PROJ_NETWORK != 'OFF', temporarily enables pyproj
+       CDN grid streaming (caching the tile locally in PROJ's user data directory).
+    4. Caches results per origin and emits at most one offline warning per unique origin.
     """
     if cfg.geoid_undulation_m is not None:
         return float(cfg.geoid_undulation_m), "manual_config"
 
+    origin_key = (round(float(frame.origin_lat_deg), 4), round(float(frame.origin_lon_deg), 4))
+    cached = _GEOID_UNDULATION_CACHE.get(origin_key)
+    if cached is not None:
+        return cached
+
+    import os
+
     try:
         from pyproj import Transformer
+        import pyproj.network as proj_net
 
+        # Pass 1: Local installed PROJ grids (offline fast path)
         for vertical_crs, tag in (("EPSG:4326+5773", "pyproj_egm96"), ("EPSG:4326+3855", "pyproj_egm2008")):
             try:
                 tr = Transformer.from_crs(
@@ -235,18 +249,57 @@ def _resolve_geoid_undulation(frame: LocalNEUFrame, cfg: PreprocessConfig) -> Tu
                 )
                 _, _, h_ellip = tr.transform(frame.origin_lon_deg, frame.origin_lat_deg, 0.0)
                 if np.isfinite(h_ellip):
-                    return float(h_ellip), tag
+                    res = (float(h_ellip), tag)
+                    _GEOID_UNDULATION_CACHE[origin_key] = res
+                    return res
             except Exception:
                 continue
+
+        # Pass 2: Stream & cache local PROJ CDN GeoTIFF chunk if PROJ_NETWORK is not disabled
+        env_net = os.environ.get("PROJ_NETWORK", "").strip().upper()
+        if env_net != "OFF":
+            prev_net_state = bool(proj_net.is_network_enabled())
+            try:
+                if not prev_net_state:
+                    proj_net.set_network_enabled(True)
+                for vertical_crs, tag in (
+                    ("EPSG:4326+5773", "pyproj_egm96_network"),
+                    ("EPSG:4326+3855", "pyproj_egm2008_network"),
+                ):
+                    try:
+                        tr = Transformer.from_crs(
+                            vertical_crs,
+                            "EPSG:4979",
+                            always_xy=True,
+                            allow_ballpark=False,
+                        )
+                        _, _, h_ellip = tr.transform(frame.origin_lon_deg, frame.origin_lat_deg, 0.0)
+                        if np.isfinite(h_ellip):
+                            res = (float(h_ellip), tag)
+                            _GEOID_UNDULATION_CACHE[origin_key] = res
+                            return res
+                    except Exception:
+                        continue
+            finally:
+                if not prev_net_state:
+                    try:
+                        proj_net.set_network_enabled(False)
+                    except Exception:
+                        pass
     except Exception:
         pass
 
-    warnings.warn(
-        "Geoid undulation grid (EGM96/EGM2008) is unavailable in pyproj and geoid_undulation_m was not "
-        "specified; falling back to 0.0 m. Supply --geoid-undulation-m if sensors report MSL altitudes.",
-        RuntimeWarning,
-    )
-    return 0.0, "fallback_zero_missing_proj_grid"
+    if origin_key not in _GEOID_WARNED_ORIGINS:
+        _GEOID_WARNED_ORIGINS.add(origin_key)
+        warnings.warn(
+            "Geoid undulation grid (EGM96/EGM2008) is unavailable locally/online in pyproj and "
+            "geoid_undulation_m was not specified; falling back to 0.0 m. Run "
+            "`projsync --file us_nga_egm96_15.tif` once or supply --geoid-undulation-m if sensors report MSL altitudes.",
+            RuntimeWarning,
+        )
+    res_fb = (0.0, "fallback_zero_missing_proj_grid")
+    _GEOID_UNDULATION_CACHE[origin_key] = res_fb
+    return res_fb
 
 
 def _resolve_geoid_undulation_m(frame: LocalNEUFrame, cfg: PreprocessConfig) -> float:
@@ -966,16 +1019,25 @@ def sanitize_and_harmonize(
     """
     Stage 2 Pass A (non-mutating): MSL-to-WGS 84 ellipsoidal datum harmonization
     (both target and sensor altitudes) followed by physical sanity filtering.
-    Safe to run BEFORE calibration.
+    Skips geoid grid lookup when geoid_undulation_m is None and no MSL datums exist.
     """
     cfg = cfg or PreprocessConfig()
     report = PreprocessReport(input_events=len(measurements))
     dropped: Counter[str] = Counter()
 
-    if cfg.apply_msl_to_wgs84:
+    if not cfg.apply_msl_to_wgs84:
+        undulation_m, und_src = 0.0, "disabled"
+    elif cfg.geoid_undulation_m is not None:
         undulation_m, und_src = _resolve_geoid_undulation(frame, cfg)
     else:
-        undulation_m, und_src = 0.0, "disabled"
+        has_any_msl = any(
+            _is_msl_datum(orig.datum) or _is_msl_datum(orig.sensor_datum)
+            for orig in measurements
+        )
+        if has_any_msl:
+            undulation_m, und_src = _resolve_geoid_undulation(frame, cfg)
+        else:
+            undulation_m, und_src = 0.0, "not_needed_all_ellipsoidal"
 
     report.geoid_undulation_used_m = round(undulation_m, 4)
     report.geoid_resolution_source = und_src
@@ -984,7 +1046,7 @@ def sanitize_and_harmonize(
     for orig in measurements:
         m = _clone_measurement(orig)
         t_adj, s_adj = False, False
-        if cfg.apply_msl_to_wgs84:
+        if cfg.apply_msl_to_wgs84 and abs(undulation_m) > 1e-3:
             t_adj, s_adj = _apply_msl_harmonization_in_place(m, frame, undulation_m)
         cloned_with_adj.append((m, t_adj, s_adj))
 
