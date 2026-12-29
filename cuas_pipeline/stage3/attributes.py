@@ -250,13 +250,14 @@ class _NormalizedFriendlyPriors:
 
 
 def _normalize_confidence(raw_conf: Any) -> Optional[float]:
+    """Normalize SAPIENT confidence in (0, 1] or (0, 100], treating 0.0 protobuf defaults as unset."""
     if raw_conf is None:
         return None
     try:
         val = float(raw_conf)
     except (TypeError, ValueError):
         return None
-    if not np.isfinite(val) or val < 0.0:
+    if not np.isfinite(val) or val <= 1e-6:
         return None
     if 1.0 < val <= 100.0:
         val *= 0.01

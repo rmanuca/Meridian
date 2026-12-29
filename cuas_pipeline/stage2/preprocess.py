@@ -347,13 +347,14 @@ def _match_canonical_label(text: str) -> str:
 
 
 def _normalize_confidence(raw_conf: Any) -> Optional[float]:
+    """Normalize SAPIENT confidence in (0, 1] or (0, 100], treating 0.0 protobuf defaults as unset."""
     if raw_conf is None:
         return None
     try:
         val = float(raw_conf)
     except (TypeError, ValueError):
         return None
-    if not np.isfinite(val) or val < 0.0:
+    if not np.isfinite(val) or val <= 1e-6:
         return None
     if 1.0 < val <= 100.0:
         val *= 0.01
@@ -631,10 +632,66 @@ def _sanitize_noise_fields(meas: CanonicalMeasurement) -> None:
             meas.reported_stds = clean_stds if np.any(np.isfinite(clean_stds)) else None
 
 
+def _try_repair_swapped_lat_lon_in_place(
+    meas: CanonicalMeasurement,
+    frame: Optional[LocalNEUFrame],
+    max_radius_m: float,
+) -> bool:
+    """
+    Detect and repair SAPIENT detections or sensor poses where (latitude, longitude) were
+    swapped in (location_x, location_y) or (sensor_location_x, sensor_location_y).
+    Only repairs when unswapping lands strictly within max_radius_m of the episode origin.
+    """
+    if frame is None:
+        return False
+
+    repaired = False
+
+    if meas.sensor_lla.size == 3 and np.all(np.isfinite(meas.sensor_lla)):
+        if meas.sensor_neu.size == 3 and np.all(np.isfinite(meas.sensor_neu)):
+            if float(np.hypot(meas.sensor_neu[0], meas.sensor_neu[1])) > max_radius_m * 2.0:
+                s_lat, s_lon, s_alt = float(meas.sensor_lla[0]), float(meas.sensor_lla[1]), float(meas.sensor_lla[2])
+                if abs(s_lon) <= 90.0 and abs(s_lat) <= 180.0:
+                    cand_s_neu = np.asarray(frame.lla_to_neu(s_lon, s_lat, s_alt), dtype=np.float64)
+                    if float(np.hypot(cand_s_neu[0], cand_s_neu[1])) <= max_radius_m * 1.5:
+                        meas.sensor_lla = np.array([s_lon, s_lat, s_alt], dtype=np.float64)
+                        meas.sensor_neu = cand_s_neu
+                        meas.preprocess_flags.append("swapped_sensor_lat_lon_repaired")
+                        repaired = True
+
+    mt = meas.meas_type
+    if mt in (
+        MeasurementType.POS_3D,
+        MeasurementType.POS_3D_VEL_3D,
+        MeasurementType.POS_3D_VEL_2D,
+        MeasurementType.POS_2D,
+    ):
+        r_horiz = float(np.hypot(meas.z[0], meas.z[1]))
+        if r_horiz > max_radius_m:
+            u_tmp = float(meas.z[2]) if (mt != MeasurementType.POS_2D and meas.z.size >= 3) else 0.0
+            lla_ing = np.asarray(
+                frame.neu_to_lla(np.array([float(meas.z[0]), float(meas.z[1]), u_tmp], dtype=np.float64)),
+                dtype=np.float64,
+            ).ravel()
+            lat_ing, lon_ing, alt_ing = float(lla_ing[0]), float(lla_ing[1]), float(lla_ing[2])
+            if abs(lon_ing) <= 90.0 and abs(lat_ing) <= 180.0:
+                cand_neu = np.asarray(frame.lla_to_neu(lon_ing, lat_ing, alt_ing), dtype=np.float64).ravel()
+                if float(np.hypot(cand_neu[0], cand_neu[1])) <= max_radius_m:
+                    meas.z[0] = cand_neu[0]
+                    meas.z[1] = cand_neu[1]
+                    if mt != MeasurementType.POS_2D and meas.z.size >= 3:
+                        meas.z[2] = cand_neu[2]
+                    meas.preprocess_flags.append("swapped_target_lat_lon_repaired")
+                    repaired = True
+
+    return repaired
+
+
 def _check_physical_sanity(
     meas: CanonicalMeasurement,
     cfg: PreprocessConfig,
     ground_ref_u_m: float = 0.0,
+    frame: Optional[LocalNEUFrame] = None,
 ) -> Optional[str]:
     """Return drop reason string if measurement violates physical sanity bounds, else None."""
     is_lost = bool(meas.state and meas.state.strip().lower() == "lost")
@@ -658,6 +715,8 @@ def _check_physical_sanity(
 
     if not np.all(np.isfinite(meas.z)):
         return "non_finite_values"
+
+    _try_repair_swapped_lat_lon_in_place(meas, frame, cfg.max_geofence_radius_m)
 
     mt = meas.meas_type
     is_sensor_relative = mt in (
@@ -1018,8 +1077,7 @@ def sanitize_and_harmonize(
 ) -> Tuple[List[CanonicalMeasurement], PreprocessReport]:
     """
     Stage 2 Pass A (non-mutating): MSL-to-WGS 84 ellipsoidal datum harmonization
-    (both target and sensor altitudes) followed by physical sanity filtering.
-    Skips geoid grid lookup when geoid_undulation_m is None and no MSL datums exist.
+    (both target and sensor altitudes), swapped-(lat, lon) repair, and physical sanity filtering.
     """
     cfg = cfg or PreprocessConfig()
     report = PreprocessReport(input_events=len(measurements))
@@ -1055,7 +1113,7 @@ def sanitize_and_harmonize(
     sanitized: List[CanonicalMeasurement] = []
     for m, t_adj, s_adj in cloned_with_adj:
         g_ref = ground_refs.get((m.scenario_id, m.iteration_id), 0.0)
-        reason = _check_physical_sanity(m, cfg, ground_ref_u_m=g_ref)
+        reason = _check_physical_sanity(m, cfg, ground_ref_u_m=g_ref, frame=frame)
         if reason is not None:
             dropped[reason] += 1
             continue

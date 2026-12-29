@@ -293,7 +293,10 @@ def _select_calibration_for_scenario(
     artifact: TrainedModelArtifact,
     scenario_id: int,
 ) -> Tuple[Dict[str, SensorCalibrationParams], bool]:
-    """Return (cal_params_for_episode, came_from_same_scenario)."""
+    """
+    Return (cal_params_for_episode, came_from_same_scenario), keeping converged global_cal
+    fits whenever a scenario-specific fit failed to converge on a sparse training iteration.
+    """
     per_scen = getattr(artifact, "per_scenario_cal_params", None) or {}
     scen_entry = per_scen.get(scenario_id)
     if scen_entry is None:
@@ -301,10 +304,13 @@ def _select_calibration_for_scenario(
     scen_cal = _coerce_cal_dict(scen_entry)
     global_cal = _coerce_cal_dict(getattr(artifact, "global_cal_params", None))
     if scen_cal:
-        # Merge global channels as fallback for channels unseen in this scenario's training subset
         merged = dict(global_cal)
-        merged.update(scen_cal)
-        return merged, True
+        for ck, sp in scen_cal.items():
+            gp = merged.get(ck)
+            if gp is None or sp.converged or not gp.converged:
+                merged[ck] = sp
+        has_scen_geoid = any(p.geoid_undulation_m is not None for p in scen_cal.values())
+        return merged, has_scen_geoid
     return global_cal, False
 
 
@@ -439,9 +445,10 @@ def _load_friendly_priors_if_needed(
     shared_zf: Optional[zipfile.ZipFile],
 ) -> Optional[FriendlyUASPriors]:
     """Retrieve FriendlyUASPriors parsed by ingest_episode or parse FriendDroneList members if present."""
-    existing = getattr(episode, "friendly_uas_priors", None)
-    if existing is not None:
-        return existing
+    for attr_name in ("friendly_uas_priors", "friend_priors"):
+        existing = getattr(episode, attr_name, None)
+        if existing is not None:
+            return existing
 
     desc = getattr(episode, "descriptor", None)
     members = getattr(desc, "friend_drone_list_members", ()) if desc is not None else ()
@@ -450,7 +457,7 @@ def _load_friendly_priors_if_needed(
 
     import stage1.ingest as s1_ingest
 
-    for fn_name in ("load_friendly_uas_priors", "parse_friend_drone_list"):
+    for fn_name in ("load_friend_drone_priors", "load_friendly_uas_priors", "parse_friend_drone_list"):
         loader = getattr(s1_ingest, fn_name, None)
         if callable(loader):
             try:

@@ -616,83 +616,91 @@ def _coarse_clock_skew_search_with_obj(
     use_2d_ground_range: bool = False,
 ) -> Tuple[float, np.ndarray, float]:
     """
-    Two-stage coarse-to-fine 1D scan over dt in [-max_skew_s, +max_skew_s] across subsampled
-    episode-isolated slices. Seeds static bias via histogram-mode estimation before gating
-    and returns (best_dt, best_bias, best_obj).
+    3-tier coarse-to-fine 1D scan over dt in [-max_skew_s, +max_skew_s] (supporting +-30 s skews)
+    across subsampled episode-isolated slices, evaluating both histogram-mode and zero-bias seeds.
     """
     scales = NOMINAL_RESIDUAL_SCALES[mtype]
     zero_bias = np.zeros(b_dim, dtype=np.float64)
     ang_indices = ANGULAR_INDICES_BY_TYPE.get(mtype, ())
     sub_slices, sub_total = _subsample_slices(slices, max_total=1600)
 
-    b_seed = _estimate_unassociated_bias_mode_slices(
+    b_hist = _estimate_unassociated_bias_mode_slices(
         mtype=mtype,
         slices=sub_slices,
         b_dim=b_dim,
         dt_s=0.0,
         use_2d_ground_range=use_2d_ground_range,
     )
-    for j in range(b_dim):
-        if j not in ang_indices and abs(b_seed[j]) > 250.0:
-            b_seed[j] = 0.0
 
     gate_for_scan = nominal_gate if mtype == MeasurementType.BEARING_1D else coarse_gate
-    min_req = max(5, min(10, sub_total // 10))
+    min_req = max(5, min(10, sub_total // 12))
 
-    def eval_grid(
-        candidates: np.ndarray,
-        cur_dt: float,
-        cur_b: np.ndarray,
-        cur_obj: float,
-    ) -> Tuple[float, np.ndarray, float]:
-        for dt_cand in candidates:
-            m_idx, _, _, centered_res, _ = _associate_slices(
-                mtype=mtype,
-                slices=sub_slices,
-                b_dim=b_dim,
-                dt_s=float(dt_cand),
-                bias=b_seed,
-                gate=gate_for_scan,
-                use_2d_ground_range=use_2d_ground_range,
-                reject_ambiguous_bearings=True,
-            )
-            if m_idx.size < min_req:
-                continue
+    def run_for_seed(seed_vec: np.ndarray) -> Tuple[float, np.ndarray, float]:
+        def eval_grid(
+            candidates: np.ndarray,
+            cur_dt: float,
+            cur_b: np.ndarray,
+            cur_obj: float,
+        ) -> Tuple[float, np.ndarray, float]:
+            for dt_cand in candidates:
+                m_idx, _, _, centered_res, _ = _associate_slices(
+                    mtype=mtype,
+                    slices=sub_slices,
+                    b_dim=b_dim,
+                    dt_s=float(dt_cand),
+                    bias=seed_vec,
+                    gate=gate_for_scan,
+                    use_2d_ground_range=use_2d_ground_range,
+                    reject_ambiguous_bearings=True,
+                )
+                if m_idx.size < min_req:
+                    continue
 
-            delta_b = _robust_median_bias(mtype, centered_res)
-            b_cand = b_seed + delta_b
-            for ang_idx in ang_indices:
-                b_cand[ang_idx] = wrap_angle_rad(b_cand[ang_idx])
+                delta_b = _robust_median_bias(mtype, centered_res)
+                b_cand = seed_vec + delta_b
+                for ang_idx in ang_indices:
+                    b_cand[ang_idx] = wrap_angle_rad(b_cand[ang_idx])
 
-            residual_centered = centered_res - delta_b[None, :]
-            for ang_idx in ang_indices:
-                residual_centered[:, ang_idx] = wrap_angle_rad(residual_centered[:, ang_idx])
+                residual_centered = centered_res - delta_b[None, :]
+                for ang_idx in ang_indices:
+                    residual_centered[:, ang_idx] = wrap_angle_rad(residual_centered[:, ang_idx])
 
-            norm_r = residual_centered / scales[None, :]
-            huber_mean = float(np.mean(2.0 * (np.sqrt(1.0 + norm_r ** 2) - 1.0)))
-            coverage_penalty = 0.25 * (1.0 - m_idx.size / max(sub_total, 1))
-            obj = huber_mean + coverage_penalty
+                norm_r = residual_centered / scales[None, :]
+                huber_mean = float(np.mean(2.0 * (np.sqrt(1.0 + norm_r ** 2) - 1.0)))
+                coverage_penalty = 0.25 * (1.0 - m_idx.size / max(sub_total, 1))
+                obj = huber_mean + coverage_penalty
 
-            if obj < cur_obj:
-                cur_obj = obj
-                cur_dt = float(dt_cand)
-                cur_b = b_cand
-        return cur_dt, cur_b, cur_obj
+                if obj < cur_obj:
+                    cur_obj = obj
+                    cur_dt = float(dt_cand)
+                    cur_b = b_cand
+            return cur_dt, cur_b, cur_obj
 
-    n_coarse = min(int(grid_points), 13) if grid_points >= 13 else max(int(grid_points), 3)
-    coarse_grid = np.linspace(-max_skew_s, max_skew_s, n_coarse)
-    best_dt, best_bias, best_obj = eval_grid(coarse_grid, 0.0, b_seed.copy(), np.inf)
+        n_coarse = max(int(math.ceil(2.0 * max_skew_s / 1.5)) + 1, 15) if max_skew_s > 6.0 else 15
+        n_coarse = min(n_coarse, max(int(grid_points), 31))
+        coarse_grid = np.linspace(-max_skew_s, max_skew_s, n_coarse)
+        b_dt, b_bias, b_obj = eval_grid(coarse_grid, 0.0, seed_vec.copy(), np.inf)
 
-    if np.isfinite(best_obj) and n_coarse < grid_points:
-        step = (2.0 * max_skew_s) / max(n_coarse - 1, 1)
-        fine_lo = max(-max_skew_s, best_dt - step)
-        fine_hi = min(max_skew_s, best_dt + step)
-        fine_grid = np.linspace(fine_lo, fine_hi, 9)
-        best_dt, best_bias, best_obj = eval_grid(fine_grid, best_dt, best_bias, best_obj)
+        if np.isfinite(b_obj):
+            step1 = (2.0 * max_skew_s) / max(n_coarse - 1, 1)
+            mid_grid = np.linspace(max(-max_skew_s, b_dt - step1), min(max_skew_s, b_dt + step1), 11)
+            b_dt, b_bias, b_obj = eval_grid(mid_grid, b_dt, b_bias, b_obj)
 
-    if not np.isfinite(best_obj):
+            step2 = (2.0 * step1) / 10.0
+            fine_grid = np.linspace(max(-max_skew_s, b_dt - step2), min(max_skew_s, b_dt + step2), 9)
+            b_dt, b_bias, b_obj = eval_grid(fine_grid, b_dt, b_bias, b_obj)
+
+        return b_dt, b_bias, b_obj
+
+    dt_best, bias_best, obj_best = run_for_seed(b_hist)
+    if float(np.linalg.norm(b_hist)) > 1e-3:
+        dt_z, bias_z, obj_z = run_for_seed(zero_bias)
+        if obj_z < obj_best:
+            dt_best, bias_best, obj_best = dt_z, bias_z, obj_z
+
+    if not np.isfinite(obj_best):
         return 0.0, zero_bias, np.inf
-    return best_dt, best_bias, best_obj
+    return dt_best, bias_best, obj_best
 
 
 def _coarse_clock_skew_search_slices(
@@ -770,7 +778,6 @@ def _solve_joint_least_squares(
     """
     Jointly optimize [dt, bias...] on frozen matched (measurement, gt_track) pairs
     using robust soft_l1 nonlinear least squares with GT evaluated at (ts_s - dt).
-    Returns (opt_dt, opt_bias, se_dt, se_bias, converged).
     """
     if ts_s.size > 2500:
         stride = int(math.ceil(ts_s.size / 2500.0))
@@ -819,13 +826,16 @@ def _solve_joint_least_squares(
 
         return out.ravel()
 
+    r0 = residual_fn(x0)
+    cost0 = float(np.sum(np.sqrt(1.0 + r0 * r0) - 1.0))
+
     opt = least_squares(
         residual_fn,
         x0=x0,
         bounds=(lb, ub),
         loss="soft_l1",
         f_scale=1.0,
-        max_nfev=80,
+        max_nfev=180,
     )
 
     opt_dt = float(opt.x[0])
@@ -852,7 +862,8 @@ def _solve_joint_least_squares(
         except np.linalg.LinAlgError:
             pass
 
-    return opt_dt, opt_bias, float(se[0]), se[1:], bool(opt.success)
+    did_converge = bool(opt.success or (opt.status == 0 and float(opt.cost) <= cost0 * 1.001))
+    return opt_dt, opt_bias, float(se[0]), se[1:], did_converge
 
 
 def _summarize_residual_matrix(mat: np.ndarray, labels: List[str], ang_indices: Tuple[int, ...]) -> Dict[str, Any]:
@@ -932,7 +943,7 @@ def calibrate_sensors_against_gt(
     pos_gate_m: float = 150.0,
     bearing_gate_deg: float = 15.0,
     optimize_bias_and_skew: bool = True,
-    max_clock_skew_s: float = 3.0,
+    max_clock_skew_s: float = 30.0,
     min_samples_for_opt: int = 20,
     msl_harmonized: Optional[bool] = None,
     geoid_undulation_m: Optional[float] = None,
@@ -940,9 +951,9 @@ def calibrate_sensors_against_gt(
     """
     Associate sensor detections to nearest active Dronetag UAV within the same
     (scenario_id, iteration_id) episode using clock convention t_tilde = t + dt_s,
-    exclude obvious pre-Stage-2B static clutter and multi-UAV crossings, run
-    coarse-to-fine clock search + two-pass soft_l1 NLLS optimization, and return
-    (summary_dict, cal_params_dict).
+    scan clock offsets across [-30 s, +30 s] with a 450 m coarse positional capture gate,
+    run two-pass soft_l1 NLLS (plus >=5-sample static-bias fallback for sparse 1 Hz UTM/Cyber
+    feeds), and return (summary_dict, cal_params_dict).
     """
     non_empty_gts = [gt for gt in gt_tracks if not gt.df.empty]
     if not non_empty_gts or not measurements:
@@ -1010,7 +1021,7 @@ def calibrate_sensors_against_gt(
         b_dim = BIAS_DIM_BY_TYPE[mtype]
         ang_indices = ANGULAR_INDICES_BY_TYPE.get(mtype, ())
         gate = bearing_gate_rad if mtype == MeasurementType.BEARING_1D else pos_gate_m
-        coarse_gate = gate * 2.0
+        coarse_gate = float(np.deg2rad(30.0)) if mtype == MeasurementType.BEARING_1D else max(gate * 2.5, 450.0)
 
         ts_s = np.array(
             [(m.timestamp_ns - t0_ns_by_ep[ep_k]) * 1e-9 for ep_k, m in ep_meas_pairs],
@@ -1040,7 +1051,6 @@ def calibrate_sensors_against_gt(
                 )
             )
 
-        # --- Pre-calibration baseline ---
         pre_m_idx, pre_gt_idx, pre_gt_pos, pre_res, in_win_pre = _associate_slices(
             mtype=mtype,
             slices=slices,
@@ -1066,7 +1076,6 @@ def calibrate_sensors_against_gt(
             float(np.sqrt(np.mean((pre_res / scales[None, :]) ** 2))) if pre_m_idx.size > 0 else float("inf")
         )
 
-        # --- Joint clock-skew & sensor-bias optimization ---
         opt_dt = 0.0
         opt_bias = zero_bias.copy()
         se_dt = float("inf")
@@ -1204,7 +1213,33 @@ def calibrate_sensors_against_gt(
                 else:
                     opt_dt, opt_bias = dt1, b1
 
-        # --- Post-optimization evaluation & revert guard ---
+        # Static-bias-only robust median fallback for sparse 1 Hz UTM/Cyber feeds (5 <= N < 20)
+        if not converged and optimize_bias_and_skew and ts_s.size >= 5:
+            sp_m, _, _, sp_res, _ = _associate_slices(
+                mtype=mtype,
+                slices=slices,
+                b_dim=b_dim,
+                dt_s=0.0,
+                bias=zero_bias,
+                gate=coarse_gate,
+                use_2d_ground_range=use_2d_range,
+                reject_ambiguous_bearings=True,
+            )
+            if sp_m.size >= 5:
+                b_med = _robust_median_bias(mtype, sp_res)
+                centered_sp = sp_res - b_med[None, :]
+                for ang_idx in ang_indices:
+                    centered_sp[:, ang_idx] = wrap_angle_rad(centered_sp[:, ang_idx])
+                se_med = np.empty(b_dim, dtype=np.float64)
+                for j in range(b_dim):
+                    mad_j = float(1.4826 * np.median(np.abs(centered_sp[:, j])))
+                    se_med[j] = max(mad_j / math.sqrt(float(sp_m.size)), 1e-4)
+                opt_dt = 0.0
+                opt_bias = b_med
+                se_dt = float("inf")
+                se_bias = se_med
+                converged = True
+
         post_m_idx, post_gt_idx, _, post_res_pos, in_win_post = _associate_slices(
             mtype=mtype,
             slices=slices,
@@ -1218,16 +1253,19 @@ def calibrate_sensors_against_gt(
         rmse_norm_post = (
             float(np.sqrt(np.mean((post_res_pos / scales[None, :]) ** 2))) if post_m_idx.size > 0 else float("inf")
         )
-        if post_m_idx.size < max(min_samples_for_opt, int(0.8 * pre_m_idx.size)) or (
-            np.isfinite(rmse_norm_pre) and rmse_norm_post > rmse_norm_pre * 1.02
-        ):
+        significant_rmse_drop = np.isfinite(rmse_norm_pre) and (rmse_norm_post < rmse_norm_pre * 0.85)
+        min_keep = 5 if post_m_idx.size < min_samples_for_opt else min_samples_for_opt
+        if post_m_idx.size < min_keep or (
+            not significant_rmse_drop and post_m_idx.size < int(0.65 * pre_m_idx.size)
+        ) or (np.isfinite(rmse_norm_pre) and rmse_norm_post > rmse_norm_pre * 1.05):
             opt_dt = 0.0
             opt_bias = zero_bias.copy()
+            se_dt = float("inf")
+            se_bias = np.full(b_dim, float("inf"))
             converged = False
             post_m_idx, post_gt_idx, post_res_pos, in_win_post = pre_m_idx, pre_gt_idx, pre_res, in_win_pre
             rmse_norm_post = rmse_norm_pre
 
-        # Statistical significance gating (|param| > 2.5 * SE and above physical deadband)
         apply_clock = bool(converged and np.isfinite(se_dt) and abs(opt_dt) > max(2.5 * se_dt, 0.03))
         apply_bias: List[bool] = []
         for j in range(b_dim):
@@ -1746,10 +1784,8 @@ def _sweep_optimal_confidence_threshold_native(
     recall_match_window_s: float = 0.55,
 ) -> float:
     """
-    Evaluate global micro-F1 across E_train over threshold_grid using the exact Math Spec §4.1
-    native evaluation contract:
-      - FP counted at native scan timestamps t_k (excluding internal Dronetag GNSS dropout gaps).
-      - TP and FN counted uniformly across raw Dronetag telemetry epochs within +-0.55 s.
+    Evaluate global micro-F1 across E_train over threshold_grid counting BOTH TP and FN
+    uniformly on raw 1 Hz Dronetag epochs (matching stage4.evaluate) and FP on native scans.
     """
     from scipy.optimize import linear_sum_assignment
 
@@ -1845,7 +1881,6 @@ def _sweep_optimal_confidence_threshold_native(
 
                 fp_total += n_est - matched_count
 
-            # Count BOTH TP and FN uniformly on raw Dronetag telemetry epochs (matching stage4.evaluate)
             for g_i, gt in enumerate(fast_gts):
                 n_epochs = int(gt.ts_s.size)
                 if n_epochs == 0:
@@ -1889,14 +1924,9 @@ def train_model_on_episodes(
     threshold_grid: Sequence[float] = DEFAULT_CONF_THRESHOLD_GRID,
 ) -> TrainedModelArtifact:
     """
-    Functional Spec §3 Algorithm 1:
-      1. Run Stage 2 Pass A (sanitize_and_harmonize) independently on each training episode.
-      2. Run episode-isolated 2-pass soft_l1 NLLS sensor calibration across E_train.
-      3. Pool per-episode calibration dictionaries into per_scenario_cal_params & global_cal_params
-         (with -1.0 sentinel preservation and cross-scenario geoid divergence clearing).
-      4. Apply pooled calibration + Stage 2 Pass B + Stage 3 native tracking across E_train
-         to select optimal_conf_threshold = argmax_tau F1_global(tau; E_train).
-      5. Return a serializable TrainedModelArtifact.
+    Fit pooled global and per-scenario sensor calibrations across E_train (preventing
+    unconverged scenario entries from overwriting converged global entries) and sweep
+    optimal_conf_threshold using epoch-aligned native F1.
     """
     from stage2.preprocess import sanitize_and_harmonize, score_and_mask_clutter
     from stage3.tracker import MultiTargetTracker, group_measurements_into_scans
@@ -1950,8 +1980,10 @@ def train_model_on_episodes(
 
     for ep, meas_pass_a, pre_report in harmonized_by_ep:
         eff_cal = dict(global_cal)
-        if int(ep.scenario_id) in per_scenario_cal_raw:
-            eff_cal.update(per_scenario_cal_raw[int(ep.scenario_id)])
+        for ck, sp in per_scenario_cal_raw.get(int(ep.scenario_id), {}).items():
+            gp = eff_cal.get(ck)
+            if gp is None or sp.converged or not gp.converged:
+                eff_cal[ck] = sp
 
         apply_calibration_to_measurements(
             meas_pass_a,
@@ -1968,8 +2000,6 @@ def train_model_on_episodes(
                 cfg=tracker_cfg,
                 cal_params=eff_cal,
                 friendly_priors=friendly_priors,
-                per_scenario_cal_params=per_scenario_cal_raw,
-                scenario_id=int(ep.scenario_id),
             )
         except TypeError:
             tracker = MultiTargetTracker(cfg=tracker_cfg, cal_params=eff_cal)
