@@ -273,7 +273,9 @@ def _modality_weight(modality: str, canonical_sensor_id: str = "") -> float:
         return MODALITY_CLASS_WEIGHT["UTM"]
     if sid in {"WCFX", "WVFX", "NJQL", "FGIX"}:
         return MODALITY_CLASS_WEIGHT["CAMERA"]
-    if sid in {"ILYS", "MMJJ", "ORFH", "SMFS", "IKJX", "OEPS", "GTYT"}:
+    if sid in {"MMJJ", "IKJX"}:
+        return 0.95
+    if sid in {"ILYS", "ORFH", "SMFS", "OEPS", "GTYT"}:
         return MODALITY_CLASS_WEIGHT["PASSIVE-RF"]
 
     m = modality.strip().upper()
@@ -820,7 +822,11 @@ class AttributeFusionState:
 
         # 2. Gather metadata blob for structured & regex extraction
         parts = [meas.raw_classification or ""]
-        for key in ("objectInfo", "trackInfo", "signal", "additionalInformation", "behaviour"):
+        for key in (
+            "objectInfo", "trackInfo", "signal", "additionalInformation", "behaviour",
+            "serialNumber", "serial_number", "uavModel", "uav_model",
+            "protocol", "frequencyBand", "frequency_band",
+        ):
             val = meas.metadata.get(key)
             if val is not None:
                 parts.append(str(val))
@@ -1078,7 +1084,7 @@ class AttributeFusionState:
 
         return TrackAttributesSnapshot(
             classification=cls_str,
-            classification_confidence=s_uas,
+            classification_confidence=p_cls_star,
             identity=id_str,
             uav_model=pick_vote(self.model_votes, self.has_model_evidence),
             protocol=pick_vote(self.protocol_votes, self.has_protocol_evidence),

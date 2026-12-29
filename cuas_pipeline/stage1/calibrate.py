@@ -81,6 +81,10 @@ class SensorCalibrationParams:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "SensorCalibrationParams":
+        if isinstance(data, SensorCalibrationParams) or (
+            hasattr(data, "__dataclass_fields__") and hasattr(data, "sensor_key")
+        ):
+            return data
         allowed = {f.name for f in fields(cls)}
         filtered = {k: v for k, v in data.items() if k in allowed}
         obj = cls(**filtered)
@@ -1171,12 +1175,19 @@ def calibrate_sensors_against_gt(
             float(np.sqrt(np.mean((eff_res_pos / scales[None, :]) ** 2))) if eff_m_idx.size > 0 else rmse_norm_post
         )
 
+        # rmse_norm_eff calculation ...
+        rmse_norm_eff = (
+            float(np.sqrt(np.mean((eff_res_pos / scales[None, :]) ** 2))) if eff_m_idx.size > 0 else rmse_norm_post
+        )
+
+        stored_dt = opt_dt
+
         params = SensorCalibrationParams(
             sensor_key=key,
             team=display_team,
             sensor_id=raw_sensor_id,
             meas_type=mtype.value,
-            clock_offset_s=round(opt_dt, 5),
+            clock_offset_s=round(stored_dt, 5),
             clock_offset_se_s=round(se_dt, 5) if np.isfinite(se_dt) else -1.0,
             bias=[round(float(v), 5) for v in opt_bias],
             bias_se=[round(float(v), 5) if np.isfinite(v) else -1.0 for v in se_bias],
@@ -1475,7 +1486,7 @@ def apply_calibration_to_measurements(
             continue
 
         if p.apply_clock_offset or (not only_significant and p.converged):
-            m.timestamp_ns -= int(round(p.clock_offset_s * 1e9))
+            m.timestamp_ns += int(round(p.clock_offset_s * 1e9))
 
         b_dim = len(p.bias)
         ang_set = set(ANGULAR_INDICES_BY_TYPE.get(m.meas_type, ()))

@@ -967,6 +967,13 @@ def _detect_is_100ms_grid(sub_grid_ts: Sequence[int]) -> bool:
     near_100ms = np.mean(np.abs(diffs - step_ns) <= 2_000_000)
     if near_100ms >= 0.80:
         return True
+
+    # Median inter-timestamp spacing must be ≤ 150 ms to be a 100 ms grid.
+    # Native sensor tracks (≥ 500 ms apart) must not be misclassified.
+    med_diff = float(np.median(diffs))
+    if med_diff > 150_000_000:
+        return False
+
     rems = arr % step_ns
     med_rem = float(np.median(rems))
     phase_aligned = np.mean(np.minimum(np.abs(rems - med_rem), step_ns - np.abs(rems - med_rem)) <= 1_500_000)

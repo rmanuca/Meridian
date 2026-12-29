@@ -383,10 +383,21 @@ def _extract_sample_pos_neu(sample: TrackSampleLike) -> np.ndarray:
 
 
 def _extract_sample_cov_pos_neu(sample: TrackSampleLike) -> np.ndarray:
-    for cov_attr in ("cov_pos_neu", "P_post", "P"):
+    for cov_attr in ("cov_pos_neu", "cov_target_neu", "P_post", "P", "covariance", "cov_neu"):
         cov = getattr(sample, cov_attr, None)
         if cov is not None:
             return np.asarray(cov, dtype=np.float64)[:3, :3]
+    # Fallback for frozen dataclasses or objects with __slots__ where getattr may fail
+    # but fields are discoverable via dataclass introspection
+    if hasattr(type(sample), "__dataclass_fields__"):
+        for fname in ("cov_pos_neu", "cov_target_neu", "P_post", "P", "covariance", "cov_neu"):
+            if fname in type(sample).__dataclass_fields__:
+                try:
+                    cov = object.__getattribute__(sample, fname)
+                    if cov is not None:
+                        return np.asarray(cov, dtype=np.float64)[:3, :3]
+                except AttributeError:
+                    pass
     raise AttributeError(f"Track sample {type(sample).__name__} has no 3x3 position covariance attribute.")
 
 

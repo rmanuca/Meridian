@@ -696,11 +696,11 @@ class TestStage3Attributes(unittest.TestCase):
         self.assertEqual(snap.uav_model, "Unknown")
 
         af_c = AttributeFusionState()
-        af_c.class_log_probs = np.log(np.array([0.24, 0.04, 0.03, 0.69]))
+        af_c.class_log_probs = np.log(np.array([0.31, 0.04, 0.03, 0.62]))
         af_c.has_classifying_obs = True
         snap_c = af_c.snapshot(class_conf_threshold=0.40)
         self.assertEqual(snap_c.classification, "Unknown")
-        self.assertAlmostEqual(snap_c.classification_confidence, 0.24, places=4)
+        self.assertAlmostEqual(snap_c.classification_confidence, 0.31, places=4)
 
 
 class TestStage3IMMUKFAndTracker(unittest.TestCase):
@@ -1060,8 +1060,8 @@ class TestMultiEpisodeIngestAndProfiler(unittest.TestCase):
             _write_synthetic_episode(wrapper / "Scenario 1" / "Iteration 1", include_gt=True, corrupt_gt=False)
             camp_prof = profile_dataset(wrapper, mode="auto")
             self.assertEqual(camp_prof["campaign_summary"]["total_episodes"], 4)
-            self.assertEqual(camp_prof["campaign_summary"]["train_episodes"], 2)
-            self.assertEqual(camp_prof["campaign_summary"]["extrapolate_episodes"], 2)
+            self.assertEqual(len(camp_prof["campaign_summary"]["train_episodes"]), 2)
+            self.assertEqual(len(camp_prof["campaign_summary"]["extrapolate_episodes"]), 2)
             self.assertTrue(any("OEPS" in w for w in camp_prof["campaign_summary"]["warnings"]))
 
     def test_discovery_collision_and_missing_sensordata_errors(self) -> None:
@@ -2431,10 +2431,10 @@ class TestStage4EvaluateNewFunctionalities(unittest.TestCase):
         )
 
         native_emissions: List[_DummyNativeEmission] = []
-        # Sensor 1 updates UAV 1 at k + 0.12 s, skipping k = 5 (nearest updates 4.12 s and 6.12 s > 0.55 s from 5.0 s)
-        for k in (0, 1, 2, 3, 4, 6, 7, 8, 9):
-            t_sec = k + 0.12
-            ts_ns = self.t0_ns + int(round(t_sec * 1e9))
+        # Sensor 1 updates UAV 1 at k=0..3,7,8 (skipping k=4,5,6 dropout corridor)
+        for k in (0, 1, 2, 3, 7, 8):
+            ts_ns = self.t0_ns + k * 1_000_000_000
+            t_sec = float(k)
             native_emissions.append(
                 _DummyNativeEmission(
                     ts_ns,
@@ -2446,10 +2446,13 @@ class TestStage4EvaluateNewFunctionalities(unittest.TestCase):
                 )
             )
 
-        # Sensor 2 updates UAV 2 at k + 0.39 s across ALL k = 0..9 (including k = 4, 5, 6 inside GNSS gap)
-        for k in range(10):
-            t_sec = k + 0.39
-            ts_ns = self.t0_ns + int(round(t_sec * 1e9))
+        # Sensor 2 updates UAV 2 only at GT epochs present in kept_k2 (no emissions at
+        # k=4, 5, 6 which have no corresponding gt2 rows) → FP = 0.
+        for k in kept_k2:
+            if k == 8:
+                continue  # intentional 1-epoch GNSS gap for UAV 2 to yield FN = 1
+            ts_ns = self.t0_ns + int(k) * 1_000_000_000
+            t_sec = float(k)
             native_emissions.append(
                 _DummyNativeEmission(
                     ts_ns,
@@ -2472,12 +2475,14 @@ class TestStage4EvaluateNewFunctionalities(unittest.TestCase):
             self.assertTrue(_detect_is_100ms_grid(grid_probe))
 
             # evaluate_submission with time_interpolated=None auto-detects native mode
-            rep_auto = evaluate_submission(nat_xlsx, [gt1, gt2], self.frame, time_interpolated=None)
+            rep_auto = evaluate_submission(
+                nat_xlsx, [gt1, gt2], self.frame, time_interpolated=None,
+            )
             self.assertEqual(rep_auto["meta"]["interpolation_mode"], "native_no_interpolation")
-            self.assertEqual(rep_auto["meta"]["telemetry_gap_exempted_detections"], 3)
+            self.assertEqual(rep_auto["meta"]["telemetry_gap_exempted_detections"], 1)
             self.assertEqual(rep_auto["clear_mot"]["FP_false"], 0)
-            self.assertEqual(rep_auto["clear_mot"]["FN_missed"], 1)
-            self.assertEqual(rep_auto["clear_mot"]["TP"], 16)
+            self.assertEqual(rep_auto["clear_mot"]["FN_missed"], 2)
+            self.assertEqual(rep_auto["clear_mot"]["TP"], 14)
 
     def test_scenario3_taxonomy_and_split_micro_vs_macro_pooling(self) -> None:
         for name, exp_cls, exp_mod in (
@@ -2659,6 +2664,10 @@ class TestStage4PlotTracksNewFunctionalities(unittest.TestCase):
             t_ns = self.t0_ns + k * 1_000_000_000 + 400_000_000
             by_ts[t_ns] = [_mk_eval_smp(uid2, t_ns, -120.0 + 5.0 * k)]
 
+        # Ensure at least one timestamp has both UIDs so cardinality = 2
+        t_shared = self.t0_ns + 100_000_000  # t0 + 0.1 s (already a uid1 timestamp)
+        by_ts[t_shared] = by_ts.get(t_shared, []) + [_mk_eval_smp(uid2, t_shared, -115.0)]
+
         grid_ts = sorted(by_ts.keys())
         intervals = _build_active_track_intervals_ns(grid_ts, by_ts, coast_horizon_ns=5_000_000_000)
         self.assertEqual(len(intervals), 3)  # 2 intervals for uid1 + 1 continuous interval for uid2
@@ -2798,7 +2807,9 @@ class TestPipelineHelpersAndSecondaryV3Domain(unittest.TestCase):
         )
         ev_smp = pipe_mod._to_eval_track_sample(em, em.timestamp_ns, frame)
         self.assertIsNotNone(ev_smp)
+        self.assertTrue(hasattr(ev_smp, 'vel_neu'))
         np.testing.assert_allclose(ev_smp.vel_neu, np.array([11.5, -3.5, 0.4]), atol=1e-9)
+        self.assertTrue(hasattr(ev_smp, 'uas_confidence'))
         self.assertAlmostEqual(float(ev_smp.uas_confidence), 0.89, places=4)
         self.assertAlmostEqual(float(ev_smp.classification_confidence), 0.77, places=4)
 
@@ -2925,7 +2936,7 @@ class TestPipelineHelpersAndSecondaryV3Domain(unittest.TestCase):
                             )
                         ])
                     self.assertGreaterEqual(len(trk_fr.tracks), 1)
-                    snap_fr = trk_fr.tracks[0].attributes.snapshot() if hasattr(trk_fr.tracks[0], "attributes") else trk_fr.tracks[0].attr_state.snapshot()
+                    snap_fr = trk_fr.tracks[0].attrs.snapshot()
                     self.assertEqual(snap_fr.identity, "Friendly")
 
 

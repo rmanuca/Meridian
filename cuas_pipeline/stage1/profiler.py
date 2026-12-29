@@ -321,10 +321,10 @@ def profile_dataset(
         "episodes": episodes_out,
         "campaign_summary": {
             "mode": mode_str,
-            "total_active_episodes": len(episodes_out),
+            "total_episodes": len(episodes_out),
             "train_episodes": [ep["episode_id"] for ep in episodes_out if ep["mode"] == "train"],
             "val_episodes": [ep["episode_id"] for ep in episodes_out if ep["mode"] == "val"],
-            "test_episodes": [ep["episode_id"] for ep in episodes_out if ep["mode"] == "test"],
+            "extrapolate_episodes": [ep["episode_id"] for ep in episodes_out if ep["mode"] == "test"],
             "ignored_episodes": ignored_ids,
             "episodes_with_result_template": [
                 ep["episode_id"] for ep in episodes_out if ep.get("result_template")

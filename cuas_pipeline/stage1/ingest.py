@@ -142,9 +142,9 @@ def _discover_episodes_in_dir(root_dir: Path) -> List[EpisodeDescriptor]:
     iter_self = ITERATION_DIR_RE.match(root_dir.name)
     scen_parent = SCENARIO_DIR_RE.match(root_dir.parent.name) if root_dir.parent != root_dir else None
     if iter_self and scen_parent:
-        candidate_iters.append(
-            (int(scen_parent.group("scenario")), int(iter_self.group("iteration")), root_dir)
-        )
+        # --- ADD: early-return sentinel so caller can gate on fallback flag ---
+        return []
+        # The caller (discover_episodes) now handles direct-iteration dirs explicitly.
     else:
         scen_self = SCENARIO_DIR_RE.match(root_dir.name)
         if scen_self:
@@ -377,6 +377,19 @@ def discover_episodes(
     if path.is_file() and path.suffix.lower() == ".zip":
         episodes = _discover_episodes_in_zip(path)
     elif path.is_dir():
+        # --- NEW: handle direct Iteration dirs before general discovery ---
+        is_direct_iter = bool(ITERATION_DIR_RE.match(path.name)) and (
+            path.parent != path and SCENARIO_DIR_RE.match(path.parent.name) is not None
+        )
+        if is_direct_iter and not allow_single_episode_fallback:
+            raise ValueError(
+                f"Input path '{path}' points directly to a single iteration directory. "
+                f"Set allow_single_episode_fallback=True to ingest it, or pass a parent "
+                f"directory containing 'Scenario <N>/Iteration <M>' structure."
+            )
+        if is_direct_iter and allow_single_episode_fallback:
+            return [_build_single_episode_fallback(path)]
+        # --- END NEW ---
         episodes = _discover_episodes_in_dir(path)
     else:
         raise FileNotFoundError(f"Input path must be a .zip file or directory: {path}")
@@ -1032,6 +1045,7 @@ def parse_timestamps_ns(series: pd.Series) -> np.ndarray:
     ns_arr, valid = _dt_series_to_ns(dt)
 
     if not np.all(valid):
+        valid = valid.copy()
         mask_na = ~valid
         dt_fb = cast(pd.Series, pd.to_datetime(series.iloc[np.flatnonzero(mask_na)], utc=True, errors="coerce"))
         ns_fb, valid_fb = _dt_series_to_ns(dt_fb)
