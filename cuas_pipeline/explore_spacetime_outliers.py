@@ -625,6 +625,11 @@ def load_episode(
         has_finite_z = (z_c is not None) and bool(np.isfinite(z_raw).any())
         has_nonzero_el = has_finite_z and bool(np.nanmax(np.abs(z_raw)) > 1e-6)
         if mode == "POLAR_OR_BEARING":
+            r_fin = x_raw[np.isfinite(x_raw)]
+            if r_fin.size > 0 and (np.nanmax(r_fin) <= 1.01 or (r_fin.size >= 5 and np.nanstd(r_fin) < 1e-3)):
+                print(f"[SKIP] {meta['fname']} — placeholder constant range ({float(np.nanmedian(r_fin)):.2f} m).")
+                inv_rows.append({"file": meta["fname"], "team": team, "sensor_id": sid, "modality": modality, "size_bytes": meta["size_bytes"], "rows_raw": rows_raw, "rows_used": 0, "status": "placeholder_const_range"})
+                continue
             is_2d = (not has_finite_z) or ((sid in POLAR_2D_SENSORS) and (not has_nonzero_el))
             az_rad, el_rad = convert_polar_angles_to_rad(y_raw, z_raw, cs_val)
             x_store = x_raw * (1000.0 if is_km else 1.0)
@@ -1465,6 +1470,12 @@ def main() -> None:
     if args.exclude_clutter_voxels:
         work = work[~work["is_static_clutter"]].copy()
         print(f"After excluding static radar clutter voxels: {len(work):,} rows remaining.")
+
+    work = work[
+        (work["horiz_dist_m"] <= 5000.0)
+        & (work["u_m"].between(-100.0, 1000.0))
+        & (~(np.isfinite(work["speed_mps"]) & (work["speed_mps"] > 60.0)))
+    ].copy()
 
     # Deduplicate exact/near-exact repeats (0.01 m, 1 ms) before subsampling
     n_pre_dedup = len(work)
