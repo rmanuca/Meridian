@@ -508,27 +508,49 @@ def load_episode(
     *,
     include_quarantined: bool = False,
     geofence_m: float = 15000.0,
+    swap_lat_lon: bool = False,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, Tuple[float, float, float]]:
     """
     Returns (sensor_df, gt_df, inventory_df, origin_lla).
-    sensor_df contains NEU meters, t_ns, t_rel_s, metadata flags, and speed_mps.
+    sensor_df contains NEU meters, absolute alt_m, t_ns, t_rel_s, metadata flags,
+    and speed_mps. Set swap_lat_lon=True for unlabeled episodes whose sensors
+    all mislabel (lon, lat) as LAT_LNG.
     """
-    def _rescue_mirror_swap(
+    def _rescue_mirror_swap_by_file(
         la: np.ndarray,
         lo: np.ndarray,
+        file_keys: np.ndarray,
         lat0: float,
         lon0: float,
     ) -> Tuple[np.ndarray, np.ndarray, int]:
-        dist_orig = np.hypot(la - lat0, lo - lon0)
-        dist_swap = np.hypot(lo - lat0, la - lon0)
-        swap = (
-            np.isfinite(la) & np.isfinite(lo)
-            & (dist_orig > 1.0) & (dist_swap < 1.0)
-            & (np.abs(lo) <= 90.0) & (np.abs(la) <= 180.0)
-        )
-        if not swap.any():
-            return la, lo, 0
-        return np.where(swap, lo, la), np.where(swap, la, lo), int(swap.sum())
+        la_out = la.copy()
+        lo_out = lo.copy()
+        swap_mask = np.zeros(len(la), dtype=bool)
+        for fk in pd.unique(file_keys):
+            fm = (file_keys == fk) & np.isfinite(la_out) & np.isfinite(lo_out)
+            if not fm.any():
+                continue
+            la_f, lo_f = la_out[fm], lo_out[fm]
+            med_la, med_lo = float(np.nanmedian(la_f)), float(np.nanmedian(lo_f))
+            med_d_orig = math.hypot(med_la - lat0, med_lo - lon0)
+            med_d_swap = math.hypot(med_lo - lat0, med_la - lon0)
+            can_swap = (np.abs(lo_f) <= 90.0) & (np.abs(la_f) <= 180.0)
+            if med_d_orig > 1.0 and med_d_swap < 1.0:
+                # Per-file consensus: swap the whole file so far-field tracks
+                # (1.0–2.7 deg out) are never split from the local detections.
+                s_f = can_swap
+            else:
+                d_orig = np.hypot(la_f - lat0, lo_f - lon0)
+                d_swap = np.hypot(lo_f - lat0, la_f - lon0)
+                s_f = can_swap & (d_orig > 1.0) & (d_swap < 5.0) & (d_swap < 0.25 * d_orig)
+            if s_f.any():
+                idx_f = np.flatnonzero(fm)[s_f]
+                la_new = lo_out[idx_f].copy()
+                lo_new = la_out[idx_f].copy()
+                la_out[idx_f] = la_new
+                lo_out[idx_f] = lo_new
+                swap_mask[idx_f] = True
+        return la_out, lo_out, int(swap_mask.sum())
 
     raw_sensor_frames: List[pd.DataFrame] = []
     inv_rows: List[dict] = []
@@ -559,6 +581,8 @@ def load_episode(
         sz_c = find_col(df.columns, "sz")
         scs_c = find_col(df.columns, "s_coord_sys")
         s_lat, s_lon, s_h = _backfill_sensor_pose(df, sx_c, sy_c, sz_c, scs_c, utm_zone=uz_val)
+        if swap_lat_lon:
+            s_lat, s_lon = s_lon.copy(), s_lat.copy()
         svm = valid_lla_mask(s_lat, s_lon)
         if svm.any():
             tier1_poses.append((float(np.nanmedian(s_lat[svm])), float(np.nanmedian(s_lon[svm])), float(np.nanmedian(s_h[svm]))))
@@ -616,6 +640,8 @@ def load_episode(
             cs_for_resolve = cs_val
 
         lat, lon, h, mode = resolve_xy_to_lat_lon(x_raw, y_raw, z_raw, cs_for_resolve, uz_val)
+        if mode == "LLA" and swap_lat_lon:
+            lat, lon = lon.copy(), lat.copy()
         if mode == "LLA":
             tvm = valid_lla_mask(lat, lon)
             if tvm.any():
@@ -625,14 +651,15 @@ def load_episode(
         has_finite_z = (z_c is not None) and bool(np.isfinite(z_raw).any())
         has_nonzero_el = has_finite_z and bool(np.nanmax(np.abs(z_raw)) > 1e-6)
         if mode == "POLAR_OR_BEARING":
-            r_fin = x_raw[np.isfinite(x_raw)]
+            r_scaled = x_raw * (1000.0 if is_km else 1.0)
+            r_fin = r_scaled[np.isfinite(r_scaled)]
             if r_fin.size > 0 and (np.nanmax(r_fin) <= 1.01 or (r_fin.size >= 5 and np.nanstd(r_fin) < 1e-3)):
                 print(f"[SKIP] {meta['fname']} — placeholder constant range ({float(np.nanmedian(r_fin)):.2f} m).")
                 inv_rows.append({"file": meta["fname"], "team": team, "sensor_id": sid, "modality": modality, "size_bytes": meta["size_bytes"], "rows_raw": rows_raw, "rows_used": 0, "status": "placeholder_const_range"})
                 continue
             is_2d = (not has_finite_z) or ((sid in POLAR_2D_SENSORS) and (not has_nonzero_el))
             az_rad, el_rad = convert_polar_angles_to_rad(y_raw, z_raw, cs_val)
-            x_store = x_raw * (1000.0 if is_km else 1.0)
+            x_store = r_scaled
             y_store = az_rad
             z_store = np.zeros(n_rows) if is_2d else np.nan_to_num(el_rad, nan=0.0)
         else:
@@ -730,19 +757,23 @@ def load_episode(
     arr = np.asarray(origin_pool, dtype=np.float64)
     origin_lla = (float(np.nanmedian(arr[:, 0])), float(np.nanmedian(arr[:, 1])), float(np.nanmedian(arr[:, 2])))
     lat0, lon0, h0 = origin_lla
+    if swap_lat_lon:
+        print(f"[INFO] Explicit --swap-lat-lon applied to sensor poses and LLA target rows (origin={lat0:.6f}, {lon0:.6f}).")
 
     sensor_df = pd.concat(raw_sensor_frames, ignore_index=True) if raw_sensor_frames else pd.DataFrame()
     if len(sensor_df) > 0:
+        file_keys = sensor_df["file"].to_numpy()
         # Rescue mirror-swapped (lat, lon) sensor poses before NEU projection
         s_la_all = sensor_df["s_lat"].to_numpy(dtype=np.float64)
         s_lo_all = sensor_df["s_lon"].to_numpy(dtype=np.float64)
-        s_la_all, s_lo_all, n_pose_swapped = _rescue_mirror_swap(s_la_all, s_lo_all, lat0, lon0)
+        s_la_all, s_lo_all, n_pose_swapped = _rescue_mirror_swap_by_file(s_la_all, s_lo_all, file_keys, lat0, lon0)
         sensor_df["s_lat"] = s_la_all
         sensor_df["s_lon"] = s_lo_all
 
         n_arr = np.full(len(sensor_df), np.nan)
         e_arr = np.full(len(sensor_df), np.nan)
         u_arr = np.full(len(sensor_df), np.nan)
+        alt_arr = np.full(len(sensor_df), np.nan)
         n_tgt_swapped = 0
 
         lla_mask = sensor_df["coord_mode"].to_numpy() == "LLA"
@@ -750,12 +781,13 @@ def load_episode(
             la = sensor_df.loc[lla_mask, "lat_or_x"].to_numpy(dtype=np.float64)
             lo = sensor_df.loc[lla_mask, "lon_or_y"].to_numpy(dtype=np.float64)
             hh = np.nan_to_num(sensor_df.loc[lla_mask, "h_or_z"].to_numpy(dtype=np.float64), nan=h0)
-            la, lo, n_tgt_swapped = _rescue_mirror_swap(la, lo, lat0, lon0)
+            la, lo, n_tgt_swapped = _rescue_mirror_swap_by_file(la, lo, file_keys[lla_mask], lat0, lon0)
             if n_tgt_swapped:
                 sensor_df.loc[lla_mask, "lat_or_x"] = la
                 sensor_df.loc[lla_mask, "lon_or_y"] = lo
             nv, ev, uv = lla_to_neu(la, lo, hh, lat0, lon0, h0)
             n_arr[lla_mask], e_arr[lla_mask], u_arr[lla_mask] = nv, ev, uv
+            alt_arr[lla_mask] = hh
 
         if n_pose_swapped or n_tgt_swapped:
             print(f"[INFO] Mirror-swap repair applied: {n_tgt_swapped:,} target rows, {n_pose_swapped:,} sensor-pose rows.")
@@ -793,10 +825,12 @@ def load_episode(
                 n_arr[idx[k_row]] = sn[k_row] + dn
                 e_arr[idx[k_row]] = se[k_row] + de
                 u_arr[idx[k_row]] = su[k_row] + du
+                alt_arr[idx[k_row]] = s_hh[k_row] + du
 
         sensor_df["n_m"] = n_arr
         sensor_df["e_m"] = e_arr
         sensor_df["u_m"] = u_arr
+        sensor_df["alt_m"] = alt_arr
         sensor_df["horiz_dist_m"] = np.hypot(n_arr, e_arr)
         sensor_df["is_valid_pos"] = (
             np.isfinite(n_arr) & np.isfinite(e_arr) & np.isfinite(u_arr)
@@ -828,6 +862,56 @@ def load_episode(
     inv_df = pd.DataFrame(inv_rows)
     return sensor_df, gt_df, inv_df, origin_lla
 
+
+def collapse_consecutive_frozen(
+    df: pd.DataFrame,
+    *,
+    eps_m: float = 0.05,
+) -> Tuple[pd.DataFrame, int]:
+    """
+    Collapse consecutive held/frozen positions per (sensor_key, object_id) sorted
+    by t_ns, keeping the first row of each stationary run and dropping subsequent
+    rows within eps_m (3D NEU) of the last kept row. Call AFTER
+    tag_static_radar_clutter() so static voxel hit counts stay intact.
+    """
+    n = len(df)
+    if n == 0 or eps_m <= 0:
+        return df.copy(), 0
+
+    order_df = df[["sensor_key", "object_id", "t_ns", "n_m", "e_m", "u_m"]].copy()
+    order_df["_orig_pos"] = np.arange(n, dtype=np.int64)
+    order_df = order_df.sort_values(["sensor_key", "object_id", "t_ns"], kind="mergesort")
+
+    s_keys = order_df["sensor_key"].to_numpy()
+    o_ids = order_df["object_id"].to_numpy()
+    nm = order_df["n_m"].to_numpy(dtype=np.float64)
+    em = order_df["e_m"].to_numpy(dtype=np.float64)
+    um = order_df["u_m"].to_numpy(dtype=np.float64)
+    orig_pos = order_df["_orig_pos"].to_numpy()
+
+    eps2 = eps_m * eps_m
+    keep_pos = np.ones(n, dtype=bool)
+    last_s = None
+    last_o = None
+    last_n = last_e = last_u = 0.0
+    for i in range(n):
+        sk = s_keys[i]
+        oi = o_ids[i]
+        if sk != last_s or oi != last_o:
+            last_s, last_o = sk, oi
+            last_n, last_e, last_u = nm[i], em[i], um[i]
+            continue
+        dn = nm[i] - last_n
+        de = em[i] - last_e
+        du = um[i] - last_u
+        if (dn * dn + de * de + du * du) <= eps2:
+            keep_pos[orig_pos[i]] = False
+        else:
+            last_n, last_e, last_u = nm[i], em[i], um[i]
+
+    n_removed = int((~keep_pos).sum())
+    return df.iloc[np.flatnonzero(keep_pos)].copy(), n_removed
+    
 
 # ---------------------------------------------------------------------------
 # Stage 2-aligned 3D static radar clutter voxel tagging
@@ -1429,13 +1513,20 @@ def main() -> None:
     parser.add_argument("--exclude-clutter-voxels", default=exclude, action="store_true", help="Mask Stage 2 static radar clutter before clustering sweep")
     parser.add_argument("--include-2d", action="store_true", help="Include 2D sensors (POLAR_2D/POS_2D) in 3D/4D embedding")
     parser.add_argument("--include-quarantined", action="store_true", help="Include quarantined LJJX FUSION-NODE rows")
+    parser.add_argument("--swap-lat-lon", action="store_true", help="Explicitly swap (lat, lon) on sensors & LLA targets (for unlabeled mislabeled episodes)")
+    parser.add_argument("--no-domain-gate", action="store_true", help="Disable range/altitude/speed domain gate")
+    parser.add_argument("--max-range-m", type=float, default=5000.0, help="Max horizontal range from origin (m; 0 disables)")
+    parser.add_argument("--min-alt-m", type=float, default=-50.0, help="Min absolute altitude alt_m (m)")
+    parser.add_argument("--max-alt-m", type=float, default=1000.0, help="Max absolute altitude alt_m (m; 0 disables)")
+    parser.add_argument("--max-speed-mps", type=float, default=60.0, help="Max target speed (m/s; 0 disables)")
+    parser.add_argument("--dedup-frozen-eps-m", type=float, default=0.05, help="Collapse consecutive held positions within eps (m; 0 disables)")
     parser.add_argument("--dbscan-eps", type=float, default=120.0)
     parser.add_argument("--dbscan-min-samples", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
     lb: str = "s%di%d_%s" % (args.scenario, args.iteration, "dyn" if args.exclude_clutter_voxels else "raw")
-    out_dir = Path(args.out_dir  or ("eda_%s" % lb))
+    out_dir = Path(args.out_dir or ("eda_%s" % lb))
 
     out_dir.mkdir(parents=True, exist_ok=True)
     title_prefix = f"Scenario {args.scenario} / Iteration {args.iteration}"
@@ -1452,7 +1543,9 @@ def main() -> None:
                 f"{title_prefix} is UNLABELED test data. Avoid tuning model hyperparameters on it."
             )
         sensor_df, gt_df, inv_df, origin_lla = load_episode(
-            ds, ep, include_quarantined=args.include_quarantined
+            ds, ep,
+            include_quarantined=args.include_quarantined,
+            swap_lat_lon=args.swap_lat_lon,
         )
     finally:
         ds.close()
@@ -1460,11 +1553,12 @@ def main() -> None:
     inv_df.to_csv(out_dir / ("sensor_inventory_%s.csv" % lb), index=False)
     print(f"[{title_prefix}] Origin LLA: {origin_lla} | Loaded rows: {len(sensor_df):,} | GT rows: {len(gt_df):,}")
     if len(sensor_df) == 0:
-        raise SystemExit("No valid projected sensor rows loaded; check sensor_inventory.csv and column aliases.")
+        raise SystemExit(f"No valid projected sensor rows loaded; check sensor_inventory_{lb}.csv and column aliases.")
 
+    # Tag static clutter BEFORE domain gating or collapsing frozen runs so voxel hit counts stay intact
     sensor_df["is_static_clutter"] = tag_static_radar_clutter(sensor_df)
     n_clutter = int(sensor_df["is_static_clutter"].sum())
-    print(f"Geofence >15 km rows: {int(sensor_df['is_geofence_outlier'].sum()):,} | Static radar clutter voxel rows: {n_clutter:,} ({100*n_clutter/len(sensor_df):.1f}%)")
+    print(f"Geofence >15 km rows: {int(sensor_df['is_geofence_outlier'].sum()):,} | Static radar clutter voxel rows: {n_clutter:,} ({100*n_clutter/len(sensor_df):.2f}%)")
 
     # Select subset for space-time clustering analysis
     work = sensor_df.copy()
@@ -1476,11 +1570,32 @@ def main() -> None:
         work = work[~work["is_static_clutter"]].copy()
         print(f"After excluding static radar clutter voxels: {len(work):,} rows remaining.")
 
-    work = work[
-        (work["horiz_dist_m"] <= 5000.0)
-        & (work["u_m"].between(-100.0, 1000.0))
-        & (~(np.isfinite(work["speed_mps"]) & (work["speed_mps"] > 60.0)))
-    ].copy()
+    # Domain gate using absolute alt_m (invariant to episode h0)
+    gate_stats = {"dropped_range": 0, "dropped_alt_low": 0, "dropped_alt_high": 0, "dropped_speed": 0, "dropped_any": 0}
+    max_rng = args.max_range_m if (not args.no_domain_gate and args.max_range_m > 0) else None
+    min_alt = args.min_alt_m if (not args.no_domain_gate) else None
+    max_alt = args.max_alt_m if (not args.no_domain_gate and args.max_alt_m > 0) else None
+    max_spd = args.max_speed_mps if (not args.no_domain_gate and args.max_speed_mps > 0) else None
+    if not args.no_domain_gate:
+        n_pre_gate = len(work)
+        work, gate_stats = apply_domain_gate(
+            work,
+            max_range_m=max_rng,
+            min_alt_m=min_alt,
+            max_alt_m=max_alt,
+            max_speed_mps=max_spd,
+        )
+        range_lbl = f"range>{max_rng:g}m" if max_rng is not None else "range:off"
+        alt_hi_lbl = f"alt>{max_alt:g}m" if max_alt is not None else "alt_hi:off"
+        spd_lbl = f"spd>{max_spd:g}m/s" if max_spd is not None else "spd:off"
+        print(
+            f"Domain gate dropped {gate_stats['dropped_any']:,} / {n_pre_gate:,} "
+            f"({range_lbl}: {gate_stats['dropped_range']:,}, "
+            f"alt<{min_alt:g}m: {gate_stats['dropped_alt_low']:,}, "
+            f"{alt_hi_lbl}: {gate_stats['dropped_alt_high']:,}, "
+            f"{spd_lbl}: {gate_stats['dropped_speed']:,}); "
+            f"{len(work):,} rows remaining."
+        )
 
     # Deduplicate exact/near-exact repeats (0.01 m, 1 ms) before subsampling
     n_pre_dedup = len(work)
@@ -1494,6 +1609,16 @@ def main() -> None:
     work = work.loc[~dedup_df.duplicated(keep="first")].copy()
     n_dups_removed = n_pre_dedup - len(work)
     print(f"Deduplicated exact repeats (0.01 m, 1 ms): removed {n_dups_removed:,} ({100*n_dups_removed/max(n_pre_dedup, 1):.1f}%), {len(work):,} unique rows remaining.")
+
+    # Collapse consecutive frozen/held positions per (sensor_key, object_id)
+    n_frozen_removed = 0
+    if args.dedup_frozen_eps_m > 0:
+        n_pre_frz = len(work)
+        work, n_frozen_removed = collapse_consecutive_frozen(work, eps_m=args.dedup_frozen_eps_m)
+        print(f"Collapsed consecutive frozen positions (eps={args.dedup_frozen_eps_m:g} m): removed {n_frozen_removed:,} ({100*n_frozen_removed/max(n_pre_frz, 1):.1f}%), {len(work):,} rows remaining.")
+
+    if len(work) == 0:
+        raise SystemExit("No rows left after filtering; relax domain-gate or frozen-dedup flags.")
 
     if args.max_points > 0 and len(work) > args.max_points:
         rng = np.random.default_rng(args.seed)
@@ -1560,7 +1685,13 @@ def main() -> None:
     summary = {
         "episode": title_prefix,
         "origin_lat": origin_lla[0], "origin_lon": origin_lla[1], "origin_alt_m": origin_lla[2],
+        "swap_lat_lon": bool(args.swap_lat_lon),
+        "domain_gate_enabled": not args.no_domain_gate,
+        "max_range_m": max_rng, "min_alt_m": min_alt, "max_alt_m": max_alt, "max_speed_mps": max_spd,
+        "n_gate_dropped": gate_stats["dropped_any"],
         "n_dups_removed": n_dups_removed,
+        "frozen_eps_m": float(args.dedup_frozen_eps_m),
+        "n_frozen_removed": n_frozen_removed,
         "n_analyzed": len(work), "dims": args.dims, "v_ref_mps": args.v_ref,
         "method": args.method, "k_nn": args.k_nn, "dbscan_eps": args.dbscan_eps,
         "static_clutter_pct": float(100.0 * n_clutter / len(sensor_df)),
