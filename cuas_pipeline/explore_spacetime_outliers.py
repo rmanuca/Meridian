@@ -194,7 +194,7 @@ def resolve_target_xy_cols(
         return None, az_c, el_c, "ANGLE_ONLY"
 
     return None, None, None, None
-    
+
 
 def find_col(columns: Sequence[str], key: str, *, required: bool = False) -> Optional[str]:
     lower_map = {c.lower().strip(): c for c in columns}
@@ -1410,11 +1410,14 @@ def plot_outlier_scores(
 # CLI entrypoint
 # ---------------------------------------------------------------------------
 def main() -> None:
+    scenario: int = 1
+    iteration: int = 1
+    exclude: bool = True
     parser = argparse.ArgumentParser(description="Project Meridian Space-Time Clustering & Outlier EDA")
     parser.add_argument("--input", default="Testing datasets", help="Path to Testing datasets.zip or extracted folder")
-    parser.add_argument("--scenario", type=int, default=1)
-    parser.add_argument("--iteration", type=int, default=1)
-    parser.add_argument("--out-dir", default="eda_s1_raw")
+    parser.add_argument("--scenario", type=int, default=scenario)
+    parser.add_argument("--iteration", type=int, default=iteration)
+    parser.add_argument("--out-dir", type=str, default=None)
     parser.add_argument("--method", choices=["knn", "lof", "iforest"], default="knn")
     parser.add_argument("--k-nn", type=int, default=10)
     parser.add_argument("--v-ref", type=float, default=12.0, help="Space-time scaling factor (m/s)")
@@ -1423,7 +1426,7 @@ def main() -> None:
     parser.add_argument("--max-remove-frac", type=float, default=0.55)
     parser.add_argument("--n-steps", type=int, default=40)
     parser.add_argument("--iterative", action="store_true", help="Iteratively re-score & peel outliers")
-    parser.add_argument("--exclude-clutter-voxels", action="store_true", help="Mask Stage 2 static radar clutter before clustering sweep")
+    parser.add_argument("--exclude-clutter-voxels", default=exclude, action="store_true", help="Mask Stage 2 static radar clutter before clustering sweep")
     parser.add_argument("--include-2d", action="store_true", help="Include 2D sensors (POLAR_2D/POS_2D) in 3D/4D embedding")
     parser.add_argument("--include-quarantined", action="store_true", help="Include quarantined LJJX FUSION-NODE rows")
     parser.add_argument("--dbscan-eps", type=float, default=120.0)
@@ -1431,7 +1434,9 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
-    out_dir = Path(args.out_dir)
+    lb: str = "s%di%d_%s" % (args.scenario, args.iteration, "dyn" if args.exclude_clutter_voxels else "raw")
+    out_dir = Path(args.out_dir  or ("eda_%s" % lb))
+
     out_dir.mkdir(parents=True, exist_ok=True)
     title_prefix = f"Scenario {args.scenario} / Iteration {args.iteration}"
 
@@ -1452,7 +1457,7 @@ def main() -> None:
     finally:
         ds.close()
 
-    inv_df.to_csv(out_dir / "sensor_inventory.csv", index=False)
+    inv_df.to_csv(out_dir / ("sensor_inventory_%s.csv" % lb), index=False)
     print(f"[{title_prefix}] Origin LLA: {origin_lla} | Loaded rows: {len(sensor_df):,} | GT rows: {len(gt_df):,}")
     if len(sensor_df) == 0:
         raise SystemExit("No valid projected sensor rows loaded; check sensor_inventory.csv and column aliases.")
@@ -1550,7 +1555,7 @@ def main() -> None:
 
     # Save tables & plots
     combined = pd.concat([curve_real, curve_csr], ignore_index=True)
-    combined.to_csv(out_dir / "clustering_curve.csv", index=False)
+    combined.to_csv(out_dir / ("clustering_curve_%s.csv" % lb), index=False)
 
     summary = {
         "episode": title_prefix,
@@ -1565,17 +1570,17 @@ def main() -> None:
         "elbow_gt_recall": float(curve_real["gt_inlier_recall"].iloc[elbow_idx]) if elbow_idx is not None else np.nan,
         "elbow_gt_precision": float(curve_real["gt_inlier_precision"].iloc[elbow_idx]) if elbow_idx is not None else np.nan,
     }
-    pd.DataFrame([summary]).to_csv(out_dir / "eda_summary.csv", index=False)
+    pd.DataFrame([summary]).to_csv(out_dir / ("eda_summary_%s.csv" % lb), index=False)
 
     plot_clustering_curve(
         curve_real, curve_csr, elbow_idx,
-        out_dir / "clustering_vs_removed_outliers.png",
+        out_dir / ("clustering_vs_removed_outliers_%s.png" % lb),
         title_prefix,
         dbscan_eps=args.dbscan_eps,
     )
-    plot_spacetime_views(work, is_outlier, gt_df, out_dir / "spacetime_3d_and_projections.png", title_prefix)
-    plot_sensor_timeline_and_outliers(work, is_outlier, out_dir / "sensor_timeline_and_outliers.png", title_prefix)
-    plot_outlier_scores(scores, work, score_thr, args.method, out_dir / "outlier_score_distribution.png", title_prefix)
+    plot_spacetime_views(work, is_outlier, gt_df, out_dir / ("spacetime_3d_and_projections_%s.png" % lb), title_prefix)
+    plot_sensor_timeline_and_outliers(work, is_outlier, out_dir / ("sensor_timeline_and_outliers_%s.png" % lb), title_prefix)
+    plot_outlier_scores(scores, work, score_thr, args.method, out_dir / ("outlier_score_distribution_%s.png" % lb), title_prefix)
 
     print(f"Elbow k* = {elbow_k:,} ({100*elbow_k/len(work):.1f}% removed). Outputs saved to: {out_dir.resolve()}")
 
