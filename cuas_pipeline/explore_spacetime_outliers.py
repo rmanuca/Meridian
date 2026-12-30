@@ -108,9 +108,9 @@ COL_ALIASES: Dict[str, List[str]] = {
         "classification_confidence", "classificationConfidence",
     ],
     "speed": ["speed", "velocity_mag", "ground_speed"],
-    "vx": ["velocity_x", "vx", "location_vx", "vel_x"],
-    "vy": ["velocity_y", "vy", "location_vy", "vel_y"],
-    "vz": ["velocity_z", "vz", "location_vz", "vel_z"],
+    "vx": ["enuVelocity_eastRate", "velocity_x", "vx", "location_vx", "vel_x"],
+    "vy": ["enuVelocity_northRate", "velocity_y", "vy", "location_vy", "vel_y"],
+    "vz": ["enuVelocity_upRate", "velocity_z", "vz", "location_vz", "vel_z"],
     "gt_lat": ["latitude", "lat", "location_y"],
     "gt_lon": ["longitude", "lon", "lng", "location_x"],
     "gt_geo_alt": ["geo_altitude", "altitude_m"],
@@ -513,6 +513,23 @@ def load_episode(
     Returns (sensor_df, gt_df, inventory_df, origin_lla).
     sensor_df contains NEU meters, t_ns, t_rel_s, metadata flags, and speed_mps.
     """
+    def _rescue_mirror_swap(
+        la: np.ndarray,
+        lo: np.ndarray,
+        lat0: float,
+        lon0: float,
+    ) -> Tuple[np.ndarray, np.ndarray, int]:
+        dist_orig = np.hypot(la - lat0, lo - lon0)
+        dist_swap = np.hypot(lo - lat0, la - lon0)
+        swap = (
+            np.isfinite(la) & np.isfinite(lo)
+            & (dist_orig > 1.0) & (dist_swap < 1.0)
+            & (np.abs(lo) <= 90.0) & (np.abs(la) <= 180.0)
+        )
+        if not swap.any():
+            return la, lo, 0
+        return np.where(swap, lo, la), np.where(swap, la, lo), int(swap.sum())
+
     raw_sensor_frames: List[pd.DataFrame] = []
     inv_rows: List[dict] = []
     tier1_poses: List[Tuple[float, float, float]] = []
@@ -609,7 +626,6 @@ def load_episode(
         has_nonzero_el = has_finite_z and bool(np.nanmax(np.abs(z_raw)) > 1e-6)
         if mode == "POLAR_OR_BEARING":
             is_2d = (not has_finite_z) or ((sid in POLAR_2D_SENSORS) and (not has_nonzero_el))
-            # Convert full columns once (fixes row-wise deg/rad bug)
             az_rad, el_rad = convert_polar_angles_to_rad(y_raw, z_raw, cs_val)
             x_store = x_raw * (1000.0 if is_km else 1.0)
             y_store = az_rad
@@ -701,7 +717,9 @@ def load_episode(
             "uav_file": meta["fname"],
         }))
 
-    origin_pool = tier1_poses or tier2_gt or tier3_targets
+    # Prefer GT when available so mislabelled LAT_LNG tags across all sensors
+    # cannot flip the episode origin; fall back to sensor poses then targets.
+    origin_pool = tier2_gt or tier1_poses or tier3_targets
     if not origin_pool:
         raise RuntimeError(f"Could not establish local NEU origin for S{ep.scenario_id}/I{ep.iteration_id}.")
     arr = np.asarray(origin_pool, dtype=np.float64)
@@ -710,37 +728,47 @@ def load_episode(
 
     sensor_df = pd.concat(raw_sensor_frames, ignore_index=True) if raw_sensor_frames else pd.DataFrame()
     if len(sensor_df) > 0:
+        # Rescue mirror-swapped (lat, lon) sensor poses before NEU projection
+        s_la_all = sensor_df["s_lat"].to_numpy(dtype=np.float64)
+        s_lo_all = sensor_df["s_lon"].to_numpy(dtype=np.float64)
+        s_la_all, s_lo_all, n_pose_swapped = _rescue_mirror_swap(s_la_all, s_lo_all, lat0, lon0)
+        sensor_df["s_lat"] = s_la_all
+        sensor_df["s_lon"] = s_lo_all
+
         n_arr = np.full(len(sensor_df), np.nan)
         e_arr = np.full(len(sensor_df), np.nan)
         u_arr = np.full(len(sensor_df), np.nan)
+        n_tgt_swapped = 0
 
         lla_mask = sensor_df["coord_mode"].to_numpy() == "LLA"
         if lla_mask.any():
-            la = sensor_df.loc[lla_mask, "lat_or_x"].to_numpy()
-            lo = sensor_df.loc[lla_mask, "lon_or_y"].to_numpy()
-            hh = np.nan_to_num(sensor_df.loc[lla_mask, "h_or_z"].to_numpy(), nan=h0)
-            dist_orig = np.hypot(la - lat0, lo - lon0)
-            dist_swap = np.hypot(lo - lat0, la - lon0)
-            swap = (dist_orig > 1.0) & (dist_swap < 1.0) & (np.abs(lo) <= 90.0) & (np.abs(la) <= 180.0)
-            if swap.any():
-                la, lo = np.where(swap, lo, la), np.where(swap, la, lo)
+            la = sensor_df.loc[lla_mask, "lat_or_x"].to_numpy(dtype=np.float64)
+            lo = sensor_df.loc[lla_mask, "lon_or_y"].to_numpy(dtype=np.float64)
+            hh = np.nan_to_num(sensor_df.loc[lla_mask, "h_or_z"].to_numpy(dtype=np.float64), nan=h0)
+            la, lo, n_tgt_swapped = _rescue_mirror_swap(la, lo, lat0, lon0)
+            if n_tgt_swapped:
+                sensor_df.loc[lla_mask, "lat_or_x"] = la
+                sensor_df.loc[lla_mask, "lon_or_y"] = lo
             nv, ev, uv = lla_to_neu(la, lo, hh, lat0, lon0, h0)
             n_arr[lla_mask], e_arr[lla_mask], u_arr[lla_mask] = nv, ev, uv
+
+        if n_pose_swapped or n_tgt_swapped:
+            print(f"[INFO] Mirror-swap repair applied: {n_tgt_swapped:,} target rows, {n_pose_swapped:,} sensor-pose rows.")
 
         local_mask = sensor_df["coord_mode"].str.startswith("LOCAL_").to_numpy() | (sensor_df["coord_mode"].to_numpy() == "POLAR_OR_BEARING")
         if local_mask.any():
             idx = np.flatnonzero(local_mask)
-            s_la = sensor_df.loc[idx, "s_lat"].to_numpy()
-            s_lo = sensor_df.loc[idx, "s_lon"].to_numpy()
-            s_hh = np.nan_to_num(sensor_df.loc[idx, "s_h"].to_numpy(), nan=h0)
+            s_la = sensor_df.loc[idx, "s_lat"].to_numpy(dtype=np.float64)
+            s_lo = sensor_df.loc[idx, "s_lon"].to_numpy(dtype=np.float64)
+            s_hh = np.nan_to_num(sensor_df.loc[idx, "s_h"].to_numpy(dtype=np.float64), nan=h0)
             ok_pose = valid_lla_mask(s_la, s_lo)
             sn, se, su = np.zeros(len(idx)), np.zeros(len(idx)), np.zeros(len(idx))
             if ok_pose.any():
                 sn[ok_pose], se[ok_pose], su[ok_pose] = lla_to_neu(s_la[ok_pose], s_lo[ok_pose], s_hh[ok_pose], lat0, lon0, h0)
             cm = sensor_df.loc[idx, "coord_mode"].to_numpy()
-            xr = sensor_df.loc[idx, "x_raw"].to_numpy()
-            yr = sensor_df.loc[idx, "y_raw"].to_numpy()
-            zr = np.nan_to_num(sensor_df.loc[idx, "z_raw"].to_numpy(), nan=0.0)
+            xr = sensor_df.loc[idx, "x_raw"].to_numpy(dtype=np.float64)
+            yr = sensor_df.loc[idx, "y_raw"].to_numpy(dtype=np.float64)
+            zr = np.nan_to_num(sensor_df.loc[idx, "z_raw"].to_numpy(dtype=np.float64), nan=0.0)
             for k_row in range(len(idx)):
                 if not ok_pose[k_row]:
                     continue
@@ -751,7 +779,6 @@ def load_episode(
                 elif cm[k_row] == "LOCAL_NEU":
                     dn, de, du = xr[k_row], yr[k_row], zr[k_row]
                 else:
-                    # POLAR_OR_BEARING: yr/zr are already converted column-wide to radians
                     rng_m = xr[k_row]
                     if not (np.isfinite(rng_m) and rng_m > 0):
                         continue
@@ -876,6 +903,7 @@ def hopkins_statistic(
     max_m: int = 250,
     bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     n_trials: int = 5,
+    tree: Optional[cKDTree] = None,
 ) -> float:
     """Scale-safe Hopkins statistic (H~0.5 random, H->1.0 strongly clustered)."""
     n = len(pts)
@@ -890,14 +918,14 @@ def hopkins_statistic(
     pts_a = pts[:, active]
     lo_a, hi_a = lo[active], hi[active]
     d_eff = pts_a.shape[1]
-    tree = cKDTree(pts_a)
+    kd = tree if (tree is not None and bool(np.all(active))) else cKDTree(pts_a)
     vals = []
     for _ in range(n_trials):
         idx = rng.choice(n, size=m, replace=False)
-        w_dist, _ = tree.query(pts_a[idx], k=2, workers=-1)
+        w_dist, _ = kd.query(pts_a[idx], k=2, workers=-1)
         w = w_dist[:, 1]
         u_pts = rng.uniform(lo_a, hi_a, size=(m, d_eff))
-        u_dist, _ = tree.query(u_pts, k=1, workers=-1)
+        u_dist, _ = kd.query(u_pts, k=1, workers=-1)
         u = u_dist
         # Cancel common scale before raising to d_eff to avoid float overflow
         scale = max(float(np.median(u)), float(np.median(w)), 1e-12)
@@ -912,9 +940,10 @@ def clark_evans_knn(
     pts: np.ndarray,
     *,
     m_nn: int = 5,
-    max_queries: int = 3000,
+    max_queries: Optional[int] = None,
     bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     rng: Optional[np.random.Generator] = None,
+    tree: Optional[cKDTree] = None,
 ) -> float:
     """Generalized d-D m-NN Clark-Evans index (R<1 clustered, R=1 CSR, R>1 dispersed)."""
     n = len(pts)
@@ -931,13 +960,13 @@ def clark_evans_knn(
     v_d = (math.pi ** (d_eff / 2.0)) / gamma(d_eff / 2.0 + 1.0)
     expected = gamma(m_nn + 1.0 / d_eff) / (gamma(m_nn) * (lam * v_d) ** (1.0 / d_eff))
     pts_a = pts[:, active]
-    tree = cKDTree(pts_a)
-    if n > max_queries and rng is not None:
+    kd = tree if (tree is not None and bool(np.all(active))) else cKDTree(pts_a)
+    if max_queries is not None and n > max_queries and rng is not None:
         q_idx = rng.choice(n, size=max_queries, replace=False)
         q_pts = pts_a[q_idx]
     else:
         q_pts = pts_a
-    dists, _ = tree.query(q_pts, k=m_nn + 1, workers=-1)
+    dists, _ = kd.query(q_pts, k=m_nn + 1, workers=-1)
     obs = float(np.mean(dists[:, m_nn]))
     return obs / expected if expected > 0 else np.nan
 
@@ -1000,7 +1029,7 @@ def sweep_clustering_vs_removed(
     max_remove_frac: float = 0.60,
     n_steps: int = 40,
     iterative: bool = False,
-    dbscan_eps: float = 60.0,
+    dbscan_eps: float = 120.0,
     dbscan_min_samples: int = 8,
     max_dbscan_pts: int = 3500,
     gt_matched: Optional[np.ndarray] = None,
@@ -1009,23 +1038,22 @@ def sweep_clustering_vs_removed(
 ) -> Tuple[pd.DataFrame, np.ndarray]:
     """
     Evaluate clustering metrics on the remaining points after removing k outliers.
-    Returns (curve_df, initial_outlier_scores).
+    Uses full deterministic cKDTree queries and a fixed permutation for DBSCAN
+    subsampling to avoid Monte Carlo jitter across k.
     """
-    rng = np.random.default_rng(seed)
     n = len(pts)
     k_max = int(min(n - max(50, k_nn + 10), math.floor(max_remove_frac * n)))
     if k_max <= 0:
         raise ValueError(f"Too few points ({n}) for outlier sweep.")
 
-    # Dense grid near small k + uniform coverage up to k_max
     low_k = np.linspace(0, max(10, int(0.15 * k_max)), num=n_steps // 2, dtype=int)
     high_k = np.linspace(0, k_max, num=n_steps, dtype=int)
     k_grid = np.unique(np.concatenate([low_k, high_k]))
 
     fixed_bounds = (pts.min(axis=0), pts.max(axis=0))
     init_scores = compute_outlier_scores(pts, method=method, k_nn=k_nn, seed=seed)
+    db_perm = np.random.default_rng(seed).permutation(n)
 
-    # Order indices descending by outlier score (single-pass or iterative batch peeling)
     if not iterative:
         order = np.argsort(-init_scores, kind="mergesort")
         removal_prefix = lambda k: order[:k]
@@ -1057,23 +1085,26 @@ def sweep_clustering_vs_removed(
         rem = pts[keep_mask]
         n_rem = len(rem)
 
-        # Median & mean k-NN distance inside remaining data
+        # Build cKDTree once and query ALL remaining points (zero resampling jitter)
         tree = cKDTree(rem)
-        q_idx = rng.choice(n_rem, size=min(n_rem, 3000), replace=False)
-        d_knn, _ = tree.query(rem[q_idx], k=min(k_nn + 1, n_rem), workers=-1)
+        d_knn, _ = tree.query(rem, k=min(k_nn + 1, n_rem), workers=-1)
         mean_per_pt = np.mean(d_knn[:, 1:], axis=1)
         med_knn = float(np.median(mean_per_pt))
         mean_knn = float(np.mean(mean_per_pt))
         if base_med_knn is None:
             base_med_knn = max(med_knn, 1e-9)
 
-        # Scale-free & CSR-normalized metrics
-        h_rem = hopkins_statistic(rem, rng, bounds=None, n_trials=5)
-        h_fix = hopkins_statistic(rem, rng, bounds=fixed_bounds, n_trials=5)
-        ce_5 = clark_evans_knn(rem, m_nn=5, rng=rng)
+        # Reuse tree and reset RNG seed per k for stable curves
+        h_rem = hopkins_statistic(rem, np.random.default_rng(seed), bounds=None, n_trials=5, tree=tree)
+        h_fix = hopkins_statistic(rem, np.random.default_rng(seed), bounds=fixed_bounds, n_trials=5, tree=tree)
+        ce_5 = clark_evans_knn(rem, m_nn=5, max_queries=None, tree=tree)
 
-        # DBSCAN clustered fraction & noise-excluded Silhouette
-        sub = rem if n_rem <= max_dbscan_pts else rem[rng.choice(n_rem, size=max_dbscan_pts, replace=False)]
+        # Stable fixed-permutation subsample for DBSCAN & Silhouette
+        if n_rem <= max_dbscan_pts:
+            sub = rem
+        else:
+            db_idx = db_perm[keep_mask[db_perm]][:max_dbscan_pts]
+            sub = pts[db_idx]
         lbls = DBSCAN(eps=dbscan_eps, min_samples=dbscan_min_samples, n_jobs=-1).fit_predict(sub)
         non_noise = lbls >= 0
         clustered_frac = float(np.mean(non_noise))
@@ -1086,8 +1117,11 @@ def sweep_clustering_vs_removed(
                 sil = np.nan
 
         gt_recall = np.nan
-        if gt_matched is not None and gt_matched.sum() > 0:
-            gt_recall = float(gt_matched[keep_mask].sum() / gt_matched.sum())
+        gt_precision = np.nan
+        if gt_matched is not None:
+            gt_precision = float(gt_matched[keep_mask].mean()) if n_rem > 0 else np.nan
+            if gt_matched.sum() > 0:
+                gt_recall = float(gt_matched[keep_mask].sum() / gt_matched.sum())
 
         rows.append({
             "series": label,
@@ -1105,6 +1139,7 @@ def sweep_clustering_vs_removed(
             "dbscan_n_clusters": int(len(uniq_c)),
             "dbscan_silhouette": sil,
             "gt_inlier_recall": gt_recall,
+            "gt_inlier_precision": gt_precision,
             "score_threshold": float(init_scores[order[k - 1]]) if (k > 0 and not iterative) else np.nan,
         })
 
@@ -1120,6 +1155,8 @@ def plot_clustering_curve(
     elbow_idx: Optional[int],
     out_path: Path,
     title_prefix: str,
+    *,
+    dbscan_eps: Optional[float] = None,
 ) -> None:
     n_total = int(curve_real["n_remaining"].iloc[0])
     fig, axes = plt.subplots(2, 2, figsize=(13.5, 9.5), constrained_layout=True)
@@ -1141,8 +1178,8 @@ def plot_clustering_curve(
     ax.plot(k_r, curve_real["median_knn_norm"], "-o", ms=3, lw=2, color="#1f77b4", label="Sensor data (norm. to k=0)")
     ax.plot(k_c, curve_csr["median_knn_norm"], "--", lw=1.6, color="#7f7f7f", label="Uniform CSR null (norm.)")
     if elbow_k is not None:
-        ax.axvline(elbow_k, color="#d62728", ls=":", lw=1.8, label=f"Elbow k* = {elbow_k} ({100*elbow_k/n_total:.1f}%)")
-    ax.set_title("A. Remaining Dispersion (Median k-NN Distance, ↓ = tighter)")
+        ax.axvline(elbow_k, color="#d62728", ls=":", lw=1.8, label=f"Elbow k* = {elbow_k:,} ({100*elbow_k/n_total:.1f}%)")
+    ax.set_title("A. Remaining Dispersion (Median k-NN Distance, lower = tighter)")
     ax.set_xlabel("Removed outliers (k)")
     ax.set_ylabel("Median k-NN distance / baseline(k=0)")
     ax.grid(alpha=0.3)
@@ -1153,12 +1190,12 @@ def plot_clustering_curve(
     ax = axes[0, 1]
     ax.plot(k_r, curve_real["hopkins_rem_box"], "-o", ms=3, lw=2, color="#2ca02c", label="Hopkins H(k) — remaining bbox")
     ax.plot(k_r, curve_real["hopkins_fixed_box"], "-", lw=1.8, color="#17becf", label="Hopkins H(k) — fixed k=0 bbox")
-    ax.plot(k_c, curve_csr["hopkins_rem_box"], "--", lw=1.5, color="#7f7f7f", label="Uniform CSR null (~0.5)")
+    ax.plot(k_c, curve_csr["hopkins_rem_box"], "--", lw=1.5, color="#7f7f7f", label="CSR hypercube peel artifact (H climbs)")
     ax.axhline(0.5, color="#555555", ls="-.", lw=1.0, alpha=0.6)
     if elbow_k is not None:
         ax.axvline(elbow_k, color="#d62728", ls=":", lw=1.8)
     ax.set_ylim(0.35, 1.03)
-    ax.set_title("B. Cluster Tendency (Hopkins H, ↑ = more clustered)")
+    ax.set_title("B. Cluster Tendency (Hopkins H, peeling inflates CSR bbox)")
     ax.set_xlabel("Removed outliers (k)")
     ax.set_ylabel("Hopkins statistic H(k)")
     ax.grid(alpha=0.3)
@@ -1167,31 +1204,35 @@ def plot_clustering_curve(
 
     # Panel C: Clark-Evans 5-NN Index
     ax = axes[1, 0]
-    ax.plot(k_r, curve_real["clark_evans_5nn"], "-o", ms=3, lw=2, color="#9467bd", label="Clark–Evans R₅(k) — Sensor data")
-    ax.plot(k_c, curve_csr["clark_evans_5nn"], "--", lw=1.5, color="#7f7f7f", label="Uniform CSR null (~1.0)")
+    ax.plot(k_r, curve_real["clark_evans_5nn"], "-o", ms=3, lw=2, color="#9467bd", label=r"Clark–Evans $R_5(k)$ — Sensor data")
+    ax.plot(k_c, curve_csr["clark_evans_5nn"], "--", lw=1.5, color="#7f7f7f", label="Uniform CSR null (~1.0 -> corner drift)")
     ax.axhline(1.0, color="#555555", ls="-.", lw=1.0, alpha=0.6)
     if elbow_k is not None:
         ax.axvline(elbow_k, color="#d62728", ls=":", lw=1.8)
-    ax.set_title("C. CSR-Normalized Spacing (Clark–Evans R₅, ↓ < 1 = clustered)")
+    ax.set_title(r"C. CSR-Normalized Spacing (Clark–Evans $R_5$, < 1 = clustered)")
     ax.set_xlabel("Removed outliers (k)")
-    ax.set_ylabel("R₅ = observed / E_CSR[r₅]")
+    ax.set_ylabel(r"$R_5$ = observed / $E_{CSR}[r_5]$")
     ax.grid(alpha=0.3)
     ax.legend(fontsize=8.5)
     add_top_pct_axis(ax)
 
-    # Panel D: DBSCAN Clustered Fraction + Silhouette + GT Recall
+    # Panel D: DBSCAN Clustered Fraction + Silhouette + GT Recall & Purity
     ax = axes[1, 1]
-    l1, = ax.plot(k_r, curve_real["dbscan_clustered_frac"], "-o", ms=3, lw=2, color="#ff7f0e", label="DBSCAN clustered frac (↑)")
+    eps_tag = f" (eps={dbscan_eps:g} m)" if dbscan_eps is not None else ""
+    l1, = ax.plot(k_r, curve_real["dbscan_clustered_frac"], "-o", ms=3, lw=2, color="#ff7f0e", label=f"DBSCAN{eps_tag} clustered frac")
     lines = [l1]
     if curve_real["gt_inlier_recall"].notna().any():
-        l2, = ax.plot(k_r, curve_real["gt_inlier_recall"], "-s", ms=2.5, lw=1.8, color="#1f77b4", label="GT UAV detection recall (↑)")
+        l2, = ax.plot(k_r, curve_real["gt_inlier_recall"], "-s", ms=2.5, lw=1.8, color="#1f77b4", label="GT UAV recall")
         lines.append(l2)
+    if "gt_inlier_precision" in curve_real.columns and curve_real["gt_inlier_precision"].notna().any():
+        lp, = ax.plot(k_r, curve_real["gt_inlier_precision"], "-^", ms=2.5, lw=1.8, color="#2ca02c", label="GT UAV purity (precision)")
+        lines.append(lp)
     if elbow_k is not None:
         ax.axvline(elbow_k, color="#d62728", ls=":", lw=1.8)
     ax.set_ylim(-0.02, 1.05)
-    ax.set_title("D. DBSCAN Inlier Fraction, Silhouette & GT Recall")
+    ax.set_title("D. DBSCAN Inlier Fraction, Silhouette & GT Recall / Purity")
     ax.set_xlabel("Removed outliers (k)")
-    ax.set_ylabel("Fraction / Recall")
+    ax.set_ylabel("Fraction / Recall / Purity")
     ax.grid(alpha=0.3)
     ax2 = ax.twinx()
     l3, = ax2.plot(k_r, curve_real["dbscan_silhouette"], "--", lw=1.6, color="#8c564b", label="Silhouette (non-noise)")
@@ -1380,7 +1421,7 @@ def main() -> None:
     parser.add_argument("--exclude-clutter-voxels", action="store_true", help="Mask Stage 2 static radar clutter before clustering sweep")
     parser.add_argument("--include-2d", action="store_true", help="Include 2D sensors (POLAR_2D/POS_2D) in 3D/4D embedding")
     parser.add_argument("--include-quarantined", action="store_true", help="Include quarantined LJJX FUSION-NODE rows")
-    parser.add_argument("--dbscan-eps", type=float, default=60.0)
+    parser.add_argument("--dbscan-eps", type=float, default=120.0)
     parser.add_argument("--dbscan-min-samples", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -1425,6 +1466,19 @@ def main() -> None:
         work = work[~work["is_static_clutter"]].copy()
         print(f"After excluding static radar clutter voxels: {len(work):,} rows remaining.")
 
+    # Deduplicate exact/near-exact repeats (0.01 m, 1 ms) before subsampling
+    n_pre_dedup = len(work)
+    dedup_df = pd.DataFrame({
+        "sensor_key": work["sensor_key"].to_numpy(),
+        "n_r": np.round(work["n_m"].to_numpy(), 2),
+        "e_r": np.round(work["e_m"].to_numpy(), 2),
+        "u_r": np.round(work["u_m"].to_numpy(), 2),
+        "t_r": np.round(work["t_rel_s"].to_numpy(), 3),
+    }, index=work.index)
+    work = work.loc[~dedup_df.duplicated(keep="first")].copy()
+    n_dups_removed = n_pre_dedup - len(work)
+    print(f"Deduplicated exact repeats (0.01 m, 1 ms): removed {n_dups_removed:,} ({100*n_dups_removed/max(n_pre_dedup, 1):.1f}%), {len(work):,} unique rows remaining.")
+
     if args.max_points > 0 and len(work) > args.max_points:
         rng = np.random.default_rng(args.seed)
         keep_idx = np.sort(rng.choice(len(work), size=args.max_points, replace=False))
@@ -1446,13 +1500,12 @@ def main() -> None:
             args.v_ref * work["t_rel_s"].to_numpy(),
         ])
 
-    # Report exact/near-exact duplicate rate (impacts 0-distance clusters!)
     uniq_cnt = len(np.unique(np.round(pts, 2), axis=0))
-    print(f"Unique points (0.01 m/scaled-s grid): {uniq_cnt:,} / {len(pts):,} ({100*(1 - uniq_cnt/len(pts)):.1f}% exact/near duplicates)")
+    print(f"Unique embedding points (0.01 m/scaled-s grid): {uniq_cnt:,} / {len(pts):,} ({100*(1 - uniq_cnt/len(pts)):.1f}% cross-sensor/scaled repeats)")
 
     gt_matched = compute_gt_match_mask(work, gt_df) if len(gt_df) > 0 else None
     if gt_matched is not None:
-        print(f"GT-matched detections (+/-0.55 s, 50 m): {int(gt_matched.sum()):,} / {len(work):,}")
+        print(f"GT-matched detections (+/-0.55 s, 50 m): {int(gt_matched.sum()):,} / {len(work):,} (purity={100*gt_matched.mean():.2f}%)")
 
     # Sweep real data & matched CSR null
     curve_real, scores = sweep_clustering_vs_removed(
@@ -1491,17 +1544,24 @@ def main() -> None:
     summary = {
         "episode": title_prefix,
         "origin_lat": origin_lla[0], "origin_lon": origin_lla[1], "origin_alt_m": origin_lla[2],
+        "n_dups_removed": n_dups_removed,
         "n_analyzed": len(work), "dims": args.dims, "v_ref_mps": args.v_ref,
-        "method": args.method, "k_nn": args.k_nn,
+        "method": args.method, "k_nn": args.k_nn, "dbscan_eps": args.dbscan_eps,
         "static_clutter_pct": float(100.0 * n_clutter / len(sensor_df)),
         "elbow_k": elbow_k, "elbow_pct_removed": float(100.0 * elbow_k / len(work)),
         "elbow_hopkins_rem": float(curve_real["hopkins_rem_box"].iloc[elbow_idx]) if elbow_idx is not None else np.nan,
         "elbow_clark_evans_5": float(curve_real["clark_evans_5nn"].iloc[elbow_idx]) if elbow_idx is not None else np.nan,
         "elbow_gt_recall": float(curve_real["gt_inlier_recall"].iloc[elbow_idx]) if elbow_idx is not None else np.nan,
+        "elbow_gt_precision": float(curve_real["gt_inlier_precision"].iloc[elbow_idx]) if elbow_idx is not None else np.nan,
     }
     pd.DataFrame([summary]).to_csv(out_dir / "eda_summary.csv", index=False)
 
-    plot_clustering_curve(curve_real, curve_csr, elbow_idx, out_dir / "clustering_vs_removed_outliers.png", title_prefix)
+    plot_clustering_curve(
+        curve_real, curve_csr, elbow_idx,
+        out_dir / "clustering_vs_removed_outliers.png",
+        title_prefix,
+        dbscan_eps=args.dbscan_eps,
+    )
     plot_spacetime_views(work, is_outlier, gt_df, out_dir / "spacetime_3d_and_projections.png", title_prefix)
     plot_sensor_timeline_and_outliers(work, is_outlier, out_dir / "sensor_timeline_and_outliers.png", title_prefix)
     plot_outlier_scores(scores, work, score_thr, args.method, out_dir / "outlier_score_distribution.png", title_prefix)
