@@ -84,15 +84,18 @@ SPHERICAL_3D_SENSORS = {"NJQL", "FGIX"}
 
 # Alias lists for columns not quoted verbatim in the v3.1 markdown specs.
 # Confirmed spec headers appear first where applicable.
+_DEG_RE = re.compile(r"(?:^|[^A-Z])DEG(?:REE)?S?(?:[^A-Z]|$)")
+_RAD_RE = re.compile(r"(?:^|[^A-Z])RAD(?:IAN)?S?(?:[^A-Z]|$)")
+_KM_RE = re.compile(r"(?:^|[^A-Z])(?:KM|KILOMET(?:ER|RE)S?)(?:[^A-Z]|$)")
+
 COL_ALIASES: Dict[str, List[str]] = {
     "timestamp": [
         "timestamp", "reportTimestamp", "detectionTimestamp", "time",
         "datetime", "utc_time", "unix_timestamp", "ts",
     ],
-    "x": ["location_x", "x", "longitude", "lon", "lng", "range", "azimuth"],
-    "y": ["location_y", "y", "latitude", "lat", "azimuth", "bearing"],
-    "z": ["location_z", "z", "altitude_m", "geo_altitude", "altitude", "elevation"],
+    "message_type": ["messageType", "message_type"],
     "coord_sys": ["location_coordinateSystem", "coordinateSystem"],
+    "rb_coord_sys": ["rangeBearing_coordinateSystem", "range_bearing_coordinateSystem"],
     "sx": ["sensor_location_x", "sensor_lon", "sensor_lng"],
     "sy": ["sensor_location_y", "sensor_lat"],
     "sz": ["sensor_location_z", "sensor_alt"],
@@ -100,7 +103,10 @@ COL_ALIASES: Dict[str, List[str]] = {
     "utm_zone": ["utmZone"],
     "object_id": ["objectId", "trackId", "track_id"],
     "report_id": ["reportId"],
-    "confidence": ["confidence", "detectionConfidence", "classificationConfidence"],
+    "confidence": [
+        "confidence", "detectionConfidence",
+        "classification_confidence", "classificationConfidence",
+    ],
     "speed": ["speed", "velocity_mag", "ground_speed"],
     "vx": ["velocity_x", "vx", "location_vx", "vel_x"],
     "vy": ["velocity_y", "vy", "location_vy", "vel_y"],
@@ -109,11 +115,86 @@ COL_ALIASES: Dict[str, List[str]] = {
     "gt_lon": ["longitude", "lon", "lng", "location_x"],
     "gt_geo_alt": ["geo_altitude", "altitude_m"],
     "gt_alt": ["altitude", "baro_altitude"],
-    "range": ["range", "slant_range", "distance"],
-    "azimuth": ["azimuth", "bearing", "az"],
-    "elevation": ["elevation", "el"],
 }
 
+
+def resolve_target_xy_cols(
+    columns: Sequence[str],
+) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+    """
+    Return (x_col, y_col, z_col, hint) where hint is one of:
+      'GENERIC'          -> location_x / location_y [ / location_z ]
+      'EXPLICIT_LLA'     -> lon / lat [ / z ]
+      'POLAR_OR_BEARING' -> range / azimuth [ / elevation ]
+      'ANGLE_ONLY'       -> azimuth [ / elevation ] with no range
+      None               -> no usable target columns found
+    """
+    norm_map = {c.lower().strip(): c for c in columns}
+
+    def pick(cands: Sequence[str]) -> Optional[str]:
+        for c in cands:
+            if c.lower() in norm_map:
+                return norm_map[c.lower()]
+        return None
+
+    xc = pick([
+        "location_x", "location.x", "locationx", "location_x_m", "x_m",
+        "pos_x", "position_x", "target_x", "target_location_x",
+        "detection_location_x", "easting", "x",
+    ])
+    yc = pick([
+        "location_y", "location.y", "locationy", "location_y_m", "y_m",
+        "pos_y", "position_y", "target_y", "target_location_y",
+        "detection_location_y", "northing", "y",
+    ])
+    zc = pick([
+        "location_z", "location.z", "locationz", "location_z_m", "z_m",
+        "pos_z", "position_z", "target_z", "target_location_z",
+        "detection_location_z", "altitude_m", "geo_altitude", "altitude", "z",
+    ])
+    if xc and yc:
+        return xc, yc, zc, "GENERIC"
+
+    lon_c = pick([
+        "location_longitude", "location_lon", "location_lng",
+        "location.longitude", "location.lon", "location.lng",
+        "target_lon", "target_lng", "target_longitude",
+        "longitude_deg", "lon_deg", "longitude", "lon", "lng",
+    ])
+    lat_c = pick([
+        "location_latitude", "location_lat",
+        "location.latitude", "location.lat",
+        "target_lat", "target_latitude",
+        "latitude_deg", "lat_deg", "latitude", "lat",
+    ])
+    if lon_c and lat_c:
+        return lon_c, lat_c, zc, "EXPLICIT_LLA"
+
+    rng_c = pick([
+        "rangebearing_range", "range_bearing_range",
+        "rangebearing.range", "range_bearing.range", "rangebearing_r",
+        "location_range", "range_m", "slant_range", "slantrange",
+        "detection_range", "distance", "range",
+    ])
+    az_c = pick([
+        "rangebearing_azimuth", "range_bearing_azimuth",
+        "rangebearing.azimuth", "range_bearing.azimuth",
+        "location_azimuth", "azimuth_deg", "azimuth_rad", "azimuthangle",
+        "location_bearing", "bearing_deg", "bearing", "azimuth", "az",
+    ])
+    el_c = pick([
+        "rangebearing_elevation", "range_bearing_elevation",
+        "rangebearing.elevation", "range_bearing.elevation",
+        "location_elevation", "elevation_deg", "elevation_rad",
+        "elevationangle", "elevation", "el",
+    ])
+    if rng_c and az_c:
+        return rng_c, az_c, el_c, "POLAR_OR_BEARING"
+    if az_c:
+        return None, az_c, el_c, "ANGLE_ONLY"
+
+    return None, None, None, None
+    
 
 def find_col(columns: Sequence[str], key: str, *, required: bool = False) -> Optional[str]:
     lower_map = {c.lower().strip(): c for c in columns}
@@ -138,11 +219,12 @@ def strip_float_zero_suffix(series: pd.Series) -> pd.Series:
 
 def parse_timestamps_to_ns(series: pd.Series) -> np.ndarray:
     """Convert ISO-8601 strings or Unix s/ms/us/ns numbers into int64 epoch ns."""
+    na_val = np.iinfo(np.int64).min
     if pd.api.types.is_numeric_dtype(series):
         vals = pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float64)
         finite = vals[np.isfinite(vals)]
         if finite.size == 0:
-            return np.full(len(vals), np.iinfo(np.int64).min, dtype=np.int64)
+            return np.full(len(vals), na_val, dtype=np.int64)
         med = float(np.median(np.abs(finite)))
         if med >= 1e17:
             scale = 1.0
@@ -152,12 +234,16 @@ def parse_timestamps_to_ns(series: pd.Series) -> np.ndarray:
             scale = 1e6
         else:
             scale = 1e9
-        out = np.full(len(vals), np.iinfo(np.int64).min, dtype=np.int64)
+        out = np.full(len(vals), na_val, dtype=np.int64)
         mask = np.isfinite(vals)
         out[mask] = (vals[mask] * scale).astype(np.int64)
         return out
     dt = pd.to_datetime(series, utc=True, errors="coerce")
-    return dt.astype("int64").to_numpy()
+    if hasattr(dt.dt, "as_unit"):
+        dt = dt.dt.as_unit("ns")
+    out = dt.astype("int64").to_numpy(copy=True)
+    out[dt.isna().to_numpy()] = na_val
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -233,6 +319,28 @@ def valid_lla_mask(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
     )
 
 
+def convert_polar_angles_to_rad(
+    az: np.ndarray,
+    el: np.ndarray,
+    coord_sys: str,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Convert full-column azimuth and elevation arrays to radians."""
+    cs = (coord_sys or "").upper()
+    if _DEG_RE.search(cs):
+        return np.radians(az), np.radians(el)
+    if _RAD_RE.search(cs):
+        return az.copy(), el.copy()
+    az_fin = az[np.isfinite(az)]
+    el_fin = el[np.isfinite(el)]
+    az_is_deg = az_fin.size > 0 and (
+        np.max(np.abs(az_fin)) > (2.0 * math.pi + 0.05) or np.min(az_fin) < -math.pi
+    )
+    el_is_deg = el_fin.size > 0 and (np.max(np.abs(el_fin)) > (math.pi / 2.0 + 0.05))
+    if az_is_deg or el_is_deg:
+        return np.radians(az), np.radians(el)
+    return az.copy(), el.copy()
+
+
 def resolve_xy_to_lat_lon(
     x: np.ndarray,
     y: np.ndarray,
@@ -242,6 +350,8 @@ def resolve_xy_to_lat_lon(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, str]:
     """Map raw x, y, z into WGS 84 (lat_deg, lon_deg, h_m) and return mode tag."""
     cs = (coord_sys or "").upper().strip()
+    if any(tok in cs for tok in ("RANGE", "AZIMUTH", "BEARING", "POLAR", "SPHERICAL")):
+        return x, y, z, "POLAR_OR_BEARING"
     if "ECEF" in cs:
         lat, lon, h = ecef_to_lla(x, y, z)
         return lat, lon, h, "LLA"
@@ -257,18 +367,15 @@ def resolve_xy_to_lat_lon(
         tr = Transformer.from_crs(f"EPSG:{epsg}", "EPSG:4326", always_xy=True)
         lon, lat = tr.transform(x, y)
         return np.asarray(lat), np.asarray(lon), z, "LLA"
-    if any(tok in cs for tok in ("ENU", "NED", "NEU")) and "LAT" not in cs and "LNG" not in cs:
+    if any(tok in cs for tok in ("ENU", "NED", "NEU")) and "LAT" not in cs and "LNG" not in cs and "LON" not in cs:
         return x, y, z, f"LOCAL_{cs}"
     if "LAT_LNG" in cs or "LAT_LON" in cs:
         lat, lon = x.copy(), y.copy()
     elif "LNG_LAT" in cs or "LON_LAT" in cs:
         lon, lat = x.copy(), y.copy()
-    elif any(tok in cs for tok in ("RANGE", "AZIMUTH", "BEARING", "POLAR", "SPHERICAL")):
-        return x, y, z, "POLAR_OR_BEARING"
     else:
-        # Heuristic fallback when coord_sys tag is absent
         lon, lat = x.copy(), y.copy()
-    if "RAD" in cs:
+    if _RAD_RE.search(cs):
         lat, lon = np.degrees(lat), np.degrees(lon)
     return lat, lon, z, "LLA"
 
@@ -317,15 +424,30 @@ class DataSource:
         return out
 
     def read_csv(self, entry_name: str) -> pd.DataFrame:
+        def _parse(buf) -> pd.DataFrame:
+            try:
+                df = pd.read_csv(buf, encoding="utf-8-sig", low_memory=False)
+            except pd.errors.EmptyDataError:
+                return pd.DataFrame()
+            if len(df.columns) == 1:
+                hdr = str(df.columns[0])
+                for sep in (";", "\t"):
+                    if sep in hdr:
+                        if isinstance(buf, io.BytesIO):
+                            buf.seek(0)
+                        df = pd.read_csv(buf, encoding="utf-8-sig", sep=sep, low_memory=False)
+                        break
+            return df
+
         if self.is_zip and self._zf is not None:
             raw = self._zf.read(entry_name)
             if len(raw) < 10:
                 return pd.DataFrame()
-            return pd.read_csv(io.BytesIO(raw), encoding="utf-8-sig", low_memory=False)
+            return _parse(io.BytesIO(raw))
         fp = self.path / entry_name
         if fp.stat().st_size < 10:
             return pd.DataFrame()
-        return pd.read_csv(fp, encoding="utf-8-sig", low_memory=False)
+        return _parse(fp)
 
 
 def discover_episodes(ds: DataSource) -> Dict[Tuple[int, int], EpisodeEntry]:
@@ -355,7 +477,14 @@ def discover_episodes(ds: DataSource) -> Dict[Tuple[int, int], EpisodeEntry]:
 # ---------------------------------------------------------------------------
 # Episode ingestion into unified NEU + time DataFrame
 # ---------------------------------------------------------------------------
-def _backfill_sensor_pose(df: pd.DataFrame, sx_c: Optional[str], sy_c: Optional[str], sz_c: Optional[str], scs_c: Optional[str]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _backfill_sensor_pose(
+    df: pd.DataFrame,
+    sx_c: Optional[str],
+    sy_c: Optional[str],
+    sz_c: Optional[str],
+    scs_c: Optional[str],
+    utm_zone: Optional[str] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     n = len(df)
     if not (sx_c and sy_c):
         return np.full(n, np.nan), np.full(n, np.nan), np.full(n, np.nan)
@@ -363,10 +492,9 @@ def _backfill_sensor_pose(df: pd.DataFrame, sx_c: Optional[str], sy_c: Optional[
     sy = pd.to_numeric(df[sy_c], errors="coerce").to_numpy(dtype=np.float64)
     sz = pd.to_numeric(df[sz_c], errors="coerce").to_numpy(dtype=np.float64) if sz_c else np.zeros(n)
     scs = str(df[scs_c].dropna().iloc[0]) if (scs_c and df[scs_c].notna().any()) else ""
-    s_lat, s_lon, s_h, _ = resolve_xy_to_lat_lon(sx, sy, np.nan_to_num(sz, nan=0.0), scs, None)
+    s_lat, s_lon, s_h, _ = resolve_xy_to_lat_lon(sx, sy, np.nan_to_num(sz, nan=0.0), scs, utm_zone)
     vm = valid_lla_mask(s_lat, s_lon)
     if vm.any():
-        # Static sensor pose backfill across intermittent missing rows
         s_lat = np.where(vm, s_lat, np.nanmedian(s_lat[vm]))
         s_lon = np.where(vm, s_lon, np.nanmedian(s_lon[vm]))
         h_med = float(np.nanmedian(s_h[vm])) if np.isfinite(s_h[vm]).any() else 0.0
@@ -406,47 +534,91 @@ def load_episode(
             inv_rows.append({"file": meta["fname"], "team": team, "sensor_id": sid, "modality": modality, "size_bytes": meta["size_bytes"], "rows_raw": 0, "rows_used": 0, "status": "empty"})
             continue
 
-        ts_c = find_col(df.columns, "timestamp", required=True)
-        t_ns = parse_timestamps_to_ns(df[ts_c])
-
+        # Capture static sensor pose before any messageType/column skips
+        uz_c = find_col(df.columns, "utm_zone")
+        uz_val = str(df[uz_c].dropna().iloc[0]) if (uz_c and df[uz_c].notna().any()) else None
         sx_c = find_col(df.columns, "sx")
         sy_c = find_col(df.columns, "sy")
         sz_c = find_col(df.columns, "sz")
         scs_c = find_col(df.columns, "s_coord_sys")
-        s_lat, s_lon, s_h = _backfill_sensor_pose(df, sx_c, sy_c, sz_c, scs_c)
+        s_lat, s_lon, s_h = _backfill_sensor_pose(df, sx_c, sy_c, sz_c, scs_c, utm_zone=uz_val)
         svm = valid_lla_mask(s_lat, s_lon)
         if svm.any():
             tier1_poses.append((float(np.nanmedian(s_lat[svm])), float(np.nanmedian(s_lon[svm])), float(np.nanmedian(s_h[svm]))))
 
-        is_bearing = sid in BEARING_ONLY_SENSORS
-        if is_bearing:
+        # Keep only detection rows if messageType mixes statuses/registrations
+        mt_c = find_col(df.columns, "message_type")
+        if mt_c:
+            det_mask = df[mt_c].astype(str).str.contains("detect", case=False, na=False)
+            if det_mask.any() and not det_mask.all():
+                pos_idx = np.flatnonzero(det_mask.to_numpy())
+                df = df.iloc[pos_idx].reset_index(drop=True)
+                s_lat, s_lon, s_h = s_lat[pos_idx], s_lon[pos_idx], s_h[pos_idx]
+        n_rows = len(df)
+        if n_rows == 0:
+            inv_rows.append({"file": meta["fname"], "team": team, "sensor_id": sid, "modality": modality, "size_bytes": meta["size_bytes"], "rows_raw": rows_raw, "rows_used": 0, "status": "no_detections"})
+            continue
+
+        if sid in BEARING_ONLY_SENSORS:
             inv_rows.append({"file": meta["fname"], "team": team, "sensor_id": sid, "modality": modality, "size_bytes": meta["size_bytes"], "rows_raw": rows_raw, "rows_used": 0, "status": "bearing_1d_skipped"})
             continue
         if is_quar and not include_quarantined:
             inv_rows.append({"file": meta["fname"], "team": team, "sensor_id": sid, "modality": modality, "size_bytes": meta["size_bytes"], "rows_raw": rows_raw, "rows_used": 0, "status": "quarantined_ljjx"})
             continue
 
-        cs_c = find_col(df.columns, "coord_sys")
-        uz_c = find_col(df.columns, "utm_zone")
-        cs_val = str(df[cs_c].dropna().iloc[0]) if (cs_c and df[cs_c].notna().any()) else ""
-        uz_val = str(df[uz_c].dropna().iloc[0]) if (uz_c and df[uz_c].notna().any()) else None
-        is_km = "_KM" in cs_val.upper()
+        ts_c = find_col(df.columns, "timestamp")
+        if not ts_c:
+            print(f"[SKIP] {meta['fname']} — missing timestamp column. Available: {list(df.columns)}")
+            inv_rows.append({"file": meta["fname"], "team": team, "sensor_id": sid, "modality": modality, "size_bytes": meta["size_bytes"], "rows_raw": rows_raw, "rows_used": 0, "status": "missing_timestamp"})
+            continue
+        t_ns = parse_timestamps_to_ns(df[ts_c])
 
-        x_c = find_col(df.columns, "x", required=True)
-        y_c = find_col(df.columns, "y", required=True)
-        z_c = find_col(df.columns, "z")
+        x_c, y_c, z_c, xy_hint = resolve_target_xy_cols(df.columns)
+        if xy_hint == "ANGLE_ONLY":
+            print(f"[SKIP] {meta['fname']} — angle-only ({y_c}{', ' + z_c if z_c else ''}, no range column); sensor pose recorded.")
+            inv_rows.append({"file": meta["fname"], "team": team, "sensor_id": sid, "modality": modality, "size_bytes": meta["size_bytes"], "rows_raw": rows_raw, "rows_used": 0, "status": "angle_only_no_range"})
+            continue
+        if not x_c or not y_c:
+            print(f"[SKIP] {meta['fname']} — missing x/y columns. Available: {list(df.columns)}")
+            inv_rows.append({"file": meta["fname"], "team": team, "sensor_id": sid, "modality": modality, "size_bytes": meta["size_bytes"], "rows_raw": rows_raw, "rows_used": 0, "status": "missing_xy_cols"})
+            continue
+
+        cs_c = find_col(df.columns, "rb_coord_sys" if xy_hint == "POLAR_OR_BEARING" else "coord_sys") or find_col(df.columns, "coord_sys")
+        cs_val = str(df[cs_c].dropna().iloc[0]) if (cs_c and df[cs_c].notna().any()) else ""
+        is_km = bool(_KM_RE.search(cs_val.upper()))
+
         x_raw = pd.to_numeric(df[x_c], errors="coerce").to_numpy(dtype=np.float64)
         y_raw = pd.to_numeric(df[y_c], errors="coerce").to_numpy(dtype=np.float64)
-        z_raw = pd.to_numeric(df[z_c], errors="coerce").to_numpy(dtype=np.float64) if z_c else np.full(rows_raw, np.nan)
+        z_raw = pd.to_numeric(df[z_c], errors="coerce").to_numpy(dtype=np.float64) if z_c else np.full(n_rows, np.nan)
 
-        lat, lon, h, mode = resolve_xy_to_lat_lon(x_raw, y_raw, z_raw, cs_val, uz_val)
+        if xy_hint == "EXPLICIT_LLA":
+            cs_for_resolve = "LNG_LAT_RAD_M" if _RAD_RE.search(cs_val.upper()) else "LNG_LAT_DEG_M"
+        elif xy_hint == "POLAR_OR_BEARING":
+            cs_for_resolve = cs_val if any(t in cs_val.upper() for t in ("RANGE", "AZIMUTH", "BEARING", "POLAR", "SPHERICAL")) else f"RANGE_BEARING_{cs_val}"
+        else:
+            cs_for_resolve = cs_val
+
+        lat, lon, h, mode = resolve_xy_to_lat_lon(x_raw, y_raw, z_raw, cs_for_resolve, uz_val)
         if mode == "LLA":
             tvm = valid_lla_mask(lat, lon)
             if tvm.any():
                 h_ok = h[tvm]
                 tier3_targets.append((float(np.nanmedian(lat[tvm])), float(np.nanmedian(lon[tvm])), float(np.nanmedian(h_ok)) if np.isfinite(h_ok).any() else 0.0))
 
-        # Preserve explicit speed/velocity/confidence/objectId when available
+        has_finite_z = (z_c is not None) and bool(np.isfinite(z_raw).any())
+        has_nonzero_el = has_finite_z and bool(np.nanmax(np.abs(z_raw)) > 1e-6)
+        if mode == "POLAR_OR_BEARING":
+            is_2d = (not has_finite_z) or ((sid in POLAR_2D_SENSORS) and (not has_nonzero_el))
+            # Convert full columns once (fixes row-wise deg/rad bug)
+            az_rad, el_rad = convert_polar_angles_to_rad(y_raw, z_raw, cs_val)
+            x_store = x_raw * (1000.0 if is_km else 1.0)
+            y_store = az_rad
+            z_store = np.zeros(n_rows) if is_2d else np.nan_to_num(el_rad, nan=0.0)
+        else:
+            is_2d = (sid in POLAR_2D_SENSORS) or ("POLAR_2D" in cs_val.upper()) or (not has_finite_z)
+            scale = 1000.0 if (is_km and mode.startswith("LOCAL_")) else 1.0
+            x_store, y_store, z_store = x_raw * scale, y_raw * scale, z_raw * scale
+
         oid_c = find_col(df.columns, "object_id")
         conf_c = find_col(df.columns, "confidence")
         spd_c = find_col(df.columns, "speed")
@@ -459,23 +631,20 @@ def load_episode(
             vz = pd.to_numeric(df[vz_c], errors="coerce").to_numpy(dtype=np.float64) if vz_c else 0.0
             speed = np.sqrt(vx ** 2 + vy ** 2 + np.nan_to_num(vz, nan=0.0) ** 2)
         else:
-            speed = np.full(rows_raw, np.nan)
+            speed = np.full(n_rows, np.nan)
 
-        conf = pd.to_numeric(df[conf_c], errors="coerce").to_numpy(dtype=np.float64) if conf_c else np.full(rows_raw, np.nan)
-        # v3.1 rule: treat 0.0 (<= 1e-6) protobuf default as unset NaN
+        conf = pd.to_numeric(df[conf_c], errors="coerce").to_numpy(dtype=np.float64) if conf_c else np.full(n_rows, np.nan)
         conf = np.where(np.isfinite(conf) & (conf <= 1e-6), np.nan, conf)
-
-        obj_id = strip_float_zero_suffix(df[oid_c]) if oid_c else pd.Series(["NA"] * rows_raw)
-        is_2d = (sid in POLAR_2D_SENSORS) or ("POLAR_2D" in cs_val.upper()) or (z_c is None) or (np.isfinite(z_raw).sum() == 0)
+        obj_id = strip_float_zero_suffix(df[oid_c]) if oid_c else pd.Series(["NA"] * n_rows)
 
         out = pd.DataFrame({
             "t_ns": t_ns,
             "lat_or_x": lat,
             "lon_or_y": lon,
             "h_or_z": h,
-            "x_raw": x_raw * (1000.0 if is_km else 1.0),
-            "y_raw": y_raw,
-            "z_raw": z_raw,
+            "x_raw": x_store,
+            "y_raw": y_store,
+            "z_raw": z_store,
             "coord_mode": mode,
             "coord_sys": cs_val,
             "s_lat": s_lat,
@@ -494,7 +663,7 @@ def load_episode(
             "file": meta["fname"],
         })
         raw_sensor_frames.append(out)
-        inv_rows.append({"file": meta["fname"], "team": team, "sensor_id": sid, "modality": modality, "size_bytes": meta["size_bytes"], "rows_raw": rows_raw, "rows_used": rows_raw, "status": "loaded"})
+        inv_rows.append({"file": meta["fname"], "team": team, "sensor_id": sid, "modality": modality, "size_bytes": meta["size_bytes"], "rows_raw": rows_raw, "rows_used": n_rows, "status": "loaded"})
 
     # Load Ground Truth (if labeled episode)
     gt_frames: List[pd.DataFrame] = []
@@ -506,16 +675,18 @@ def load_episode(
             continue
         if len(gdf) == 0:
             continue
-        ts_c = find_col(gdf.columns, "timestamp", required=True)
-        lat_c = find_col(gdf.columns, "gt_lat", required=True)
-        lon_c = find_col(gdf.columns, "gt_lon", required=True)
+        ts_c = find_col(gdf.columns, "timestamp")
+        lat_c = find_col(gdf.columns, "gt_lat")
+        lon_c = find_col(gdf.columns, "gt_lon")
+        if not (ts_c and lat_c and lon_c):
+            print(f"[SKIP GT] {meta['fname']} — missing ts/lat/lon. Available: {list(gdf.columns)}")
+            continue
         ga_c = find_col(gdf.columns, "gt_geo_alt")
         ba_c = find_col(gdf.columns, "gt_alt")
         lat = pd.to_numeric(gdf[lat_c], errors="coerce").to_numpy(dtype=np.float64)
         lon = pd.to_numeric(gdf[lon_c], errors="coerce").to_numpy(dtype=np.float64)
         geo_alt = pd.to_numeric(gdf[ga_c], errors="coerce").to_numpy(dtype=np.float64) if ga_c else np.full(len(gdf), np.nan)
         baro_alt = pd.to_numeric(gdf[ba_c], errors="coerce").to_numpy(dtype=np.float64) if ba_c else np.full(len(gdf), np.nan)
-        # v3.1 backfill: fill partial geo_altitude NaNs using median(geo - baro)
         both = np.isfinite(geo_alt) & np.isfinite(baro_alt)
         offset = float(np.nanmedian(geo_alt[both] - baro_alt[both])) if both.any() else 0.0
         alt = np.where(np.isfinite(geo_alt), geo_alt, baro_alt + offset)
@@ -530,7 +701,6 @@ def load_episode(
             "uav_file": meta["fname"],
         }))
 
-    # 3-Tier origin estimator (Tier 1: sensors -> Tier 2: GT -> Tier 3: target coords)
     origin_pool = tier1_poses or tier2_gt or tier3_targets
     if not origin_pool:
         raise RuntimeError(f"Could not establish local NEU origin for S{ep.scenario_id}/I{ep.iteration_id}.")
@@ -538,14 +708,12 @@ def load_episode(
     origin_lla = (float(np.nanmedian(arr[:, 0])), float(np.nanmedian(arr[:, 1])), float(np.nanmedian(arr[:, 2])))
     lat0, lon0, h0 = origin_lla
 
-    # Project SensorData to NEU
     sensor_df = pd.concat(raw_sensor_frames, ignore_index=True) if raw_sensor_frames else pd.DataFrame()
     if len(sensor_df) > 0:
         n_arr = np.full(len(sensor_df), np.nan)
         e_arr = np.full(len(sensor_df), np.nan)
         u_arr = np.full(len(sensor_df), np.nan)
 
-        # Mirror-swap rescue check against origin (1 deg tolerance)
         lla_mask = sensor_df["coord_mode"].to_numpy() == "LLA"
         if lla_mask.any():
             la = sensor_df.loc[lla_mask, "lat_or_x"].to_numpy()
@@ -559,7 +727,6 @@ def load_episode(
             nv, ev, uv = lla_to_neu(la, lo, hh, lat0, lon0, h0)
             n_arr[lla_mask], e_arr[lla_mask], u_arr[lla_mask] = nv, ev, uv
 
-        # Sensor-relative local Cartesian / polar / spherical projections
         local_mask = sensor_df["coord_mode"].str.startswith("LOCAL_").to_numpy() | (sensor_df["coord_mode"].to_numpy() == "POLAR_OR_BEARING")
         if local_mask.any():
             idx = np.flatnonzero(local_mask)
@@ -584,12 +751,11 @@ def load_episode(
                 elif cm[k_row] == "LOCAL_NEU":
                     dn, de, du = xr[k_row], yr[k_row], zr[k_row]
                 else:
-                    # POLAR_2D / SPHERICAL_3D: (range, azimuth[, elevation]) with CW azimuth from North
+                    # POLAR_OR_BEARING: yr/zr are already converted column-wide to radians
                     rng_m = xr[k_row]
                     if not (np.isfinite(rng_m) and rng_m > 0):
                         continue
-                    az_r = float(detect_azimuth_to_rad(np.array([yr[k_row]]))[0])
-                    el_r = float(detect_azimuth_to_rad(np.array([zr[k_row]]))[0]) if (not sensor_df.at[idx[k_row], "is_2d"]) else 0.0
+                    az_r, el_r = yr[k_row], zr[k_row]
                     rh = rng_m * math.cos(el_r)
                     dn, de, du = rh * math.cos(az_r), rh * math.sin(az_r), rng_m * math.sin(el_r)
                 n_arr[idx[k_row]] = sn[k_row] + dn
@@ -607,7 +773,6 @@ def load_episode(
         sensor_df["is_geofence_outlier"] = sensor_df["is_valid_pos"] & (sensor_df["horiz_dist_m"] > geofence_m)
         sensor_df = sensor_df[sensor_df["is_valid_pos"]].copy().reset_index(drop=True)
 
-    # Project GT to NEU
     gt_df = pd.concat(gt_frames, ignore_index=True) if gt_frames else pd.DataFrame()
     if len(gt_df) > 0:
         gt_df = gt_df[valid_lla_mask(gt_df["lat"].to_numpy(), gt_df["lon"].to_numpy())].copy()
@@ -617,7 +782,6 @@ def load_episode(
         )
         gt_df["n_m"], gt_df["e_m"], gt_df["u_m"] = gn, ge, gu
 
-    # Shared relative time origin (seconds from earliest timestamp)
     t0_candidates = []
     if len(sensor_df) > 0:
         t0_candidates.append(int(sensor_df["t_ns"].min()))
