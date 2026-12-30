@@ -863,6 +863,56 @@ def load_episode(
     return sensor_df, gt_df, inv_df, origin_lla
 
 
+def apply_domain_gate(
+    df: pd.DataFrame,
+    *,
+    max_range_m: Optional[float] = 5000.0,
+    min_alt_m: Optional[float] = -50.0,
+    max_alt_m: Optional[float] = 1000.0,
+    max_speed_mps: Optional[float] = 60.0,
+) -> Tuple[pd.DataFrame, Dict[str, int]]:
+    """
+    Filter non-UAS far-field / airliner / underground glitch detections using
+    horizontal range, absolute altitude (alt_m, invariant to episode h0), and speed.
+    Pass None for any bound to disable that check.
+    """
+    n = len(df)
+    stats = {
+        "dropped_range": 0,
+        "dropped_alt_low": 0,
+        "dropped_alt_high": 0,
+        "dropped_speed": 0,
+        "dropped_any": 0,
+    }
+    if n == 0:
+        return df.copy(), stats
+
+    drop_mask = np.zeros(n, dtype=bool)
+    if max_range_m is not None and max_range_m > 0:
+        m = df["horiz_dist_m"].to_numpy(dtype=np.float64) > max_range_m
+        stats["dropped_range"] = int(m.sum())
+        drop_mask |= m
+
+    alt_vals = df["alt_m"].to_numpy(dtype=np.float64) if "alt_m" in df.columns else df["u_m"].to_numpy(dtype=np.float64)
+    if min_alt_m is not None:
+        m = alt_vals < min_alt_m
+        stats["dropped_alt_low"] = int(m.sum())
+        drop_mask |= m
+    if max_alt_m is not None and max_alt_m > 0:
+        m = alt_vals > max_alt_m
+        stats["dropped_alt_high"] = int(m.sum())
+        drop_mask |= m
+
+    if max_speed_mps is not None and max_speed_mps > 0:
+        spd = df["speed_mps"].to_numpy(dtype=np.float64)
+        m = np.isfinite(spd) & (spd > max_speed_mps)
+        stats["dropped_speed"] = int(m.sum())
+        drop_mask |= m
+
+    stats["dropped_any"] = int(drop_mask.sum())
+    return df.loc[~drop_mask].copy(), stats
+
+
 def collapse_consecutive_frozen(
     df: pd.DataFrame,
     *,
