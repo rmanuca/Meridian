@@ -1,6 +1,19 @@
-[Split] mode=train_val | train=['scenario_1_iteration_1', 'scenario_2_iteration_2', 'scenario_3_iteration_1', 'scenario_4_iteration_4'] | val=['scenario_3_iteration_2', 'scenario_3_iteration_3'] | ignored_unlabeled=[]
-[Train] Fitting TrainedModelArtifact across 4 training episode(s) ...
-C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage2\preprocess.py:244: RuntimeWarning: Geoid undulation grid (EGM96/EGM2008) is unavailable in pyproj and geoid_undulation_m was not specified; falling back to 0.0 m. Supply --geoid-undulation-m if sensors report MSL altitudes.
-  warnings.warn(
-C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py:448: RuntimeWarning: invalid value encountered in subtract
-  matched &= (second_best_score - best_score) > np.maximum(25.0, 0.35 * best_score)
+C:\Users\rmanu\Python\Meridian\.venv\Scripts\python.exe C:\Users\rmanu\Python\Meridian\cuas_pipeline\explore_spacetime_outliers.py
+Traceback (most recent call last):
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\explore_spacetime_outliers.py", line 1349, in <module>
+    main()
+    ~~~~^^
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\explore_spacetime_outliers.py", line 1239, in main
+    sensor_df, gt_df, inv_df, origin_lla = load_episode(
+                                           ~~~~~~~~~~~~^
+        ds, ep, include_quarantined=args.include_quarantined
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\explore_spacetime_outliers.py", line 435, in load_episode
+    x_c = find_col(df.columns, "x", required=True)
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\explore_spacetime_outliers.py", line 124, in find_col
+    raise KeyError(
+    ...<2 lines>...
+    )
+KeyError: "Could not find column for 'x' (tried ['location_x', 'x', 'longitude', 'lon', 'lng', 'range', 'azimuth']). Available columns: ['Unnamed: 0', 'messageType', 'timestamp', 'nodeId', 'reportId', 'sensor_location_x', 'sensor_location_y', 'sensor_location_z', 'sensor_location_coordinateSystem', 'sensor_location_datum', 'rangeBearing_azimuth', 'rangeBearing_elevation', 'rangeBearing_coordinateSystem', 'rangeBearing_datum', 'classification', 'objectId', 'destinationId', 'behaviour']"

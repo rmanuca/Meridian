@@ -30,7 +30,7 @@ import warnings
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import matplotlib
 
@@ -1201,10 +1201,10 @@ def plot_outlier_scores(
 # ---------------------------------------------------------------------------
 def main() -> None:
     parser = argparse.ArgumentParser(description="Project Meridian Space-Time Clustering & Outlier EDA")
-    parser.add_argument("--input", required=True, help="Path to Testing datasets.zip or extracted folder")
+    parser.add_argument("--input", default="Testing datasets", help="Path to Testing datasets.zip or extracted folder")
     parser.add_argument("--scenario", type=int, default=1)
     parser.add_argument("--iteration", type=int, default=1)
-    parser.add_argument("--out-dir", default="eda_output")
+    parser.add_argument("--out-dir", default="eda_s1_raw")
     parser.add_argument("--method", choices=["knn", "lof", "iforest"], default="knn")
     parser.add_argument("--k-nn", type=int, default=10)
     parser.add_argument("--v-ref", type=float, default=12.0, help="Space-time scaling factor (m/s)")

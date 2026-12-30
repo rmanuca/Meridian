@@ -1250,9 +1250,9 @@ def main() -> None:
         help="Path to trained_model_params.json (loaded in --mode test; optional output override in train_val/train)",
     )
     parser.add_argument(
-        "--time-interpolation",
-        action="store_true",
-        default=False,
+        "--no-time-interpolation",
+        action="store_false",
+        default=True,  # False
         help=(
             "Default (off): emit target identification & tracking at native sensor timestamps without interpolation. "
             "When passed: resample onto 100 ms UTC grid (using ResultTemplate/ or synthetic 100 ms grid)."
@@ -1261,7 +1261,7 @@ def main() -> None:
     parser.add_argument(
         "--smoothing",
         choices=["none", "fixed_lag", "batch"],
-        default="none",
+        default="batch",  # "none"
         help="Active when --time-interpolation is passed (none = causal grid prediction; fixed_lag/batch = IMM-URTS)",
     )
     parser.add_argument(
