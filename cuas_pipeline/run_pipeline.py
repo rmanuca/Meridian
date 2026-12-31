@@ -1726,7 +1726,7 @@ def _run_episode_inference_and_eval(
         stage2_dict["sensor_cleaning"] = sensor_cleaning
         stage2_dict["clustering_before"] = clustering_before
         stage2_dict["clustering_after"] = clustering_after
-    out_xlsx_path.with_suffix(".stage2.json").write_text(
+    out_xlsx_path.with_suffix(".stage2%s.json" % lb).write_text(
         _json_dumps(stage2_dict),
         encoding="utf-8",
     )
@@ -2797,6 +2797,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=4,
         help="Minimum non-frozen track hits to survive Stage 3.5 pruning (default: 4)",
     )
+    parser.add_argument(
+        "--no-suffix",
+        action="store_true",
+        default=False,
+        help="Do not use suffix in folder and file names (default: False)",
+    )
     return parser
 
 
@@ -2806,7 +2812,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     pre_clean_on = _is_pre_cleaning_enabled(args)
     post_clean_on = _is_post_cleaning_enabled(args)
-    lb: str = ("_both" if post_clean_on else "_pre") if pre_clean_on else ("_post" if post_clean_on else "_none")
+    lb: str = "" if args.no_suffix else (("_both" if post_clean_on else "_pre") if pre_clean_on else ("_post" if post_clean_on else "_none"))
     out_root_dir = Path(args.out_dir.rstrip('/') + lb)
     out_root_dir.mkdir(parents=True, exist_ok=True)
 
