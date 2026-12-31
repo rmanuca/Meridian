@@ -1,5 +1,5 @@
 python -c "
-from stage1.ingest import discover_episodes, ingest_episode
+from cuas_pipeline.stage1.ingest import discover_episodes, ingest_episode
 desc = [d for d in discover_episodes('Testing datasets') if d.episode_id == 'scenario_3_iteration_1'][0]
 ep = ingest_episode(desc, mode='train')
 print('origin_lla:', ep.frame.origin_lat_deg, ep.frame.origin_lon_deg, ep.frame.origin_alt_m)
@@ -11,3 +11,22 @@ for m in egoi[:3]:
     print('  z=', m.z)
     print('  meta_keys=', {k: m.metadata.get(k) for k in ('raw_lat_deg', 'raw_lon_deg', 'raw_alt_m', 'alt_m', 'source_file')})
 "
+
+
+origin_lla: 51.513729095458984 5.840705394744873 74.75
+EGOI count: 101905
+  mt= MeasurementType.POS_3D_VEL_3D cs= LOCATION_COORDINATE_SYSTEM_LAT_LNG_RAD_M datum= LOCATION_DATUM_WGS84_E s_datum= LOCATION_DATUM_WGS84_E
+  sensor_lla= [ 0.8990616   0.10195502 72.63808466] sensor_neu= [-4884252.84903218  -637696.44055961 -2338347.53120404]
+  z= [-4.88426817e+06 -6.37722006e+05 -2.33832546e+06  5.10520364e+00
+  1.22199444e+01 -8.04322582e-01]
+  meta_keys= {'raw_lat_deg': 0.8991275844269986, 'raw_lon_deg': 0.1017496023038, 'raw_alt_m': 100.91052799951284, 'alt_m': 100.91052799951284, 'source_file': 'Delta_EGOI_RADAR_240916_1103_1125.csv'}
+  mt= MeasurementType.POS_3D_VEL_3D cs= LOCATION_COORDINATE_SYSTEM_LAT_LNG_RAD_M datum= LOCATION_DATUM_WGS84_E s_datum= LOCATION_DATUM_WGS84_E
+  sensor_lla= [ 0.8990616   0.10195502 72.63808466] sensor_neu= [-4884252.84903218  -637696.44055961 -2338347.53120404]
+  z= [-4.89137934e+06 -6.38768008e+05 -2.33527844e+06 -4.88778628e+01
+  2.52350253e+01  4.72260944e-01]
+  meta_keys= {'raw_lat_deg': 0.8796319834643922, 'raw_lon_deg': 0.0991066251734603, 'raw_alt_m': 7598.09642884694, 'alt_m': 7598.09642884694, 'source_file': 'Delta_EGOI_RADAR_240916_1103_1125.csv'}
+  mt= MeasurementType.POS_3D_VEL_3D cs= LOCATION_COORDINATE_SYSTEM_LAT_LNG_RAD_M datum= LOCATION_DATUM_WGS84_E s_datum= LOCATION_DATUM_WGS84_E
+  sensor_lla= [ 0.8990616   0.10195502 72.63808466] sensor_neu= [-4884252.84903218  -637696.44055961 -2338347.53120404]
+  z= [-4.89276059e+06 -6.40186032e+05 -2.33363681e+06 -6.26705087e+01
+ -5.75657139e+01  1.26565387e+00]
+  meta_keys= {'raw_lat_deg': 0.8831630677586783, 'raw_lon_deg': 0.0883373348728465, 'raw_alt_m': 9838.615652197972, 'alt_m': 9838.615652197972, 'source_file': 'Delta_EGOI_RADAR_240916_1103_1125.csv'}

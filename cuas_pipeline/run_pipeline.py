@@ -1498,6 +1498,7 @@ def _invoke_plot_pr(
 def _emit_pruning_and_cleaning_summaries(
     pruning_records: Sequence[Dict[str, Any]],
     out_root_dir: Path,
+    lb: str,
 ) -> Path:
     """
     Write `pruning_summary.json` plus human-readable `cleaning_effect_summary.csv` and
@@ -1540,7 +1541,7 @@ def _emit_pruning_and_cleaning_summaries(
         },
         "episodes": list(pruning_records),
     }
-    out_path = out_root_dir / "pruning_summary.json"
+    out_path = out_root_dir / ("pruning_summary%s.json" % lb)
     out_path.write_text(_json_dumps(payload), encoding="utf-8")
 
     table_rows: List[Dict[str, Any]] = []
@@ -1586,7 +1587,7 @@ def _emit_pruning_and_cleaning_summaries(
 
     if table_rows:
         df_clean = pd.DataFrame(table_rows)
-        csv_p, md_p = _write_dataframe_csv_and_md(df_clean, out_root_dir / "cleaning_effect_summary")
+        csv_p, md_p = _write_dataframe_csv_and_md(df_clean, out_root_dir / ("cleaning_effect_summary%s" % lb))
         print(f"\n=== Pre/Post Cleaning Effect Summary ({csv_p.name} / {md_p.name}) ===")
         print(md_p.read_text(encoding="utf-8"))
 
@@ -1598,6 +1599,7 @@ def _run_episode_inference_and_eval(
     split_name: str,
     out_xlsx_path: Path,
     out_root_dir: Path,
+    lb: str,
     args: argparse.Namespace,
     artifact: Optional[TrainedModelArtifact],
     cal_params: Dict[str, SensorCalibrationParams],
@@ -2175,12 +2177,12 @@ def _run_episode_inference_and_eval(
             if conf_df is not None:
                 _write_dataframe_csv_and_md(
                     conf_df,
-                    sweeps_dir / f"{episode.episode_id}_threshold_sweep_confidence",
+                    sweeps_dir / f"{episode.episode_id}_threshold_sweep_confidence{lb}",
                 )
             if gate_df is not None:
                 _write_dataframe_csv_and_md(
                     gate_df,
-                    sweeps_dir / f"{episode.episode_id}_threshold_sweep_gate",
+                    sweeps_dir / f"{episode.episode_id}_threshold_sweep_gate{lb}",
                 )
 
             summary_dict = _extract_eval_summary_dict(ep_eval_obj)
@@ -2292,6 +2294,7 @@ def _emit_split_and_global_summaries(
     split_evals: Dict[str, List[Any]],
     episode_records: List[Dict[str, Any]],
     out_root_dir: Path,
+    lb: str,
     no_plots: bool,
     *,
     operating_conf_threshold: float = 0.30,
@@ -2386,12 +2389,12 @@ def _emit_split_and_global_summaries(
             if conf_df is not None:
                 _write_dataframe_csv_and_md(
                     conf_df,
-                    sweeps_dir / f"{display_split}_global_threshold_sweep_confidence",
+                    sweeps_dir / f"{display_split}_global_threshold_sweep_confidence{lb}",
                 )
             if gate_df is not None:
                 _write_dataframe_csv_and_md(
                     gate_df,
-                    sweeps_dir / f"{display_split}_global_threshold_sweep_gate",
+                    sweeps_dir / f"{display_split}_global_threshold_sweep_gate{lb}",
                 )
             if not no_plots and conf_df is not None and callable(plot_pr_fn):
                 split_plot_dir = out_root_dir / "plots" / split_name
@@ -2422,13 +2425,13 @@ def _emit_split_and_global_summaries(
                 row.update(clean_by_ep.get(eid, {}))
                 flat_rows.append(row)
 
-    (out_root_dir / "performance_summary.json").write_text(
+    (out_root_dir / ("performance_summary%s.json" % lb)).write_text(
         _json_dumps(summary_payload),
         encoding="utf-8",
     )
     if flat_rows:
         df_sum = pd.DataFrame(flat_rows)
-        csv_p, md_p = _write_dataframe_csv_and_md(df_sum, out_root_dir / "performance_summary")
+        csv_p, md_p = _write_dataframe_csv_and_md(df_sum, out_root_dir / ("performance_summary%s" % lb))
         print(f"\n=== Performance Summary ({csv_p.name} / {md_p.name}) ===")
         print(md_p.read_text(encoding="utf-8"))
 
@@ -2801,11 +2804,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    out_root_dir = Path(args.out_dir)
-    out_root_dir.mkdir(parents=True, exist_ok=True)
-
     pre_clean_on = _is_pre_cleaning_enabled(args)
     post_clean_on = _is_post_cleaning_enabled(args)
+    lb: str = ("_both" if post_clean_on else "_pre") if pre_clean_on else ("_post" if post_clean_on else "_none")
+    out_root_dir = Path(args.out_dir.rstrip('/') + lb)
+    out_root_dir.mkdir(parents=True, exist_ok=True)
+
     print(
         f"[Config] pre_cleaning={'ENABLED' if pre_clean_on else 'DISABLED'} | "
         f"post_cleaning={'ENABLED' if post_clean_on else 'DISABLED'} | "
@@ -2935,6 +2939,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                         split_name=split_label,
                         out_xlsx_path=out_xlsx,
                         out_root_dir=out_root_dir,
+                        lb=lb,
                         args=args,
                         artifact=artifact,
                         cal_params=cal_for_ep,
@@ -2948,11 +2953,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     if ev_obj is not None:
                         split_evals[split_label].append(ev_obj)
 
-            _emit_pruning_and_cleaning_summaries(pruning_records, out_root_dir)
+            _emit_pruning_and_cleaning_summaries(pruning_records, out_root_dir, lb)
             _emit_split_and_global_summaries(
                 split_evals,
                 episode_records,
                 out_root_dir,
+                lb,
                 args.no_plots,
                 operating_conf_threshold=eff_tau,
                 show_plots=bool(args.show_plots),
@@ -3019,6 +3025,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     split_name="test",
                     out_xlsx_path=out_xlsx,
                     out_root_dir=out_root_dir,
+                    lb=lb,
                     args=args,
                     artifact=artifact,
                     cal_params=cal_for_ep,
@@ -3030,7 +3037,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 test_records.append(rec)
                 pruning_records.append(prune_rec)
 
-            _emit_pruning_and_cleaning_summaries(pruning_records, out_root_dir)
+            _emit_pruning_and_cleaning_summaries(pruning_records, out_root_dir, lb)
             (out_root_dir / "test_episodes_summary.json").write_text(
                 _json_dumps({"episodes": test_records}),
                 encoding="utf-8",
