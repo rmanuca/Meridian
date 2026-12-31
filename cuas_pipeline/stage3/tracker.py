@@ -1757,10 +1757,10 @@ class MultiTargetTracker:
         include_confirmed: bool = True,
     ) -> List["TrackFragment"]:
         """
-        Collect tentative and confirmed tracks (both active and retired/coasted) with their
-        full 7x7 IMM posterior history, constituent calibrated measurements, object/sensor
-        provenance, cooperative flag, hit count, TrackAttributesSnapshot, and deep-copied
-        AttributeFusionState.
+        Collect confirmed tracks and eligible low-clutter pre-confirmation TrackFragments
+        (both active and retired/coasted) with trace-bounded 7x7 IMM posterior histories,
+        constituent calibrated measurements, object/sensor provenance, cooperative flag,
+        hit count, TrackAttributesSnapshot, and deep-copied AttributeFusionState.
         """
         from .postprocess import TrackFragment
 
@@ -1809,7 +1809,9 @@ class MultiTargetTracker:
                 return tuple(sorted(values))
             return set(values)
 
+        max_cov_trace = float(self.cfg.max_export_cov_trace_m2)
         fragments: List[TrackFragment] = []
+
         for tr in ordered_tracks:
             if tr.confirmed and not include_confirmed:
                 continue
@@ -1818,11 +1820,46 @@ class MultiTargetTracker:
             if not tr.posterior_timestamps_ns:
                 continue
 
-            ts_list = list(tr.posterior_timestamps_ns)
-            states_list = [s.copy() for s in tr.posterior_states_7d]
-            covs_list = [P.copy() for P in tr.posterior_covs_7d]
-
             meas_sorted = sorted(tr.measurements, key=lambda m: m.timestamp_ns)
+            is_coop = bool(
+                tr.is_cooperative
+                or getattr(tr.attrs, "has_utm_obs", False)
+                or any(_is_utm_measurement(m) for m in meas_sorted)
+            )
+
+            # Exclude 1-hit radar noise, bearing-only ghosts, and Stage-3-rejected high-clutter tentative tracks
+            if not tr.confirmed and not is_coop:
+                mean_cp = float(getattr(tr.attrs, "mean_clutter_prior", 0.30))
+                n_recent_hits = len(tr.hit_timestamps_ns)
+                if (
+                    not tr.has_range_or_pos_hit
+                    or mean_cp >= 0.45
+                    or n_recent_hits < 2
+                    or n_recent_hits >= self.cfg.confirm_hits
+                ):
+                    continue
+
+            attr_copy = copy.deepcopy(tr.attrs)
+            snap = self._snapshot_attrs(attr_copy)
+            if snap.clutter_prob >= self.cfg.clutter_suppress_threshold and not is_coop:
+                continue
+
+            # Keep only trace-bounded posterior samples (matching v3.1 collect_native_scan_emissions)
+            ts_list: List[int] = []
+            states_list: List[np.ndarray] = []
+            covs_list: List[np.ndarray] = []
+            for ts_i, x_i, P_i in zip(
+                tr.posterior_timestamps_ns,
+                tr.posterior_states_7d,
+                tr.posterior_covs_7d,
+            ):
+                if float(np.trace(P_i[0:3, 0:3])) <= max_cov_trace:
+                    ts_list.append(int(ts_i))
+                    states_list.append(x_i.copy())
+                    covs_list.append(P_i.copy())
+
+            if not ts_list:
+                continue
 
             sensor_keys = set(tr.fragment_sensor_keys)
             for s_k in getattr(tr.attrs, "_sensor_hits", {}).keys():
@@ -1839,18 +1876,11 @@ class MultiTargetTracker:
                 if m.raw_object_id and m.raw_object_id.strip():
                     raw_object_ids.add(m.raw_object_id.strip())
 
-            is_coop = bool(
-                tr.is_cooperative
-                or getattr(tr.attrs, "has_utm_obs", False)
-                or any(_is_utm_measurement(m) for m in meas_sorted)
-            )
             hit_cnt = int(
                 tr.non_frozen_hits
                 if tr.non_frozen_hits > 0
                 else max(len(meas_sorted), len(tr.hit_timestamps_ns), 1)
             )
-            attr_copy = copy.deepcopy(tr.attrs)
-            snap = self._snapshot_attrs(attr_copy)
 
             ts_val = _format_seq_or_array(
                 "timestamps_ns",

@@ -17,6 +17,7 @@ import zipfile
 
 import numpy as np
 import pandas as pd
+from scipy.spatial import cKDTree
 
 _ROOT = Path(__file__).resolve().parent
 if str(_ROOT) not in sys.path:
@@ -34,6 +35,7 @@ from stage1.ingest import (
     compute_scenario_origin,
     discover_episodes,
     ingest_episode,
+    parse_sensor_filename,
     select_test_episodes,
     split_labeled_episodes,
 )
@@ -45,6 +47,7 @@ from stage1.models import (
     GroundTruthTrack,
     IngestedEpisode,
     IngestionMode,
+    MeasurementType,
     TrainedModelArtifact,
 )
 from stage2.preprocess import (
@@ -132,6 +135,260 @@ def _clone_measurements(measurements: Sequence[CanonicalMeasurement]) -> List[Ca
             fields["metadata"] = dict(fields["metadata"])
         cloned.append(CanonicalMeasurement(**fields))
     return cloned
+
+
+def _is_pre_cleaning_enabled(args: argparse.Namespace) -> bool:
+    """Resolve master Stage 2 preprocessing data-cleaning state from CLI flags."""
+    if bool(getattr(args, "disable_pre_cleaning", False)):
+        return False
+    return bool(getattr(args, "pre_cleaning", True))
+
+
+def _is_post_cleaning_enabled(args: argparse.Namespace) -> bool:
+    """Resolve master Stage 3.5 postprocessing track-cleaning state from CLI flags."""
+    if bool(getattr(args, "disable_post_cleaning", False)) or bool(
+        getattr(args, "disable_track_postprocess", False)
+    ):
+        return False
+    return bool(getattr(args, "post_cleaning", True))
+
+
+def _sensor_channel_key(team: str, sensor_id: str) -> str:
+    t_clean = (team or "UNK").strip().upper()
+    s_raw = (sensor_id or "UNK").strip().upper()
+    s_canon = SENSOR_ID_ALIASES.get(s_raw, s_raw)
+    return f"{t_clean}_{s_canon}"
+
+
+def _measurement_sensor_key(meas: CanonicalMeasurement) -> str:
+    return _sensor_channel_key(meas.team, meas.canonical_sensor_id or meas.sensor_id)
+
+
+def _project_measurement_to_3d_neu(
+    meas: CanonicalMeasurement,
+) -> Optional[Tuple[float, float, float]]:
+    """Project spatial CanonicalMeasurement into (n_m, e_m, u_m) for 4D space-time clustering metrics."""
+    mt = meas.meas_type
+    if mt in (MeasurementType.METADATA_ONLY, MeasurementType.BEARING_1D) or meas.z.size < 2:
+        return None
+    if not np.all(np.isfinite(meas.z[:2])):
+        return None
+    if mt in (
+        MeasurementType.POS_3D,
+        MeasurementType.POS_3D_VEL_3D,
+        MeasurementType.POS_3D_VEL_2D,
+    ):
+        if meas.z.size < 3 or not np.isfinite(meas.z[2]):
+            return None
+        n_m, e_m, u_m = float(meas.z[0]), float(meas.z[1]), float(meas.z[2])
+    elif mt == MeasurementType.POS_2D:
+        n_m, e_m, u_m = float(meas.z[0]), float(meas.z[1]), 0.0
+    elif mt in (MeasurementType.SPHERICAL_3D, MeasurementType.POLAR_2D):
+        if meas.sensor_neu.size < 3 or not np.all(np.isfinite(meas.sensor_neu[:3])):
+            return None
+        rng, az = float(meas.z[0]), float(meas.z[1])
+        if rng <= 0.0 or rng > 100_000.0:
+            return None
+        if mt == MeasurementType.SPHERICAL_3D and meas.z.size >= 3 and np.isfinite(meas.z[2]):
+            el = float(meas.z[2])
+            r_h = rng * math.cos(el)
+            n_m = float(meas.sensor_neu[0] + r_h * math.cos(az))
+            e_m = float(meas.sensor_neu[1] + r_h * math.sin(az))
+            u_m = float(meas.sensor_neu[2] + rng * math.sin(el))
+        else:
+            n_m = float(meas.sensor_neu[0] + rng * math.cos(az))
+            e_m = float(meas.sensor_neu[1] + rng * math.sin(az))
+            u_m = float(meas.sensor_neu[2])
+    else:
+        return None
+
+    if not (math.isfinite(n_m) and math.isfinite(e_m) and math.isfinite(u_m)):
+        return None
+    if math.hypot(n_m, e_m) > 500_000.0 or abs(u_m) > 100_000.0:
+        return None
+    return (n_m, e_m, u_m)
+
+
+def _compute_spacetime_clustering_metrics(
+    measurements: Sequence[CanonicalMeasurement],
+    *,
+    k_nn: int = 10,
+    v_ref_mps: float = 12.0,
+    cluster_eps_m: float = 120.0,
+    cluster_min_samples: int = 8,
+    max_eval_pts: int = 20_000,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """
+    Compute 4D space-time [n_m, e_m, u_m, v_ref * t_rel_s] clustering metrics before vs. after
+    Stage 2 data cleaning:
+      - median_knn_4d_m, mean_knn_4d_m, p95_knn_4d_m (lower = tighter trajectory clusters)
+      - hopkins_4d in [0, 1] (higher -> 1.0 = stronger cluster tendency)
+      - dense_cluster_frac in [0, 1] (fraction of detections with >=8 neighbors within 120 m)
+    """
+    coords: List[Tuple[float, float, float, int]] = []
+    for m in measurements:
+        if m.is_quarantined or (m.state and m.state.strip().lower() == "lost"):
+            continue
+        if m.timestamp_ns <= 0:
+            continue
+        proj = _project_measurement_to_3d_neu(m)
+        if proj is not None:
+            coords.append((proj[0], proj[1], proj[2], int(m.timestamp_ns)))
+
+    n_total = len(coords)
+    if n_total < 4:
+        return {
+            "n_spatial_points": int(n_total),
+            "median_knn_4d_m": None,
+            "mean_knn_4d_m": None,
+            "p95_knn_4d_m": None,
+            "hopkins_4d": None,
+            "dense_cluster_frac": None,
+        }
+
+    t0_ns = min(c[3] for c in coords)
+    pts_all = np.array(
+        [[c[0], c[1], c[2], v_ref_mps * ((c[3] - t0_ns) * 1e-9)] for c in coords],
+        dtype=np.float64,
+    )
+
+    if n_total > max_eval_pts:
+        rng_sub = np.random.default_rng(seed)
+        sub_idx = np.sort(rng_sub.choice(n_total, size=max_eval_pts, replace=False))
+        pts = pts_all[sub_idx]
+    else:
+        pts = pts_all
+
+    n_pts = len(pts)
+    k_eff = max(1, min(k_nn, n_pts - 1))
+    tree = cKDTree(pts)
+    dists, _ = tree.query(pts, k=k_eff + 1)
+    mean_per_pt = np.mean(dists[:, 1:], axis=1) if k_eff > 1 else dists[:, 1]
+    med_knn = float(np.median(mean_per_pt))
+    mean_knn = float(np.mean(mean_per_pt))
+    p95_knn = float(np.quantile(mean_per_pt, 0.95))
+
+    nbr_counts = np.asarray(tree.query_ball_point(pts, r=cluster_eps_m, return_length=True))
+    eff_min_samples = min(cluster_min_samples, max(2, n_pts // 3))
+    dense_frac = float(np.mean(nbr_counts >= eff_min_samples))
+
+    hopkins_val: Optional[float] = None
+    if n_pts >= 20:
+        rng = np.random.default_rng(seed)
+        lo, hi = pts.min(axis=0), pts.max(axis=0)
+        span = hi - lo
+        active = span > 1e-9
+        if np.any(active):
+            pts_a = pts[:, active]
+            lo_a, hi_a = lo[active], hi[active]
+            d_eff = int(pts_a.shape[1])
+            kd_a = tree if bool(np.all(active)) else cKDTree(pts_a)
+            m_q = int(min(200, max(20, int(0.10 * n_pts)), n_pts // 2))
+            h_trials: List[float] = []
+            for _ in range(3):
+                q_idx = rng.choice(n_pts, size=m_q, replace=False)
+                w_d, _ = kd_a.query(pts_a[q_idx], k=2)
+                w = w_d[:, 1]
+                u_pts = rng.uniform(lo_a, hi_a, size=(m_q, d_eff))
+                u_d = kd_a.query(u_pts, k=1)[0]
+                scale = max(float(np.median(u_d)), float(np.median(w)), 1e-12)
+                us = float(np.sum((u_d / scale) ** d_eff))
+                ws = float(np.sum((w / scale) ** d_eff))
+                if (us + ws) > 0.0:
+                    h_trials.append(us / (us + ws))
+            if h_trials:
+                hopkins_val = float(np.mean(h_trials))
+
+    return {
+        "n_spatial_points": int(n_total),
+        "median_knn_4d_m": round(med_knn, 3),
+        "mean_knn_4d_m": round(mean_knn, 3),
+        "p95_knn_4d_m": round(p95_knn, 3),
+        "hopkins_4d": round(hopkins_val, 4) if hopkins_val is not None else None,
+        "dense_cluster_frac": round(dense_frac, 4),
+    }
+
+
+def _summarize_sensor_cleaning_effect(
+    episode: IngestedEpisode,
+    raw_measurements: Sequence[CanonicalMeasurement],
+    cleaned_measurements: Sequence[CanonicalMeasurement],
+    trk_cfg: TrackerConfig,
+) -> Dict[str, Any]:
+    """
+    Compare discovered/ingested input sensor channels against active kinematic sensor channels
+    entering Stage 3 after Stage 2 preprocessing, detailing removed and range-downgraded sensors.
+    """
+    discovered_sensors: Set[str] = set()
+    desc = getattr(episode, "descriptor", None)
+    for member in getattr(desc, "sensor_members", ()) or ():
+        fname = Path(str(member)).name
+        try:
+            s_meta = parse_sensor_filename(fname)
+            discovered_sensors.add(_sensor_channel_key(s_meta.team, s_meta.canonical_sensor_id))
+        except Exception:
+            parts = fname.split("_")
+            if len(parts) >= 2:
+                discovered_sensors.add(_sensor_channel_key(parts[0], parts[1]))
+
+    raw_counts: Dict[str, int] = {}
+    raw_quarantined: Set[str] = set()
+    raw_kinematic: Set[str] = set()
+    for m in raw_measurements:
+        sk = _measurement_sensor_key(m)
+        discovered_sensors.add(sk)
+        raw_counts[sk] = raw_counts.get(sk, 0) + 1
+        if m.is_quarantined:
+            raw_quarantined.add(sk)
+        is_lost = bool(m.state and m.state.strip().lower() == "lost")
+        if not is_lost and m.meas_type != MeasurementType.METADATA_ONLY and m.z.size > 0:
+            raw_kinematic.add(sk)
+
+    active_kinematic_after: Set[str] = set()
+    downgraded_const_range_sensors: Set[str] = set()
+    alt0_downcast_sensors: Set[str] = set()
+    after_counts: Dict[str, int] = {}
+
+    for m in cleaned_measurements:
+        sk = _measurement_sensor_key(m)
+        flags = getattr(m, "preprocess_flags", ()) or ()
+        if "placeholder_const_range_downgraded" in flags:
+            downgraded_const_range_sensors.add(sk)
+        if "alt0_cyber_rf_downcast_pos2d" in flags:
+            alt0_downcast_sensors.add(sk)
+
+        is_lost = bool(m.state and m.state.strip().lower() == "lost")
+        if is_lost or m.meas_type == MeasurementType.METADATA_ONLY or m.z.size == 0:
+            continue
+        if m.is_quarantined and not trk_cfg.use_quarantined_for_kinematics:
+            continue
+        active_kinematic_after.add(sk)
+        after_counts[sk] = after_counts.get(sk, 0) + 1
+
+    removed_sensors: Dict[str, str] = {}
+    for sk in sorted(discovered_sensors):
+        if sk in active_kinematic_after:
+            continue
+        if sk not in raw_counts:
+            removed_sensors[sk] = "empty_or_unusable_at_ingest"
+        elif sk in raw_quarantined and not trk_cfg.use_quarantined_for_kinematics:
+            removed_sensors[sk] = "quarantined_fusion_node"
+        elif sk not in raw_kinematic:
+            removed_sensors[sk] = "metadata_or_lost_only"
+        else:
+            removed_sensors[sk] = "all_rows_pruned_by_cleaning"
+
+    return {
+        "input_sensors_total": int(len(discovered_sensors)),
+        "input_sensors_active_after_cleaning": int(len(active_kinematic_after)),
+        "input_sensors_removed_count": int(len(removed_sensors)),
+        "input_sensors_removed": removed_sensors,
+        "sensors_const_range_downgraded_count": int(len(downgraded_const_range_sensors)),
+        "sensors_const_range_downgraded": sorted(downgraded_const_range_sensors),
+        "sensors_alt0_downcast_pos2d": sorted(alt0_downcast_sensors),
+        "active_sensor_row_counts": {k: int(after_counts[k]) for k in sorted(after_counts)},
+    }
 
 
 def _extract_friendly_serials(friendly_priors: Optional[Any]) -> Set[str]:
@@ -286,11 +543,6 @@ def _extract_inherited_geoid_undulation_same_scenario(
     cal_params: Dict[str, SensorCalibrationParams],
     is_same_scenario: bool,
 ) -> Optional[float]:
-    """
-    Only inherit a training geoid undulation when calibration parameters originate from the
-    same Scenario <N> and show <= 1.0 m divergence. Geographically distinct test scenarios
-    resolve their own local EGM96/EGM2008 geoid height directly (Math Spec §3.1 Step 3).
-    """
     if not is_same_scenario:
         return None
     recorded = [float(p.geoid_undulation_m) for p in cal_params.values() if p.geoid_undulation_m is not None]
@@ -370,11 +622,6 @@ def _select_calibration_for_scenario(
     artifact: TrainedModelArtifact,
     scenario_id: int,
 ) -> Tuple[Dict[str, SensorCalibrationParams], bool]:
-    """
-    Use exact same-scenario calibration biases/clocks when Scenario <N> was present in training.
-    For sensors only seen in OTHER scenarios (global_cal fallback), inherit empirical noise
-    floors (recommended_R_diag & range_convention) without transferring site/mounting biases.
-    """
     per_scen = getattr(artifact, "per_scenario_cal_params", None) or {}
     scen_entry = per_scen.get(scenario_id)
     if scen_entry is None:
@@ -442,8 +689,13 @@ def _build_preprocess_config(
 ) -> PreprocessConfig:
     """
     Construct v3.2 PreprocessConfig for CLI runs:
-    explicitly flips backward-compatible PreprocessConfig defaults
-    (`enable_domain_gate=False`, `enable_utility_pruning=False`) to `True` unless disabled via CLI.
+    - When `--pre-cleaning` is active (default), enables domain gate, placeholder camera downgrade,
+      alt=0 Cyber/RF POS_2D downcast, exact deduplication, frozen-hold R-inflation, and Pass C
+      low-utility outlier pruning (unless individually disabled via `--disable-domain-gate` or
+      `--disable-utility-pruning`).
+    - When `--no-pre-cleaning` (or `--disable-pre-cleaning`) is passed, disables all v3.2 Stage 2
+      data-cleaning passes for direct A/B baseline comparison while retaining core coordinate/MSL
+      harmonization.
     """
     valid_fields = set(PreprocessConfig.__dataclass_fields__.keys())
     kw = _extract_dataclass_overrides(
@@ -451,20 +703,46 @@ def _build_preprocess_config(
         ("preprocess_cfg", "preprocess_config"),
         PreprocessConfig,
     )
-    _set_first_matching_field(kw, valid_fields, ("apply_msl_to_wgs84",), not getattr(args, "disable_msl_harmonization", False))
-    _set_first_matching_field(kw, valid_fields, ("geoid_undulation_m",), eff_geoid_m)
-    _set_first_matching_field(kw, valid_fields, ("enable_static_clutter_map",), not getattr(args, "disable_static_clutter_map", False))
-    _set_first_matching_field(kw, valid_fields, ("drop_lost_state",), not getattr(args, "preserve_lost_cues", False))
-    _set_first_matching_field(kw, valid_fields, ("drop_quarantined",), bool(getattr(args, "drop_quarantined", False)))
+    pre_clean_on = _is_pre_cleaning_enabled(args)
 
-    # v3.2 domain gate, mirror-swap override, and Pass C utility pruning CLI overrides
-    _set_first_matching_field(kw, valid_fields, ("enable_domain_gate",), not getattr(args, "disable_domain_gate", False))
-    _set_first_matching_field(kw, valid_fields, ("domain_max_range_m", "max_range_m"), float(getattr(args, "max_range_m", 5000.0)))
-    _set_first_matching_field(kw, valid_fields, ("domain_min_alt_m", "min_alt_m"), float(getattr(args, "min_alt_m", -50.0)))
-    _set_first_matching_field(kw, valid_fields, ("domain_max_alt_m", "max_alt_m"), float(getattr(args, "max_alt_m", 1000.0)))
-    _set_first_matching_field(kw, valid_fields, ("domain_max_speed_mps", "max_speed_mps"), float(getattr(args, "max_speed_mps", 60.0)))
-    _set_first_matching_field(kw, valid_fields, ("enable_utility_pruning",), not getattr(args, "disable_utility_pruning", False))
-    _set_first_matching_field(kw, valid_fields, ("force_swap_lat_lon", "swap_lat_lon"), bool(getattr(args, "swap_lat_lon", False)))
+    _set_first_matching_field(
+        kw, valid_fields, ("apply_msl_to_wgs84",), not getattr(args, "disable_msl_harmonization", False)
+    )
+    _set_first_matching_field(kw, valid_fields, ("geoid_undulation_m",), eff_geoid_m)
+    _set_first_matching_field(
+        kw, valid_fields, ("enable_static_clutter_map",), not getattr(args, "disable_static_clutter_map", False)
+    )
+    _set_first_matching_field(
+        kw, valid_fields, ("drop_lost_state",), not getattr(args, "preserve_lost_cues", False)
+    )
+    _set_first_matching_field(
+        kw, valid_fields, ("drop_quarantined",), bool(getattr(args, "drop_quarantined", False))
+    )
+
+    eff_domain_gate = pre_clean_on and (not bool(getattr(args, "disable_domain_gate", False)))
+    eff_utility_pruning = pre_clean_on and (not bool(getattr(args, "disable_utility_pruning", False)))
+
+    _set_first_matching_field(kw, valid_fields, ("enable_domain_gate",), eff_domain_gate)
+    _set_first_matching_field(
+        kw, valid_fields, ("domain_max_range_m", "max_range_m"), float(getattr(args, "max_range_m", 5000.0))
+    )
+    _set_first_matching_field(
+        kw, valid_fields, ("domain_min_alt_m", "min_alt_m"), float(getattr(args, "min_alt_m", -50.0))
+    )
+    _set_first_matching_field(
+        kw, valid_fields, ("domain_max_alt_m", "max_alt_m"), float(getattr(args, "max_alt_m", 1000.0))
+    )
+    _set_first_matching_field(
+        kw, valid_fields, ("domain_max_speed_mps", "max_speed_mps"), float(getattr(args, "max_speed_mps", 60.0))
+    )
+    _set_first_matching_field(kw, valid_fields, ("enable_utility_pruning",), eff_utility_pruning)
+    _set_first_matching_field(
+        kw, valid_fields, ("force_swap_lat_lon", "swap_lat_lon"), bool(getattr(args, "swap_lat_lon", False))
+    )
+    _set_first_matching_field(kw, valid_fields, ("downgrade_placeholder_const_range",), pre_clean_on)
+    _set_first_matching_field(kw, valid_fields, ("downcast_alt0_cyber_rf",), pre_clean_on)
+    _set_first_matching_field(kw, valid_fields, ("enable_exact_dedup",), pre_clean_on)
+    _set_first_matching_field(kw, valid_fields, ("enable_frozen_hold_tagging",), pre_clean_on)
 
     return PreprocessConfig(**{k: v for k, v in kw.items() if k in valid_fields})
 
@@ -481,11 +759,11 @@ def _build_tracker_config(
         TrackerConfig,
     )
     time_interp = bool(getattr(args, "time_interpolation", False))
-    disable_pp = bool(getattr(args, "disable_track_postprocess", False))
+    post_clean_on = _is_post_cleaning_enabled(args)
     smoothing_arg = str(getattr(args, "smoothing", "none"))
     kw["smoothing_mode"] = (
         smoothing_arg
-        if (time_interp and disable_pp)
+        if (time_interp and not post_clean_on)
         else ("none" if not time_interp else smoothing_arg)
     )
     kw["smoothing_lag_s"] = float(getattr(args, "lag_s", 2.0))
@@ -526,61 +804,55 @@ def _build_postprocess_config(
     trk_cfg: Optional[TrackerConfig] = None,
     friendly_serials: Iterable[str] = (),
 ) -> PostprocessConfig:
-    """Build Stage 3.5 PostprocessConfig from artifact defaults + v3.2 CLI flags + FriendDroneList serials."""
+    """
+    Build Stage 3.5 PostprocessConfig from artifact defaults + v3.2 CLI flags + FriendDroneList serials.
+    When `--no-post-cleaning` is set, also zeroes stitching & short-track pruning thresholds so any
+    downstream caller (such as `train_model_on_episodes`) behaves as a no-op pass-through.
+    """
     valid_fields = set(PostprocessConfig.__dataclass_fields__.keys())
     kw = _extract_dataclass_overrides(
         artifact,
         ("postprocess_cfg", "postprocess_config"),
         PostprocessConfig,
     )
+    post_clean_on = _is_post_cleaning_enabled(args)
+
     _set_first_matching_field(
         kw,
         valid_fields,
         ("enabled", "enable_track_postprocess", "enable_postprocess"),
-        not bool(getattr(args, "disable_track_postprocess", False)),
+        post_clean_on,
     )
-    _set_first_matching_field(
-        kw,
-        valid_fields,
-        ("stitch_max_gap_s", "max_gap_s"),
-        float(getattr(args, "stitch_max_gap_s", 15.0)),
-    )
-    _set_first_matching_field(
-        kw,
-        valid_fields,
-        ("stitch_max_overlap_s", "max_overlap_s"),
-        float(getattr(args, "stitch_max_overlap_s", 1.5)),
-    )
-    _set_first_matching_field(
-        kw,
-        valid_fields,
-        ("stitch_max_dist_m", "max_dist_m"),
-        float(getattr(args, "stitch_max_dist_m", 450.0)),
-    )
-    _set_first_matching_field(
-        kw,
-        valid_fields,
-        ("stitch_fit_rmse_m", "fit_rmse_m", "max_fit_rmse_m"),
-        float(getattr(args, "stitch_fit_rmse_m", 45.0)),
-    )
-    _set_first_matching_field(
-        kw,
-        valid_fields,
-        ("post_smooth_stitched", "joint_smooth_stitched", "refit_stitched"),
-        bool(getattr(args, "post_smooth_stitched", False)),
-    )
-    _set_first_matching_field(
-        kw,
-        valid_fields,
-        ("min_track_duration_s", "min_duration_s"),
-        float(getattr(args, "min_track_duration_s", 4.0)),
-    )
-    _set_first_matching_field(
-        kw,
-        valid_fields,
-        ("min_track_hits", "min_hits"),
-        int(getattr(args, "min_track_hits", 4)),
-    )
+    if post_clean_on:
+        _set_first_matching_field(
+            kw, valid_fields, ("stitch_max_gap_s", "max_gap_s"), float(getattr(args, "stitch_max_gap_s", 15.0))
+        )
+        _set_first_matching_field(
+            kw, valid_fields, ("stitch_max_overlap_s", "max_overlap_s"), float(getattr(args, "stitch_max_overlap_s", 1.5))
+        )
+        _set_first_matching_field(
+            kw, valid_fields, ("stitch_max_dist_m", "max_dist_m"), float(getattr(args, "stitch_max_dist_m", 450.0))
+        )
+        _set_first_matching_field(
+            kw, valid_fields, ("stitch_fit_rmse_m", "fit_rmse_m", "max_fit_rmse_m"), float(getattr(args, "stitch_fit_rmse_m", 45.0))
+        )
+        _set_first_matching_field(
+            kw, valid_fields, ("post_smooth_stitched", "joint_smooth_stitched", "refit_stitched"), bool(getattr(args, "post_smooth_stitched", False))
+        )
+        _set_first_matching_field(
+            kw, valid_fields, ("min_track_duration_s", "min_duration_s"), float(getattr(args, "min_track_duration_s", 4.0))
+        )
+        _set_first_matching_field(
+            kw, valid_fields, ("min_track_hits", "min_hits"), int(getattr(args, "min_track_hits", 4))
+        )
+    else:
+        _set_first_matching_field(kw, valid_fields, ("stitch_max_gap_s", "max_gap_s"), 0.0)
+        _set_first_matching_field(kw, valid_fields, ("stitch_max_overlap_s", "max_overlap_s"), 0.0)
+        _set_first_matching_field(kw, valid_fields, ("stitch_max_dist_m", "max_dist_m"), 0.0)
+        _set_first_matching_field(kw, valid_fields, ("post_smooth_stitched", "joint_smooth_stitched", "refit_stitched"), False)
+        _set_first_matching_field(kw, valid_fields, ("min_track_duration_s", "min_duration_s"), 0.0)
+        _set_first_matching_field(kw, valid_fields, ("min_track_hits", "min_hits"), 1)
+
     _set_first_matching_field(
         kw,
         valid_fields,
@@ -589,28 +861,16 @@ def _build_postprocess_config(
     )
     if trk_cfg is not None:
         _set_first_matching_field(
-            kw,
-            valid_fields,
-            ("class_conf_threshold",),
-            float(trk_cfg.class_conf_threshold),
+            kw, valid_fields, ("class_conf_threshold",), float(trk_cfg.class_conf_threshold)
         )
         _set_first_matching_field(
-            kw,
-            valid_fields,
-            ("id_conf_threshold",),
-            float(trk_cfg.id_conf_threshold),
+            kw, valid_fields, ("id_conf_threshold",), float(trk_cfg.id_conf_threshold)
         )
         _set_first_matching_field(
-            kw,
-            valid_fields,
-            ("max_export_cov_trace_m2",),
-            float(trk_cfg.max_export_cov_trace_m2),
+            kw, valid_fields, ("max_export_cov_trace_m2",), float(trk_cfg.max_export_cov_trace_m2)
         )
         _set_first_matching_field(
-            kw,
-            valid_fields,
-            ("clutter_suppress_threshold",),
-            float(trk_cfg.clutter_suppress_threshold),
+            kw, valid_fields, ("clutter_suppress_threshold",), float(trk_cfg.clutter_suppress_threshold)
         )
     return PostprocessConfig(**{k: v for k, v in kw.items() if k in valid_fields})
 
@@ -618,7 +878,6 @@ def _build_postprocess_config(
 def _compute_campaign_origin_prior(
     episodes: Sequence[IngestedEpisode],
 ) -> Optional[Tuple[float, float, float]]:
-    """Compute median (lat0_deg, lon0_deg, alt0_m) origin across training episodes for test-mode validation."""
     lats: List[float] = []
     lons: List[float] = []
     alts: List[float] = []
@@ -748,8 +1007,8 @@ def _invoke_postprocess_tracks(
     params = sig.parameters
 
     candidate_kw: Dict[str, Any] = {
-        "config": post_cfg,
         "cfg": post_cfg,
+        "config": post_cfg,
         "post_cfg": post_cfg,
         "postprocess_cfg": post_cfg,
         "tracker_cfg": trk_cfg,
@@ -773,12 +1032,48 @@ def _invoke_postprocess_tracks(
 
     res = postprocess_tracks(list(fragments), **call_kw)
     if isinstance(res, tuple) and len(res) >= 2:
-        return list(res[0]), res[1]
-    if isinstance(res, list):
-        return res, None
-    surviving = getattr(res, "tracks", getattr(res, "fragments", getattr(res, "surviving_tracks", [])))
-    report = getattr(res, "report", res)
-    return list(surviving), report
+        surviving_raw, report = list(res[0]), res[1]
+    elif isinstance(res, list):
+        surviving_raw, report = res, None
+    else:
+        surviving_raw = list(
+            getattr(res, "tracks", getattr(res, "fragments", getattr(res, "surviving_tracks", [])))
+        )
+        report = getattr(res, "report", res)
+
+    # Guard against standalone unconfirmed non-cooperative fragments that never stitched onto a confirmed track
+    confirmed_input_uuids = {
+        str(getattr(f, "track_uuid", ""))
+        for f in fragments
+        if bool(getattr(f, "confirmed", True))
+    }
+    uuid_map: Mapping[str, str] = getattr(report, "stitched_uuid_map", {}) or {}
+    confirmed_root_uuids = set(confirmed_input_uuids)
+    for child_uid, root_uid in uuid_map.items():
+        if child_uid in confirmed_input_uuids:
+            confirmed_root_uuids.add(str(root_uid))
+
+    surviving: List[TrackFragment] = []
+    n_unconfirmed_dropped = 0
+    for tr_frag in surviving_raw:
+        uid = str(getattr(tr_frag, "track_uuid", ""))
+        is_conf = bool(getattr(tr_frag, "confirmed", True)) or (uid in confirmed_root_uuids)
+        is_coop = bool(getattr(tr_frag, "is_cooperative", False))
+        attrs_obj = getattr(tr_frag, "attrs", None)
+        sn_str = str(getattr(attrs_obj, "serial_number", "")).strip().upper()
+        has_friendly_sn = bool(sn_str and sn_str in friendly_serials)
+        if is_conf or is_coop or has_friendly_sn:
+            surviving.append(tr_frag)
+        else:
+            n_unconfirmed_dropped += 1
+
+    if n_unconfirmed_dropped > 0 and report is not None and hasattr(report, "n_short_tracks_dropped"):
+        try:
+            report.n_short_tracks_dropped = int(report.n_short_tracks_dropped) + n_unconfirmed_dropped
+        except Exception:
+            pass
+
+    return surviving, report
 
 
 def _write_postprocess_sidecar(report: Any, out_post_path: Path, fallback_payload: Dict[str, Any]) -> None:
@@ -802,11 +1097,29 @@ def _write_postprocess_sidecar(report: Any, out_post_path: Path, fallback_payloa
     out_post_path.write_text(_json_dumps(payload), encoding="utf-8")
 
 
+def _sample_passes_export_hygiene(sample: Any, trk_cfg: TrackerConfig) -> bool:
+    """Enforce v3.1/v3.2 positional covariance trace and clutter suppression bounds on emitted samples."""
+    try:
+        cov = s4_export._extract_sample_cov_pos_neu(sample)
+        if float(np.trace(cov)) > float(trk_cfg.max_export_cov_trace_m2):
+            return False
+    except Exception:
+        pass
+    try:
+        attrs = s4_export._extract_sample_attrs(sample)
+        clutter_p = getattr(attrs, "clutter_prob", None)
+        if clutter_p is not None and float(clutter_p) >= float(trk_cfg.clutter_suppress_threshold):
+            return False
+    except Exception:
+        pass
+    return True
+
+
 def _fragments_to_native_emissions(
     fragments: Sequence[Any],
     trk_cfg: TrackerConfig,
 ) -> List[Any]:
-    """Convert consolidated Stage 3.5 TrackFragments into sorted native-timestamp emissions."""
+    """Convert consolidated Stage 3.5 TrackFragments into sorted, trace-bounded native emissions."""
     native_samples: List[Any] = []
     for frag in fragments:
         fn = getattr(frag, "to_native_emissions", None)
@@ -824,7 +1137,9 @@ def _fragments_to_native_emissions(
                 kw[k] = v
         emitted = fn(**kw)
         if emitted:
-            native_samples.extend(emitted)
+            for smp in emitted:
+                if _sample_passes_export_hygiene(smp, trk_cfg):
+                    native_samples.append(smp)
     native_samples.sort(key=lambda s: int(getattr(s, "timestamp_ns", 0)))
     return native_samples
 
@@ -855,7 +1170,9 @@ def _fragments_to_grid_samples_by_slot(
         if isinstance(frag_slots, Mapping):
             for slot_idx, items in frag_slots.items():
                 if items:
-                    merged_by_slot.setdefault(int(slot_idx), []).extend(items)
+                    valid_items = [it for it in items if _sample_passes_export_hygiene(it, trk_cfg)]
+                    if valid_items:
+                        merged_by_slot.setdefault(int(slot_idx), []).extend(valid_items)
     return merged_by_slot
 
 
@@ -865,11 +1182,6 @@ def _materialize_template_for_episode(
     shared_zf: Optional[zipfile.ZipFile],
     scratch_dir: Path,
 ) -> Optional[Path]:
-    """
-    Resolve ResultTemplate workbook for --time-interpolation:
-      1. External --template-dir override if present.
-      2. Embedded ResultTemplate/scenario_<N>_iteration_<M>.xlsx discovered on EpisodeDescriptor.
-    """
     if template_dir:
         cand = Path(template_dir) / desc.submission_filename
         if cand.is_file():
@@ -905,7 +1217,6 @@ def _load_friendly_priors_if_needed(
     episode: IngestedEpisode,
     shared_zf: Optional[zipfile.ZipFile],
 ) -> Optional[FriendlyUASPriors]:
-    """Retrieve FriendlyUASPriors parsed by ingest_episode or parse FriendDroneList members if present."""
     for attr_name in ("friendly_uas_priors", "friend_priors"):
         existing = getattr(episode, attr_name, None)
         if existing is not None and not getattr(existing, "is_empty", False):
@@ -1045,10 +1356,6 @@ def _to_eval_track_sample(
     frame: LocalNEUFrame,
     allowed_enums: Optional[Dict[int, Sequence[str]]] = None,
 ) -> Optional[Any]:
-    """
-    Build an in-memory `stage4.evaluate.EvalTrackSample` aligned with `stage4.exporter` rounding
-    while preserving exact 3D NEU filter velocities and unthresholded `uas_confidence` scores.
-    """
     eval_cls = getattr(s4_eval, "EvalTrackSample", None)
     if eval_cls is None:
         return None
@@ -1188,11 +1495,18 @@ def _invoke_plot_pr(
         plot_pr_fn(sweep_df, out_dir, title_prefix)
 
 
-def _emit_pruning_summary(
+def _emit_pruning_and_cleaning_summaries(
     pruning_records: Sequence[Dict[str, Any]],
     out_root_dir: Path,
 ) -> Path:
-    """Aggregate per-episode Stage 2 Pass A/B/C pruning counts and write `pruning_summary.json`."""
+    """
+    Write `pruning_summary.json` plus human-readable `cleaning_effect_summary.csv` and
+    `cleaning_effect_summary.md` reporting:
+      - input sensors removed & range-downgraded,
+      - outliers removed (total & by stage),
+      - 4D space-time clustering before and after cleaning,
+      - tracks before connections, tracks after connections, and tracks after small-track removal.
+    """
     total_raw = sum(int(r.get("raw_input_measurements", 0)) for r in pruning_records)
     total_after_pass_a = sum(int(r.get("after_pass_a_measurements", 0)) for r in pruning_records)
     total_after_pass_c = sum(int(r.get("final_stage2_measurements", 0)) for r in pruning_records)
@@ -1201,21 +1515,81 @@ def _emit_pruning_summary(
         for r in pruning_records
         if isinstance(r.get("utility_pruning"), Mapping)
     )
+    total_sensors_in = sum(int(r.get("input_sensors_total", 0)) for r in pruning_records)
+    total_sensors_removed = sum(int(r.get("input_sensors_removed_count", 0)) for r in pruning_records)
+    total_tracks_before_conn = sum(int(r.get("tracks_before_connections", 0)) for r in pruning_records)
+    total_tracks_after_conn = sum(int(r.get("tracks_after_connections", 0)) for r in pruning_records)
+    total_tracks_after_small = sum(int(r.get("tracks_after_small_removal", 0)) for r in pruning_records)
+    total_tracks_exported = sum(int(r.get("tracks_exported_above_conf", 0)) for r in pruning_records)
 
     payload = {
         "episodes_count": int(len(pruning_records)),
         "totals": {
+            "input_sensors_total": int(total_sensors_in),
+            "input_sensors_removed_count": int(total_sensors_removed),
             "raw_input_measurements": int(total_raw),
             "after_pass_a_measurements": int(total_after_pass_a),
             "pass_a_removed_measurements": int(max(total_raw - total_after_pass_a, 0)),
             "pass_c_pruned_measurements": int(total_pass_c_pruned),
             "final_stage2_measurements": int(total_after_pass_c),
             "overall_removed_measurements": int(max(total_raw - total_after_pass_c, 0)),
+            "tracks_before_connections": int(total_tracks_before_conn),
+            "tracks_after_connections": int(total_tracks_after_conn),
+            "tracks_after_small_removal": int(total_tracks_after_small),
+            "tracks_exported_above_conf": int(total_tracks_exported),
         },
         "episodes": list(pruning_records),
     }
     out_path = out_root_dir / "pruning_summary.json"
     out_path.write_text(_json_dumps(payload), encoding="utf-8")
+
+    table_rows: List[Dict[str, Any]] = []
+    for r in pruning_records:
+        cb = r.get("clustering_before", {}) or {}
+        ca = r.get("clustering_after", {}) or {}
+        removed_map = r.get("input_sensors_removed", {}) or {}
+        removed_str = "; ".join(f"{k}:{v}" for k, v in removed_map.items()) if removed_map else "none"
+        downgraded_list = r.get("sensors_const_range_downgraded", []) or []
+        downgraded_str = "; ".join(str(x) for x in downgraded_list) if downgraded_list else "none"
+
+        table_rows.append({
+            "split": "validation" if r.get("split") == "val" else r.get("split"),
+            "episode_id": r.get("episode_id"),
+            "pre_cleaning": bool(r.get("pre_cleaning_enabled", True)),
+            "post_cleaning": bool(r.get("post_cleaning_enabled", True)),
+            "input_sensors_total": int(r.get("input_sensors_total", 0)),
+            "input_sensors_removed_count": int(r.get("input_sensors_removed_count", 0)),
+            "input_sensors_removed": removed_str,
+            "sensors_range_downgraded": downgraded_str,
+            "raw_measurements_in": int(r.get("raw_input_measurements", 0)),
+            "outliers_removed_total": int(r.get("outliers_removed_total", 0)),
+            "outliers_removed_pct": float(r.get("outliers_removed_pct", 0.0)),
+            "removed_domain_gate": int(r.get("removed_domain_gate", 0)),
+            "removed_exact_duplicates": int(r.get("removed_exact_duplicates", 0)),
+            "removed_pass_c_outliers": int(r.get("removed_pass_c_outliers", 0)),
+            "removed_sanity_or_lost": int(r.get("removed_sanity_or_lost", 0)),
+            "clustering_before_median_knn_m": cb.get("median_knn_4d_m"),
+            "clustering_after_median_knn_m": ca.get("median_knn_4d_m"),
+            "clustering_before_mean_knn_m": cb.get("mean_knn_4d_m"),
+            "clustering_after_mean_knn_m": ca.get("mean_knn_4d_m"),
+            "clustering_before_hopkins": cb.get("hopkins_4d"),
+            "clustering_after_hopkins": ca.get("hopkins_4d"),
+            "clustering_before_dense_frac": cb.get("dense_cluster_frac"),
+            "clustering_after_dense_frac": ca.get("dense_cluster_frac"),
+            "tracks_before_connections": int(r.get("tracks_before_connections", 0)),
+            "track_connections_made": int(r.get("track_connections_made", 0)),
+            "tracks_after_connections": int(r.get("tracks_after_connections", 0)),
+            "small_tracks_removed": int(r.get("small_tracks_removed", 0)),
+            "tracks_after_small_removal": int(r.get("tracks_after_small_removal", 0)),
+            "tracks_exported_above_conf": int(r.get("tracks_exported_above_conf", 0)),
+        })
+
+    if table_rows:
+        df_clean = pd.DataFrame(table_rows)
+        csv_p, md_p = _write_dataframe_csv_and_md(df_clean, out_root_dir / "cleaning_effect_summary")
+        print(f"\n=== Pre/Post Cleaning Effect Summary ({csv_p.name} / {md_p.name}) ===")
+        print(md_p.read_text(encoding="utf-8"))
+
     return out_path
 
 
@@ -1234,7 +1608,8 @@ def _run_episode_inference_and_eval(
 ) -> Tuple[Dict[str, Any], Any, Dict[str, Any]]:
     """
     Execute Stage 2 (Pass A -> Calibrate -> Pass B -> Pass C) -> Stage 3 -> Stage 3.5 -> Stage 4
-    export, evaluation/sweeps (for train & val), and trajectory/PR plots for one episode.
+    export, evaluation/sweeps (for train & val), trajectory/PR plots, and detailed pre/post
+    cleaning effect telemetry for one episode.
     """
     out_xlsx_path.parent.mkdir(parents=True, exist_ok=True)
     raw_measurements = _clone_measurements(episode.measurements)
@@ -1250,6 +1625,9 @@ def _run_episode_inference_and_eval(
     if cal_params and eff_geoid_m is None and not args.disable_msl_harmonization:
         eff_geoid_m = _extract_inherited_geoid_undulation_same_scenario(cal_params, same_scenario_cal)
 
+    pre_clean_on = _is_pre_cleaning_enabled(args)
+    post_clean_on = _is_post_cleaning_enabled(args)
+
     friendly_serials = _extract_friendly_serials(friendly_priors)
     pre_cfg = _build_preprocess_config(artifact, args, eff_geoid_m)
     cfg = _build_tracker_config(artifact, args, conf_threshold, is_labeled_split)
@@ -1260,6 +1638,17 @@ def _run_episode_inference_and_eval(
         friendly_serials=friendly_serials,
     )
     floor_ratio = float(getattr(cfg, "calibrated_r_floor_ratio", 0.75))
+
+    # Measure 4D space-time clustering BEFORE Stage 2 cleaning (after mirror-swap rescue only so coordinates are in-frame)
+    raw_for_clustering = _clone_measurements(raw_measurements)
+    if pre_cfg.enable_per_file_mirror_swap or pre_cfg.force_swap_lat_lon:
+        from stage2.preprocess import rescue_mirror_swap_by_file
+        rescue_mirror_swap_by_file(raw_for_clustering, frame, force_swap=pre_cfg.force_swap_lat_lon)
+    clustering_before = _compute_spacetime_clustering_metrics(
+        raw_for_clustering,
+        k_nn=pre_cfg.utility_k_nn,
+        v_ref_mps=pre_cfg.utility_v_ref_mps,
+    )
 
     # Stage 2 Pass A: domain gate, mirror-swap rescue, exact dedup, frozen-hold tagging, MSL harmonization
     measurements, pre_report = sanitize_and_harmonize(raw_measurements, frame, cfg=pre_cfg)
@@ -1287,8 +1676,8 @@ def _run_episode_inference_and_eval(
     n_after_pass_b = len(measurements)
 
     # Stage 2 Pass C: low-utility outlier pruning (protecting FriendDroneList serials)
-    pass_c_enabled = bool(getattr(pre_cfg, "enable_utility_pruning", not args.disable_utility_pruning))
-    if pass_c_enabled and not args.disable_utility_pruning:
+    pass_c_enabled = bool(pre_clean_on and getattr(pre_cfg, "enable_utility_pruning", False))
+    if pass_c_enabled:
         measurements, pre_report, pass_c_summary = _invoke_prune_low_utility_outliers(
             measurements,
             pre_cfg=pre_cfg,
@@ -1305,28 +1694,40 @@ def _run_episode_inference_and_eval(
             "friendly_serials_count": int(len(friendly_serials)),
         }
 
+    # Measure 4D space-time clustering AFTER Stage 2 cleaning & summarize sensor removal
+    clustering_after = _compute_spacetime_clustering_metrics(
+        measurements,
+        k_nn=pre_cfg.utility_k_nn,
+        v_ref_mps=pre_cfg.utility_v_ref_mps,
+    )
+    sensor_cleaning = _summarize_sensor_cleaning_effect(
+        episode, raw_measurements, measurements, cfg
+    )
+
+    dropped_counts = dict(getattr(pre_report, "dropped_counts", {}) or {})
+    removed_domain_gate = int(dropped_counts.get("domain_gate", 0))
+    removed_exact_dups = int(dropped_counts.get("exact_duplicate", getattr(pre_report, "exact_duplicates_removed", 0)))
+    removed_pass_c = int(pass_c_summary.get("pruned_measurements", 0))
+    outliers_removed_total = int(max(n_raw_input - len(measurements), 0))
+    removed_sanity_or_lost = int(
+        max(outliers_removed_total - removed_domain_gate - removed_exact_dups - removed_pass_c, 0)
+    )
+    outliers_removed_pct = round(
+        (100.0 * outliers_removed_total / n_raw_input) if n_raw_input > 0 else 0.0,
+        2,
+    )
+
     stage2_dict = pre_report.to_dict() if hasattr(pre_report, "to_dict") else {}
-    if isinstance(stage2_dict, dict) and "utility_pruning" not in stage2_dict:
+    if isinstance(stage2_dict, dict):
+        stage2_dict["pre_cleaning_enabled"] = pre_clean_on
         stage2_dict["utility_pruning"] = pass_c_summary
+        stage2_dict["sensor_cleaning"] = sensor_cleaning
+        stage2_dict["clustering_before"] = clustering_before
+        stage2_dict["clustering_after"] = clustering_after
     out_xlsx_path.with_suffix(".stage2.json").write_text(
         _json_dumps(stage2_dict),
         encoding="utf-8",
     )
-
-    pruning_record: Dict[str, Any] = {
-        "split": split_name,
-        "episode_id": episode.episode_id,
-        "scenario_id": episode.scenario_id,
-        "iteration_id": episode.iteration_id,
-        "domain_gate_enabled": bool(not args.disable_domain_gate),
-        "utility_pruning_enabled": bool(pass_c_enabled and not args.disable_utility_pruning),
-        "raw_input_measurements": int(n_raw_input),
-        "after_pass_a_measurements": int(n_after_pass_a),
-        "after_pass_b_measurements": int(n_after_pass_b),
-        "final_stage2_measurements": int(len(measurements)),
-        "utility_pruning": pass_c_summary,
-        "stage2_report": stage2_dict,
-    }
 
     try:
         tracker = MultiTargetTracker(cfg=cfg, cal_params=cal_params, friendly_priors=friendly_priors)
@@ -1334,18 +1735,26 @@ def _run_episode_inference_and_eval(
         tracker = MultiTargetTracker(cfg=cfg, cal_params=cal_params)
 
     raw_scans = group_measurements_into_scans(measurements, scan_window_ns=cfg.scan_window_ns)
-    use_postprocess = not bool(args.disable_track_postprocess)
+    use_postprocess = post_clean_on
     postprocess_sidecar_path = out_xlsx_path.with_suffix(".postprocess.json")
     post_report_obj: Any = None
 
     print(
         f"\n=== [{episode.display_name} | split={display_split} | "
+        f"pre_clean={'on' if pre_clean_on else 'off'} | "
+        f"post_clean={'on' if use_postprocess else 'off'} | "
         f"interp={'100ms_grid' if args.time_interpolation else 'native_timestamps'} | "
-        f"stage3.5={'on' if use_postprocess else 'off'} | "
         f"tau_conf={conf_threshold:.2f}] ==="
     )
 
     eval_raw_samples: List[Any] = []
+    tracks_before_connections = 0
+    tracks_stage3_confirmed = 0
+    tracks_stage3_tentative = 0
+    track_connections_made = 0
+    tracks_after_connections = 0
+    small_tracks_removed = 0
+    tracks_after_small_removal = 0
 
     if not args.time_interpolation:
         scans = _partition_scans_homogeneous(raw_scans, boundary_timestamps_ns=None)
@@ -1357,8 +1766,11 @@ def _run_episode_inference_and_eval(
             if hasattr(tracker, "finish")
             else (tracker.export_track_fragments() if hasattr(tracker, "export_track_fragments") else [])
         )
+        tracks_stage3_confirmed = sum(1 for f in fragments if bool(getattr(f, "confirmed", True)))
+        tracks_stage3_tentative = len(fragments) - tracks_stage3_confirmed
 
         if use_postprocess:
+            tracks_before_connections = len(fragments)
             consolidated_tracks, post_report_obj = _invoke_postprocess_tracks(
                 fragments,
                 post_cfg=post_cfg,
@@ -1370,26 +1782,43 @@ def _run_episode_inference_and_eval(
                 time_interpolation=False,
                 grid_timestamps_ns=None,
             )
+            track_connections_made = int(getattr(post_report_obj, "n_links_accepted", 0) or 0)
+            small_tracks_removed = int(getattr(post_report_obj, "n_short_tracks_dropped", 0) or 0)
+            tracks_after_small_removal = len(consolidated_tracks)
+            tracks_after_connections = tracks_after_small_removal + small_tracks_removed
+
             _write_postprocess_sidecar(
                 post_report_obj,
                 postprocess_sidecar_path,
                 fallback_payload={
                     "enabled": True,
                     "episode_id": episode.episode_id,
-                    "input_fragments": len(fragments),
-                    "surviving_tracks": len(consolidated_tracks),
+                    "tracks_before_connections": tracks_before_connections,
+                    "track_connections_made": track_connections_made,
+                    "tracks_after_connections": tracks_after_connections,
+                    "small_tracks_removed": small_tracks_removed,
+                    "tracks_after_small_removal": tracks_after_small_removal,
                 },
             )
             native_samples = _fragments_to_native_emissions(consolidated_tracks, cfg)
         else:
+            tracks_before_connections = tracks_stage3_confirmed
+            track_connections_made = 0
+            tracks_after_connections = tracks_stage3_confirmed
+            small_tracks_removed = 0
+            tracks_after_small_removal = tracks_stage3_confirmed
+
             _write_postprocess_sidecar(
                 None,
                 postprocess_sidecar_path,
                 fallback_payload={
                     "enabled": False,
                     "episode_id": episode.episode_id,
-                    "input_fragments": len(fragments),
-                    "surviving_tracks": sum(1 for f in fragments if getattr(f, "confirmed", True)),
+                    "tracks_before_connections": tracks_before_connections,
+                    "track_connections_made": 0,
+                    "tracks_after_connections": tracks_after_connections,
+                    "small_tracks_removed": 0,
+                    "tracks_after_small_removal": tracks_after_small_removal,
                 },
             )
             if not hasattr(tracker, "collect_native_scan_emissions"):
@@ -1460,6 +1889,10 @@ def _run_episode_inference_and_eval(
                 if hasattr(tracker, "finish")
                 else (tracker.export_track_fragments() if hasattr(tracker, "export_track_fragments") else [])
             )
+            tracks_stage3_confirmed = sum(1 for f in fragments if bool(getattr(f, "confirmed", True)))
+            tracks_stage3_tentative = len(fragments) - tracks_stage3_confirmed
+            tracks_before_connections = len(fragments)
+
             consolidated_tracks, post_report_obj = _invoke_postprocess_tracks(
                 fragments,
                 post_cfg=post_cfg,
@@ -1471,14 +1904,22 @@ def _run_episode_inference_and_eval(
                 time_interpolation=True,
                 grid_timestamps_ns=slot_ts,
             )
+            track_connections_made = int(getattr(post_report_obj, "n_links_accepted", 0) or 0)
+            small_tracks_removed = int(getattr(post_report_obj, "n_short_tracks_dropped", 0) or 0)
+            tracks_after_small_removal = len(consolidated_tracks)
+            tracks_after_connections = tracks_after_small_removal + small_tracks_removed
+
             _write_postprocess_sidecar(
                 post_report_obj,
                 postprocess_sidecar_path,
                 fallback_payload={
                     "enabled": True,
                     "episode_id": episode.episode_id,
-                    "input_fragments": len(fragments),
-                    "surviving_tracks": len(consolidated_tracks),
+                    "tracks_before_connections": tracks_before_connections,
+                    "track_connections_made": track_connections_made,
+                    "tracks_after_connections": tracks_after_connections,
+                    "small_tracks_removed": small_tracks_removed,
+                    "tracks_after_small_removal": tracks_after_small_removal,
                 },
             )
             samples_by_slot = _fragments_to_grid_samples_by_slot(consolidated_tracks, slot_ts, cfg)
@@ -1511,14 +1952,25 @@ def _run_episode_inference_and_eval(
                 if hasattr(tracker, "export_track_fragments")
                 else []
             )
+            tracks_stage3_confirmed = sum(1 for f in fragments if bool(getattr(f, "confirmed", True)))
+            tracks_stage3_tentative = len(fragments) - tracks_stage3_confirmed
+            tracks_before_connections = tracks_stage3_confirmed
+            track_connections_made = 0
+            tracks_after_connections = tracks_stage3_confirmed
+            small_tracks_removed = 0
+            tracks_after_small_removal = tracks_stage3_confirmed
+
             _write_postprocess_sidecar(
                 None,
                 postprocess_sidecar_path,
                 fallback_payload={
                     "enabled": False,
                     "episode_id": episode.episode_id,
-                    "input_fragments": len(fragments),
-                    "surviving_tracks": sum(1 for f in fragments if getattr(f, "confirmed", True)),
+                    "tracks_before_connections": tracks_before_connections,
+                    "track_connections_made": 0,
+                    "tracks_after_connections": tracks_after_connections,
+                    "small_tracks_removed": 0,
+                    "tracks_after_small_removal": tracks_after_small_removal,
                 },
             )
 
@@ -1565,17 +2017,114 @@ def _run_episode_inference_and_eval(
                 allowed_enums=allowed_enums,
             )
 
+    tracks_exported_above_conf = int(
+        export_stats.get("unique_confirmed_tracks", tracks_after_small_removal)
+        if isinstance(export_stats, Mapping)
+        else tracks_after_small_removal
+    )
+
+    # Print explicit per-episode Cleaning & Consolidation Effect report to console
+    med_b = clustering_before.get("median_knn_4d_m")
+    med_a = clustering_after.get("median_knn_4d_m")
+    mean_b = clustering_before.get("mean_knn_4d_m")
+    mean_a = clustering_after.get("mean_knn_4d_m")
+    hop_b = clustering_before.get("hopkins_4d")
+    hop_a = clustering_after.get("hopkins_4d")
+    den_b = clustering_before.get("dense_cluster_frac")
+    den_a = clustering_after.get("dense_cluster_frac")
+    removed_sens_map = sensor_cleaning["input_sensors_removed"]
+    removed_sens_txt = (
+        ", ".join(f"{k} ({v})" for k, v in removed_sens_map.items())
+        if removed_sens_map
+        else "none"
+    )
+    downgraded_txt = (
+        ", ".join(sensor_cleaning["sensors_const_range_downgraded"])
+        if sensor_cleaning["sensors_const_range_downgraded"]
+        else "none"
+    )
+    print(
+        f"  [Cleaning Effect — {episode.episode_id}]\n"
+        f"    1. Input sensors: {sensor_cleaning['input_sensors_total']} total -> "
+        f"{sensor_cleaning['input_sensors_active_after_cleaning']} active | "
+        f"removed={sensor_cleaning['input_sensors_removed_count']} [{removed_sens_txt}] | "
+        f"const-range downgraded={sensor_cleaning['sensors_const_range_downgraded_count']} [{downgraded_txt}]\n"
+        f"    2. Outliers removed: {outliers_removed_total:,} / {n_raw_input:,} ({outliers_removed_pct:.2f}%) -> "
+        f"{len(measurements):,} kept "
+        f"(domain_gate={removed_domain_gate:,}, exact_dup={removed_exact_dups:,}, "
+        f"pass_c_outlier={removed_pass_c:,}, sanity/lost={removed_sanity_or_lost:,})\n"
+        f"    3. 4D Clustering (before -> after): "
+        f"median_kNN={med_b}m -> {med_a}m | mean_kNN={mean_b}m -> {mean_a}m | "
+        f"Hopkins={hop_b} -> {hop_a} | dense_frac={den_b} -> {den_a}\n"
+        f"    4. Tracks consolidation: before_connections={tracks_before_connections} "
+        f"(confirmed={tracks_stage3_confirmed}, tentative={tracks_stage3_tentative}) -> "
+        f"after_connections={tracks_after_connections} (links={track_connections_made}) -> "
+        f"after_small_removal={tracks_after_small_removal} (small_removed={small_tracks_removed}) -> "
+        f"exported(>={conf_threshold:.2f})={tracks_exported_above_conf}"
+    )
+
+    pruning_record: Dict[str, Any] = {
+        "split": split_name,
+        "episode_id": episode.episode_id,
+        "scenario_id": episode.scenario_id,
+        "iteration_id": episode.iteration_id,
+        "pre_cleaning_enabled": pre_clean_on,
+        "post_cleaning_enabled": use_postprocess,
+        "domain_gate_enabled": bool(pre_cfg.enable_domain_gate),
+        "utility_pruning_enabled": bool(pass_c_enabled),
+        **sensor_cleaning,
+        "raw_input_measurements": int(n_raw_input),
+        "after_pass_a_measurements": int(n_after_pass_a),
+        "after_pass_b_measurements": int(n_after_pass_b),
+        "final_stage2_measurements": int(len(measurements)),
+        "outliers_removed_total": int(outliers_removed_total),
+        "outliers_removed_pct": float(outliers_removed_pct),
+        "removed_domain_gate": int(removed_domain_gate),
+        "removed_exact_duplicates": int(removed_exact_dups),
+        "removed_pass_c_outliers": int(removed_pass_c),
+        "removed_sanity_or_lost": int(removed_sanity_or_lost),
+        "clustering_before": clustering_before,
+        "clustering_after": clustering_after,
+        "tracks_stage3_confirmed": int(tracks_stage3_confirmed),
+        "tracks_stage3_tentative": int(tracks_stage3_tentative),
+        "tracks_before_connections": int(tracks_before_connections),
+        "track_connections_made": int(track_connections_made),
+        "tracks_after_connections": int(tracks_after_connections),
+        "small_tracks_removed": int(small_tracks_removed),
+        "tracks_after_small_removal": int(tracks_after_small_removal),
+        "tracks_exported_above_conf": int(tracks_exported_above_conf),
+        "utility_pruning": pass_c_summary,
+        "stage2_report": stage2_dict,
+    }
+
     ep_record: Dict[str, Any] = {
         "split": split_name,
         "episode_id": episode.episode_id,
         "scenario_id": episode.scenario_id,
         "iteration_id": episode.iteration_id,
         "interpolation_mode": "time_interpolated_100ms" if args.time_interpolation else "native_no_interpolation",
+        "pre_cleaning_enabled": pre_clean_on,
         "track_postprocess_enabled": use_postprocess,
         "operating_conf_threshold": conf_threshold,
         "workbook_path": str(out_xlsx_path),
         "postprocess_report_path": str(postprocess_sidecar_path),
         "export": export_stats,
+        "cleaning_effect": {
+            "input_sensors_total": sensor_cleaning["input_sensors_total"],
+            "input_sensors_removed_count": sensor_cleaning["input_sensors_removed_count"],
+            "input_sensors_removed": sensor_cleaning["input_sensors_removed"],
+            "sensors_const_range_downgraded": sensor_cleaning["sensors_const_range_downgraded"],
+            "outliers_removed_total": outliers_removed_total,
+            "outliers_removed_pct": outliers_removed_pct,
+            "clustering_before": clustering_before,
+            "clustering_after": clustering_after,
+            "tracks_before_connections": tracks_before_connections,
+            "track_connections_made": track_connections_made,
+            "tracks_after_connections": tracks_after_connections,
+            "small_tracks_removed": small_tracks_removed,
+            "tracks_after_small_removal": tracks_after_small_removal,
+            "tracks_exported_above_conf": tracks_exported_above_conf,
+        },
     }
     if post_report_obj is not None:
         ep_record["postprocess"] = _sanitize_for_json(post_report_obj)
@@ -1750,10 +2299,31 @@ def _emit_split_and_global_summaries(
 ) -> None:
     """
     Aggregate per-(Scenario, Iteration) & Global summary statistics across train and val splits,
-    write performance_summary.{json,csv,md}, global sweep tables, and global PR/extension plots.
+    enriching performance_summary.{json,csv,md} with per-episode cleaning & track-consolidation counts.
     """
     agg_fn = getattr(s4_eval, "aggregate_split_evaluations", None)
     plot_pr_fn = getattr(s4_plots, "plot_precision_recall_and_extensions", None)
+
+    clean_by_ep: Dict[str, Dict[str, Any]] = {}
+    for rec in episode_records:
+        ep_id = str(rec.get("episode_id", ""))
+        ce = rec.get("cleaning_effect", {}) or {}
+        cb = ce.get("clustering_before", {}) or {}
+        ca = ce.get("clustering_after", {}) or {}
+        clean_by_ep[ep_id] = {
+            "pre_cleaning": bool(rec.get("pre_cleaning_enabled", True)),
+            "post_cleaning": bool(rec.get("track_postprocess_enabled", True)),
+            "input_sensors_removed": int(ce.get("input_sensors_removed_count", 0)),
+            "outliers_removed": int(ce.get("outliers_removed_total", 0)),
+            "outliers_removed_pct": float(ce.get("outliers_removed_pct", 0.0)),
+            "knn4d_median_before_m": cb.get("median_knn_4d_m"),
+            "knn4d_median_after_m": ca.get("median_knn_4d_m"),
+            "knn4d_mean_before_m": cb.get("mean_knn_4d_m"),
+            "knn4d_mean_after_m": ca.get("mean_knn_4d_m"),
+            "tracks_before_connections": int(ce.get("tracks_before_connections", 0)),
+            "tracks_after_connections": int(ce.get("tracks_after_connections", 0)),
+            "tracks_after_small_removal": int(ce.get("tracks_after_small_removal", 0)),
+        }
 
     summary_payload: Dict[str, Any] = {"splits": {}, "episodes": episode_records}
     flat_rows: List[Dict[str, Any]] = []
@@ -1767,12 +2337,47 @@ def _emit_split_and_global_summaries(
             split_dict = _extract_eval_summary_dict(split_sum)
             summary_payload["splits"][display_split] = split_dict
 
+            split_ep_ids: List[str] = []
             for ep_row in split_dict.get("per_episode", []):
                 if isinstance(ep_row, dict):
-                    flat_rows.append({"split": display_split, "scope": ep_row.get("episode_id", "episode"), **ep_row})
+                    eid = str(ep_row.get("episode_id", "episode"))
+                    split_ep_ids.append(eid)
+                    flat_rows.append({
+                        "split": display_split,
+                        "scope": eid,
+                        **ep_row,
+                        **clean_by_ep.get(eid, {}),
+                    })
             glob_metrics = split_dict.get("global", split_dict.get("global_summary"))
             if isinstance(glob_metrics, dict):
-                flat_rows.append({"split": display_split, "scope": "GLOBAL", **glob_metrics})
+                sub_ce = [clean_by_ep[e] for e in split_ep_ids if e in clean_by_ep]
+                glob_clean: Dict[str, Any] = {}
+                if sub_ce:
+                    glob_clean = {
+                        "pre_cleaning": sub_ce[0]["pre_cleaning"],
+                        "post_cleaning": sub_ce[0]["post_cleaning"],
+                        "input_sensors_removed": sum(int(x["input_sensors_removed"]) for x in sub_ce),
+                        "outliers_removed": sum(int(x["outliers_removed"]) for x in sub_ce),
+                        "outliers_removed_pct": round(
+                            float(np.mean([float(x["outliers_removed_pct"]) for x in sub_ce])), 2
+                        ),
+                        "knn4d_median_before_m": round(
+                            float(np.mean([x["knn4d_median_before_m"] for x in sub_ce if x["knn4d_median_before_m"] is not None])), 3
+                        ) if any(x["knn4d_median_before_m"] is not None for x in sub_ce) else None,
+                        "knn4d_median_after_m": round(
+                            float(np.mean([x["knn4d_median_after_m"] for x in sub_ce if x["knn4d_median_after_m"] is not None])), 3
+                        ) if any(x["knn4d_median_after_m"] is not None for x in sub_ce) else None,
+                        "knn4d_mean_before_m": round(
+                            float(np.mean([x["knn4d_mean_before_m"] for x in sub_ce if x["knn4d_mean_before_m"] is not None])), 3
+                        ) if any(x["knn4d_mean_before_m"] is not None for x in sub_ce) else None,
+                        "knn4d_mean_after_m": round(
+                            float(np.mean([x["knn4d_mean_after_m"] for x in sub_ce if x["knn4d_mean_after_m"] is not None])), 3
+                        ) if any(x["knn4d_mean_after_m"] is not None for x in sub_ce) else None,
+                        "tracks_before_connections": sum(int(x["tracks_before_connections"]) for x in sub_ce),
+                        "tracks_after_connections": sum(int(x["tracks_after_connections"]) for x in sub_ce),
+                        "tracks_after_small_removal": sum(int(x["tracks_after_small_removal"]) for x in sub_ce),
+                    }
+                flat_rows.append({"split": display_split, "scope": "GLOBAL", **glob_metrics, **glob_clean})
 
             conf_df = _extract_sweep_df(split_sum, "confidence")
             gate_df = _extract_sweep_df(split_sum, "gate")
@@ -1804,15 +2409,17 @@ def _emit_split_and_global_summaries(
         for rec in episode_records:
             ev = rec.get("evaluation")
             if isinstance(ev, dict):
+                eid = str(rec["episode_id"])
                 row: Dict[str, Any] = {
                     "split": "validation" if rec["split"] == "val" else rec["split"],
-                    "episode_id": rec["episode_id"],
+                    "episode_id": eid,
                     "interpolation_mode": rec["interpolation_mode"],
                     "operating_conf_threshold": rec["operating_conf_threshold"],
                 }
                 for k, v in ev.items():
                     if isinstance(v, (int, float, str, bool)) or v is None:
                         row[k] = v
+                row.update(clean_by_ep.get(eid, {}))
                 flat_rows.append(row)
 
     (out_root_dir / "performance_summary.json").write_text(
@@ -1835,10 +2442,6 @@ def _ingest_one_descriptor(
     origin_lla_prior: Optional[Tuple[float, float, float]] = None,
     swap_lat_lon: bool = False,
 ) -> IngestedEpisode:
-    """
-    Invoke `ingest_episode(...)` forwarding v3.2 `origin_lla_prior` / `train_origin_lla_prior`
-    and `swap_lat_lon` / `force_swap_lat_lon` parameters when accepted by `stage1.ingest`.
-    """
     sig = inspect.signature(ingest_episode)
     params = sig.parameters
 
@@ -1881,11 +2484,6 @@ def _ingest_active_descriptors(
     origin_lla_prior: Optional[Tuple[float, float, float]] = None,
     swap_lat_lon: bool = False,
 ) -> Dict[str, IngestedEpisode]:
-    """
-    Ingest each active descriptor AT MOST ONCE.
-    When --share-scenario-origin is enabled, scenarios are ingested in ascending iteration order
-    so the earliest active iteration's LocalNEUFrame is reused directly without double CSV parsing.
-    """
     ordered = sorted(active_descs, key=lambda d: (d.scenario_id, d.iteration_id))
     scenario_frames: Dict[int, LocalNEUFrame] = {}
     ingested_by_id: Dict[str, IngestedEpisode] = {}
@@ -1913,11 +2511,11 @@ def _invoke_train_model_on_episodes(
     trk_cfg_train: TrackerConfig,
     post_cfg_train: Optional[PostprocessConfig],
     val_ep_ids: Sequence[str],
-    disable_track_postprocess: bool,
+    enable_post_cleaning: bool,
 ) -> TrainedModelArtifact:
     """
-    Invoke `train_model_on_episodes` forwarding `postprocess_cfg` (when Stage 3.5 postprocessing
-    is enabled and supported by `stage1.calibrate.train_model_on_episodes`) and `val_episode_ids`.
+    Invoke `train_model_on_episodes` forwarding `postprocess_cfg` (either active Stage 3.5 config
+    or pass-through no-op config when `--no-post-cleaning` is set) and `val_episode_ids`.
     """
     sig = inspect.signature(train_model_on_episodes)
     params = sig.parameters
@@ -1925,13 +2523,13 @@ def _invoke_train_model_on_episodes(
     kw: Dict[str, Any] = {}
     if "val_episode_ids" in params:
         kw["val_episode_ids"] = list(val_ep_ids)
-    if post_cfg_train is not None and not disable_track_postprocess:
+    if post_cfg_train is not None:
         for p_name in ("postprocess_cfg", "post_cfg", "postprocess_config"):
             if p_name in params:
                 kw[p_name] = post_cfg_train
                 break
     if "enable_track_postprocess" in params:
-        kw["enable_track_postprocess"] = not disable_track_postprocess
+        kw["enable_track_postprocess"] = bool(enable_post_cleaning)
 
     artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
     if (
@@ -2071,12 +2669,46 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--preserve-lost-cues", action="store_true", default=False)
     parser.add_argument("--drop-quarantined", action="store_true", default=False)
 
-    # 15 new Project Meridian v3.2 Stage 2 & Stage 3.5 CLI flags
+    # Master A/B switches for Stage 2 Pre-Cleaning & Stage 3.5 Post-Cleaning
+    parser.add_argument(
+        "--pre-cleaning",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help=(
+            "Master switch for v3.2 Stage 2 preprocessing data cleaning: domain gate, constant-range "
+            "camera downgrade, alt=0 Cyber/RF POS_2D downcast, exact dedup, frozen-hold R-inflation, "
+            "and Pass C low-utility outlier pruning (default: --pre-cleaning; pass --no-pre-cleaning to disable)."
+        ),
+    )
+    parser.add_argument(
+        "--disable-pre-cleaning",
+        action="store_true",
+        default=False,
+        help="Alias for --no-pre-cleaning (disables all v3.2 Stage 2 preprocessing cleaning for A/B comparison).",
+    )
+    parser.add_argument(
+        "--post-cleaning",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help=(
+            "Master switch for v3.2 Stage 3.5 postprocessing track consolidation: fragment stitching, "
+            "optional joint URTS re-smoothing, and short/unconfirmed tracklet removal "
+            "(default: --post-cleaning; pass --no-post-cleaning to disable)."
+        ),
+    )
+    parser.add_argument(
+        "--disable-post-cleaning",
+        action="store_true",
+        default=False,
+        help="Alias for --no-post-cleaning (disables Stage 3.5 track stitching and short-track pruning).",
+    )
+
+    # Granular Project Meridian v3.2 Stage 2 & Stage 3.5 CLI flags
     parser.add_argument(
         "--disable-domain-gate",
         action="store_true",
         default=False,
-        help="Disable Stage 2 Pass A physical C-UAS operational envelope domain gate (enabled by default in CLI runs)",
+        help="Disable Stage 2 Pass A physical C-UAS operational envelope domain gate",
     )
     parser.add_argument(
         "--max-range-m",
@@ -2106,7 +2738,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--disable-utility-pruning",
         action="store_true",
         default=False,
-        help="Disable Stage 2 Pass C low-utility outlier pruning (enabled by default in CLI runs)",
+        help="Disable Stage 2 Pass C low-utility outlier pruning",
     )
     parser.add_argument(
         "--swap-lat-lon",
@@ -2118,7 +2750,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--disable-track-postprocess",
         action="store_true",
         default=False,
-        help="Disable Stage 3.5 tracklet stitching, joint smoothing, and micro-tracklet pruning",
+        help="Alias for --no-post-cleaning: disable Stage 3.5 tracklet stitching and micro-tracklet pruning",
     )
     parser.add_argument(
         "--stitch-max-gap-s",
@@ -2172,7 +2804,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     out_root_dir = Path(args.out_dir)
     out_root_dir.mkdir(parents=True, exist_ok=True)
 
-    # Functional Spec §2.1 & §5.1: allow_single_episode_fallback defaults to False
+    pre_clean_on = _is_pre_cleaning_enabled(args)
+    post_clean_on = _is_post_cleaning_enabled(args)
+    print(
+        f"[Config] pre_cleaning={'ENABLED' if pre_clean_on else 'DISABLED'} | "
+        f"post_cleaning={'ENABLED' if post_clean_on else 'DISABLED'} | "
+        f"time_interpolation={'100ms_grid' if args.time_interpolation else 'native'}"
+    )
+
     descriptors = discover_episodes(args.input, allow_single_episode_fallback=False)
     if not descriptors:
         raise ValueError(f"No Scenario <N>/Iteration <M> episodes discovered under {args.input!r}.")
@@ -2218,7 +2857,6 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 shared_zf = stack.enter_context(zipfile.ZipFile(active_descs[0].root_path, "r"))
             scratch_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="meridian_tpl_")))
 
-            # Unlabeled episodes are NEVER opened here
             ingested_map = _ingest_active_descriptors(
                 active_descs,
                 mode_for_ingest=cast(IngestionMode, "train"),
@@ -2247,7 +2885,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 trk_cfg_train=trk_cfg_train,
                 post_cfg_train=post_cfg_train,
                 val_ep_ids=val_ep_ids,
-                disable_track_postprocess=bool(args.disable_track_postprocess),
+                enable_post_cleaning=post_clean_on,
             )
             campaign_origin_prior = (
                 _extract_origin_prior_from_artifact(artifact)
@@ -2310,7 +2948,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     if ev_obj is not None:
                         split_evals[split_label].append(ev_obj)
 
-            _emit_pruning_summary(pruning_records, out_root_dir)
+            _emit_pruning_and_cleaning_summaries(pruning_records, out_root_dir)
             _emit_split_and_global_summaries(
                 split_evals,
                 episode_records,
@@ -2321,7 +2959,6 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             )
 
     elif args.mode == "test":
-        # Functional Spec §2.2: strictly extract ONLY unlabeled episodes; labeled episodes remain completely unopened
         test_split = select_test_episodes(descriptors)
         test_descs = list(test_split.test_descriptors)
         if not test_descs:
@@ -2393,7 +3030,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 test_records.append(rec)
                 pruning_records.append(prune_rec)
 
-            _emit_pruning_summary(pruning_records, out_root_dir)
+            _emit_pruning_and_cleaning_summaries(pruning_records, out_root_dir)
             (out_root_dir / "test_episodes_summary.json").write_text(
                 _json_dumps({"episodes": test_records}),
                 encoding="utf-8",

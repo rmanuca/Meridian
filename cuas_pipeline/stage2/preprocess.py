@@ -1747,30 +1747,47 @@ def _has_identification_utility(
     """
     Identification Utility U_id(z_l) in {0, 1}:
     True if z_l originates from a priority cooperative/Cyber/RF identification channel,
-    carries non-trivial SAPIENT taxonomy/protocol/serial/frequency band, or matches FriendDroneList.
+    carries non-radar SAPIENT UAS taxonomy, or carries explicit serial/model/protocol/RF
+    band metadata (including FriendDroneList serials). Generic radar 'UAV'/'Air Vehicle'
+    labels do NOT grant U_id so isolated radar spikes and static radar clutter can be pruned.
     """
     cid = (meas.canonical_sensor_id or "").strip().upper()
     sid = (meas.sensor_id or "").strip().upper()
     if cid in PRIORITY_ID_SENSORS or sid in PRIORITY_ID_SENSORS or _is_primary_cyber_or_utm(meas):
         return True
     mod = (meas.modality or "").upper()
-    if "RADAR" not in mod and any(k in mod for k in ("CYBER", "UTM", "PASSIVE-RF")):
+    is_radar = "RADAR" in mod
+    if not is_radar and any(k in mod for k in ("CYBER", "UTM", "PASSIVE-RF")):
         return True
 
-    primary_lbl, _ = _extract_primary_classification(meas.raw_classification, meas.metadata)
-    if primary_lbl in UAS_POSITIVE_LABELS or primary_lbl == "air vehicle":
-        return True
+    if not is_radar:
+        primary_lbl, _ = _extract_primary_classification(meas.raw_classification, meas.metadata)
+        if primary_lbl in UAS_POSITIVE_LABELS or primary_lbl == "air vehicle":
+            return True
 
     if meas.metadata:
-        for key in ("serialNumber", "serial_number", "uavSerial", "serial"):
+        for key in ("serialNumber", "serial_number", "Serial Number", "uavSerial", "serial", "drone_id", "uas_id"):
             sv = normalize_friendly_serial(meas.metadata.get(key))
             if sv and sv.lower() not in ("unknown", "not applicable", "none", "nan"):
                 return True
-            if sv and sv in friendly_serial_set:
+            if sv and sv.upper() in friendly_serial_set:
                 return True
-        for key in ("uavModel", "uav_model", "protocol", "frequencyBand", "signal_frequency_band", "centerFrequency"):
+        for key in (
+            "uavModel",
+            "uav_model",
+            "protocol",
+            "frequencyBand",
+            "signal_frequency_band",
+            "centerFrequency",
+        ):
             val = meas.metadata.get(key)
-            if val is not None and str(val).strip().lower() not in ("", "unknown", "not applicable", "none", "nan"):
+            if val is not None and str(val).strip().lower() not in (
+                "",
+                "unknown",
+                "not applicable",
+                "none",
+                "nan",
+            ):
                 return True
     return False
 
@@ -1860,9 +1877,6 @@ def prune_low_utility_outliers(
     Stage 2 Pass C — Dual-Criterion Utility-Aware Outlier Pruning (v3.2):
     Drops detection z_l iff:
         K_drop(z_l) = H(z_l) OR (O(z_l) AND NOT U_id(z_l) AND NOT U_trk(z_l))
-    Eliminates hard physical/duplicate violations and isolated uninformative outliers while
-    strictly protecting sparse Cyber/UTM/RF identification anchors, SAPIENT/FriendDroneList
-    metadata rows, causal motion-corridor neighbors, and is_frozen_hold liveness rows.
     """
     eff_cfg = cfg or config
     eff_k_nn = int(k_nn if k_nn is not None else (eff_cfg.utility_k_nn if eff_cfg is not None else 10))
@@ -1926,7 +1940,9 @@ def prune_low_utility_outliers(
         return [], stats
 
     friendly_set: FrozenSet[str] = frozenset(
-        normalize_friendly_serial(s) for s in (friendly_serials or ()) if normalize_friendly_serial(s)
+        s_norm.upper()
+        for s in (friendly_serials or ())
+        if (s_norm := normalize_friendly_serial(s))
     )
 
     # 1. Hard validity & attribute-preserving exact deduplication H(z_l)
@@ -1948,7 +1964,6 @@ def prune_low_utility_outliers(
     deduped, n_exact_dups = deduplicate_exact_measurements(valid_pool)
     stats["dropped_hard_invalid"] += n_exact_dups
 
-    # Group per episode for isolated 4D k-NN & motion-corridor checks
     by_ep: Dict[EpisodeKey, List[int]] = defaultdict(list)
     for idx, m in enumerate(deduped):
         by_ep[(m.scenario_id, m.iteration_id)].append(idx)
@@ -1985,7 +2000,7 @@ def prune_low_utility_outliers(
         arr_has_u = np.asarray(has_u, dtype=bool)
         arr_t = np.asarray(proj_t, dtype=np.float64)
 
-        # 2. Statistical Outlier Indicator O(z_l) via 4D space-time k-NN + static_clutter_cell
+        # 2. Statistical Outlier Indicator O(z_l) via physical 4D space-time k-NN radius + static_clutter_cell
         is_stat_outlier = np.zeros(n_sp, dtype=bool)
         if n_sp >= 4:
             k_eff = max(1, min(eff_k_nn, n_sp - 1))
@@ -1994,11 +2009,7 @@ def prune_low_utility_outliers(
             dists, _ = tree_4d.query(pts_4d, k=k_eff + 1)
             knn_mean = np.mean(dists[:, 1:], axis=1) if k_eff > 1 else dists[:, 1]
             if eff_iso_min_dist_m > 0.0:
-                if n_sp >= 100:
-                    q_val = float(np.quantile(knn_mean, np.clip(eff_iso_quantile, 0.50, 0.999)))
-                    tau_iso = max(eff_iso_min_dist_m, q_val)
-                else:
-                    tau_iso = eff_iso_min_dist_m
+                tau_iso = eff_iso_min_dist_m
             else:
                 tau_iso = float(np.quantile(knn_mean, np.clip(eff_iso_quantile, 0.50, 0.999)))
             is_stat_outlier |= knn_mean > tau_iso
@@ -2007,7 +2018,6 @@ def prune_low_utility_outliers(
             if "static_clutter_cell" in deduped[glob_i].preprocess_flags:
                 is_stat_outlier[loc_j] = True
 
-        # Sort by time for fast O(N log N) motion-corridor neighbor lookup
         t_order = np.argsort(arr_t, kind="mergesort")
         t_sorted = arr_t[t_order]
         n_sorted = arr_n[t_order]
@@ -2022,13 +2032,11 @@ def prune_low_utility_outliers(
             glob_i = spatial_sub[loc_j]
             m = deduped[glob_i]
 
-            # Check Identification Utility U_id(z_l)
             u_id = _has_identification_utility(m, friendly_set)
             if u_id:
                 stats["protected_by_id_utility"] += 1
                 continue
 
-            # Check Tracking & Liveness Utility U_trk(z_l)
             is_frozen = ("is_frozen_hold" in m.preprocess_flags) or bool(
                 m.metadata and m.metadata.get("is_frozen_hold")
             )
