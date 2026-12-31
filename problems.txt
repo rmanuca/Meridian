@@ -1,6 +1,3 @@
-Testing started at 12:53 ...
-Launching unittests with arguments python -m unittest C:\Users\rmanu\Python\Meridian\cuas_pipeline\test_meridian_pipeline.py --quiet in C:\Users\rmanu\Python\Meridian\cuas_pipeline
-
 
 STDOUT:
 [Split] mode=train | train=['scenario_1_iteration_1'] | val=[] | ignored_unlabeled=[]
@@ -8,13 +5,23 @@ STDOUT:
 
 STDERR:
 Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2176, in train_model_on_episodes
-    post_res = postprocess_tracks_fn(
-        raw_fragments,
-    ...<3 lines>...
-        time_interpolation=False,
-    )
-TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 940, in _save_trained_artifact
+    res = artifact.to_json(out_path)
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\models.py", line 510, in to_json
+    rendered = json.dumps(self.to_dict(), indent=2)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 242, in dumps
+    **kw).encode(obj)
+          ~~~~~~^^^^^
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 202, in encode
+    chunks = self.iterencode(o, _one_shot=True)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 263, in iterencode
+    return _iterencode(o, 0)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 182, in default
+    raise TypeError(f'Object of type {o.__class__.__name__} '
+                    f'is not JSON serializable')
+TypeError: Object of type frozenset is not JSON serializable
+when serializing dict item 'friendly_serials'
+when serializing dict item 'postprocess_config'
 
 During handling of the above exception, another exception occurred:
 
@@ -22,21 +29,26 @@ Traceback (most recent call last):
   File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2404, in <module>
     main()
     ~~~~^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2244, in main
-    artifact = _invoke_train_model_on_episodes(
-        train_episodes=train_episodes,
-    ...<4 lines>...
-        disable_track_postprocess=bool(args.disable_track_postprocess),
-    )
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 1936, in _invoke_train_model_on_episodes
-    artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2184, in train_model_on_episodes
-    post_res = postprocess_tracks_fn(
-        raw_fragments,
-        cfg=eff_post_cfg,
-        time_interpolation=False,
-    )
-TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2263, in main
+    _save_trained_artifact(artifact, model_out_path, origin_lla_prior=campaign_origin_prior)
+    ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 942, in _save_trained_artifact
+    res = artifact.to_json()
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\models.py", line 510, in to_json
+    rendered = json.dumps(self.to_dict(), indent=2)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 242, in dumps
+    **kw).encode(obj)
+          ~~~~~~^^^^^
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 202, in encode
+    chunks = self.iterencode(o, _one_shot=True)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 263, in iterencode
+    return _iterencode(o, 0)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 182, in default
+    raise TypeError(f'Object of type {o.__class__.__name__} '
+                    f'is not JSON serializable')
+TypeError: Object of type frozenset is not JSON serializable
+when serializing dict item 'friendly_serials'
+when serializing dict item 'postprocess_config'
 
 0 != 1
 
@@ -54,13 +66,23 @@ AssertionError: 1 != 0 : STDOUT:
 
 STDERR:
 Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2176, in train_model_on_episodes
-    post_res = postprocess_tracks_fn(
-        raw_fragments,
-    ...<3 lines>...
-        time_interpolation=False,
-    )
-TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 940, in _save_trained_artifact
+    res = artifact.to_json(out_path)
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\models.py", line 510, in to_json
+    rendered = json.dumps(self.to_dict(), indent=2)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 242, in dumps
+    **kw).encode(obj)
+          ~~~~~~^^^^^
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 202, in encode
+    chunks = self.iterencode(o, _one_shot=True)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 263, in iterencode
+    return _iterencode(o, 0)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 182, in default
+    raise TypeError(f'Object of type {o.__class__.__name__} '
+                    f'is not JSON serializable')
+TypeError: Object of type frozenset is not JSON serializable
+when serializing dict item 'friendly_serials'
+when serializing dict item 'postprocess_config'
 
 During handling of the above exception, another exception occurred:
 
@@ -68,32 +90,47 @@ Traceback (most recent call last):
   File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2404, in <module>
     main()
     ~~~~^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2244, in main
-    artifact = _invoke_train_model_on_episodes(
-        train_episodes=train_episodes,
-    ...<4 lines>...
-        disable_track_postprocess=bool(args.disable_track_postprocess),
-    )
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 1936, in _invoke_train_model_on_episodes
-    artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2184, in train_model_on_episodes
-    post_res = postprocess_tracks_fn(
-        raw_fragments,
-        cfg=eff_post_cfg,
-        time_interpolation=False,
-    )
-TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2263, in main
+    _save_trained_artifact(artifact, model_out_path, origin_lla_prior=campaign_origin_prior)
+    ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 942, in _save_trained_artifact
+    res = artifact.to_json()
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\models.py", line 510, in to_json
+    rendered = json.dumps(self.to_dict(), indent=2)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 242, in dumps
+    **kw).encode(obj)
+          ~~~~~~^^^^^
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 202, in encode
+    chunks = self.iterencode(o, _one_shot=True)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 263, in iterencode
+    return _iterencode(o, 0)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 182, in default
+    raise TypeError(f'Object of type {o.__class__.__name__} '
+                    f'is not JSON serializable')
+TypeError: Object of type frozenset is not JSON serializable
+when serializing dict item 'friendly_serials'
+when serializing dict item 'postprocess_config'
 
 
 
 Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2176, in train_model_on_episodes
-    post_res = postprocess_tracks_fn(
-        raw_fragments,
-    ...<3 lines>...
-        time_interpolation=False,
-    )
-TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 940, in _save_trained_artifact
+    res = artifact.to_json(out_path)
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\models.py", line 510, in to_json
+    rendered = json.dumps(self.to_dict(), indent=2)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 242, in dumps
+    **kw).encode(obj)
+          ~~~~~~^^^^^
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 202, in encode
+    chunks = self.iterencode(o, _one_shot=True)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 263, in iterencode
+    return _iterencode(o, 0)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 182, in default
+    raise TypeError(f'Object of type {o.__class__.__name__} '
+                    f'is not JSON serializable')
+TypeError: Object of type frozenset is not JSON serializable
+when serializing dict item 'friendly_serials'
+when serializing dict item 'postprocess_config'
 
 During handling of the above exception, another exception occurred:
 
@@ -101,21 +138,26 @@ Traceback (most recent call last):
   File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2404, in <module>
     main()
     ~~~~^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2244, in main
-    artifact = _invoke_train_model_on_episodes(
-        train_episodes=train_episodes,
-    ...<4 lines>...
-        disable_track_postprocess=bool(args.disable_track_postprocess),
-    )
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 1936, in _invoke_train_model_on_episodes
-    artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2184, in train_model_on_episodes
-    post_res = postprocess_tracks_fn(
-        raw_fragments,
-        cfg=eff_post_cfg,
-        time_interpolation=False,
-    )
-TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2263, in main
+    _save_trained_artifact(artifact, model_out_path, origin_lla_prior=campaign_origin_prior)
+    ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 942, in _save_trained_artifact
+    res = artifact.to_json()
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\models.py", line 510, in to_json
+    rendered = json.dumps(self.to_dict(), indent=2)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 242, in dumps
+    **kw).encode(obj)
+          ~~~~~~^^^^^
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 202, in encode
+    chunks = self.iterencode(o, _one_shot=True)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 263, in iterencode
+    return _iterencode(o, 0)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 182, in default
+    raise TypeError(f'Object of type {o.__class__.__name__} '
+                    f'is not JSON serializable')
+TypeError: Object of type frozenset is not JSON serializable
+when serializing dict item 'friendly_serials'
+when serializing dict item 'postprocess_config'
 
 0 != 1
 
@@ -128,13 +170,23 @@ Traceback (most recent call last):
     self.assertEqual(proc_fit.returncode, 0, msg=proc_fit.stderr)
     ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 AssertionError: 1 != 0 : Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2176, in train_model_on_episodes
-    post_res = postprocess_tracks_fn(
-        raw_fragments,
-    ...<3 lines>...
-        time_interpolation=False,
-    )
-TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 940, in _save_trained_artifact
+    res = artifact.to_json(out_path)
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\models.py", line 510, in to_json
+    rendered = json.dumps(self.to_dict(), indent=2)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 242, in dumps
+    **kw).encode(obj)
+          ~~~~~~^^^^^
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 202, in encode
+    chunks = self.iterencode(o, _one_shot=True)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 263, in iterencode
+    return _iterencode(o, 0)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 182, in default
+    raise TypeError(f'Object of type {o.__class__.__name__} '
+                    f'is not JSON serializable')
+TypeError: Object of type frozenset is not JSON serializable
+when serializing dict item 'friendly_serials'
+when serializing dict item 'postprocess_config'
 
 During handling of the above exception, another exception occurred:
 
@@ -142,30 +194,27 @@ Traceback (most recent call last):
   File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2404, in <module>
     main()
     ~~~~^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2244, in main
-    artifact = _invoke_train_model_on_episodes(
-        train_episodes=train_episodes,
-    ...<4 lines>...
-        disable_track_postprocess=bool(args.disable_track_postprocess),
-    )
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 1936, in _invoke_train_model_on_episodes
-    artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2184, in train_model_on_episodes
-    post_res = postprocess_tracks_fn(
-        raw_fragments,
-        cfg=eff_post_cfg,
-        time_interpolation=False,
-    )
-TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2263, in main
+    _save_trained_artifact(artifact, model_out_path, origin_lla_prior=campaign_origin_prior)
+    ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 942, in _save_trained_artifact
+    res = artifact.to_json()
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\models.py", line 510, in to_json
+    rendered = json.dumps(self.to_dict(), indent=2)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 242, in dumps
+    **kw).encode(obj)
+          ~~~~~~^^^^^
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 202, in encode
+    chunks = self.iterencode(o, _one_shot=True)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 263, in iterencode
+    return _iterencode(o, 0)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 182, in default
+    raise TypeError(f'Object of type {o.__class__.__name__} '
+                    f'is not JSON serializable')
+TypeError: Object of type frozenset is not JSON serializable
+when serializing dict item 'friendly_serials'
+when serializing dict item 'postprocess_config'
 
-
-
-Failure
-Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\test_meridian_pipeline.py", line 3751, in test_eda_cli_end_to_end_csv_and_180dpi_png_artifacts
-    self.assertTrue(fp.is_file() and fp.stat().st_size > 150, msg=f"Missing or empty EDA output: {fp}")
-    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-AssertionError: False is not true : Missing or empty EDA output: C:\Users\rmanu\AppData\Local\Temp\tmp4_g2odis\eda_out\sensor_inventory_s3i1_dyn.csv
 
 [SKIP] Alpha_NJQL_CAMERA_240916_1055_1122.csv — placeholder constant range (1.00 m).
 [SKIP] Delta_ORFH_PASSIVE-RF_240916_1055_1123.csv — angle-only (rangeBearing_azimuth, no range column); sensor pose recorded.
@@ -177,13 +226,23 @@ STDOUT:
 
 STDERR:
 Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2176, in train_model_on_episodes
-    post_res = postprocess_tracks_fn(
-        raw_fragments,
-    ...<3 lines>...
-        time_interpolation=False,
-    )
-TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 940, in _save_trained_artifact
+    res = artifact.to_json(out_path)
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\models.py", line 510, in to_json
+    rendered = json.dumps(self.to_dict(), indent=2)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 242, in dumps
+    **kw).encode(obj)
+          ~~~~~~^^^^^
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 202, in encode
+    chunks = self.iterencode(o, _one_shot=True)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 263, in iterencode
+    return _iterencode(o, 0)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 182, in default
+    raise TypeError(f'Object of type {o.__class__.__name__} '
+                    f'is not JSON serializable')
+TypeError: Object of type frozenset is not JSON serializable
+when serializing dict item 'friendly_serials'
+when serializing dict item 'postprocess_config'
 
 During handling of the above exception, another exception occurred:
 
@@ -191,21 +250,26 @@ Traceback (most recent call last):
   File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2404, in <module>
     main()
     ~~~~^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2244, in main
-    artifact = _invoke_train_model_on_episodes(
-        train_episodes=train_episodes,
-    ...<4 lines>...
-        disable_track_postprocess=bool(args.disable_track_postprocess),
-    )
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 1936, in _invoke_train_model_on_episodes
-    artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2184, in train_model_on_episodes
-    post_res = postprocess_tracks_fn(
-        raw_fragments,
-        cfg=eff_post_cfg,
-        time_interpolation=False,
-    )
-TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2263, in main
+    _save_trained_artifact(artifact, model_out_path, origin_lla_prior=campaign_origin_prior)
+    ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 942, in _save_trained_artifact
+    res = artifact.to_json()
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\models.py", line 510, in to_json
+    rendered = json.dumps(self.to_dict(), indent=2)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 242, in dumps
+    **kw).encode(obj)
+          ~~~~~~^^^^^
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 202, in encode
+    chunks = self.iterencode(o, _one_shot=True)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 263, in iterencode
+    return _iterencode(o, 0)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 182, in default
+    raise TypeError(f'Object of type {o.__class__.__name__} '
+                    f'is not JSON serializable')
+TypeError: Object of type frozenset is not JSON serializable
+when serializing dict item 'friendly_serials'
+when serializing dict item 'postprocess_config'
 
 0 != 1
 
@@ -223,13 +287,23 @@ AssertionError: 1 != 0 : STDOUT:
 
 STDERR:
 Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2176, in train_model_on_episodes
-    post_res = postprocess_tracks_fn(
-        raw_fragments,
-    ...<3 lines>...
-        time_interpolation=False,
-    )
-TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 940, in _save_trained_artifact
+    res = artifact.to_json(out_path)
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\models.py", line 510, in to_json
+    rendered = json.dumps(self.to_dict(), indent=2)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 242, in dumps
+    **kw).encode(obj)
+          ~~~~~~^^^^^
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 202, in encode
+    chunks = self.iterencode(o, _one_shot=True)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 263, in iterencode
+    return _iterencode(o, 0)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 182, in default
+    raise TypeError(f'Object of type {o.__class__.__name__} '
+                    f'is not JSON serializable')
+TypeError: Object of type frozenset is not JSON serializable
+when serializing dict item 'friendly_serials'
+when serializing dict item 'postprocess_config'
 
 During handling of the above exception, another exception occurred:
 
@@ -237,21 +311,26 @@ Traceback (most recent call last):
   File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2404, in <module>
     main()
     ~~~~^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2244, in main
-    artifact = _invoke_train_model_on_episodes(
-        train_episodes=train_episodes,
-    ...<4 lines>...
-        disable_track_postprocess=bool(args.disable_track_postprocess),
-    )
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 1936, in _invoke_train_model_on_episodes
-    artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2184, in train_model_on_episodes
-    post_res = postprocess_tracks_fn(
-        raw_fragments,
-        cfg=eff_post_cfg,
-        time_interpolation=False,
-    )
-TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2263, in main
+    _save_trained_artifact(artifact, model_out_path, origin_lla_prior=campaign_origin_prior)
+    ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 942, in _save_trained_artifact
+    res = artifact.to_json()
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\models.py", line 510, in to_json
+    rendered = json.dumps(self.to_dict(), indent=2)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 242, in dumps
+    **kw).encode(obj)
+          ~~~~~~^^^^^
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 202, in encode
+    chunks = self.iterencode(o, _one_shot=True)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 263, in iterencode
+    return _iterencode(o, 0)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 182, in default
+    raise TypeError(f'Object of type {o.__class__.__name__} '
+                    f'is not JSON serializable')
+TypeError: Object of type frozenset is not JSON serializable
+when serializing dict item 'friendly_serials'
+when serializing dict item 'postprocess_config'
 
 
 
@@ -261,13 +340,23 @@ STDOUT:
 
 STDERR:
 Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2176, in train_model_on_episodes
-    post_res = postprocess_tracks_fn(
-        raw_fragments,
-    ...<3 lines>...
-        time_interpolation=False,
-    )
-TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 940, in _save_trained_artifact
+    res = artifact.to_json(out_path)
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\models.py", line 510, in to_json
+    rendered = json.dumps(self.to_dict(), indent=2)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 242, in dumps
+    **kw).encode(obj)
+          ~~~~~~^^^^^
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 202, in encode
+    chunks = self.iterencode(o, _one_shot=True)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 263, in iterencode
+    return _iterencode(o, 0)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 182, in default
+    raise TypeError(f'Object of type {o.__class__.__name__} '
+                    f'is not JSON serializable')
+TypeError: Object of type frozenset is not JSON serializable
+when serializing dict item 'friendly_serials'
+when serializing dict item 'postprocess_config'
 
 During handling of the above exception, another exception occurred:
 
@@ -275,21 +364,26 @@ Traceback (most recent call last):
   File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2404, in <module>
     main()
     ~~~~^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2244, in main
-    artifact = _invoke_train_model_on_episodes(
-        train_episodes=train_episodes,
-    ...<4 lines>...
-        disable_track_postprocess=bool(args.disable_track_postprocess),
-    )
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 1936, in _invoke_train_model_on_episodes
-    artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2184, in train_model_on_episodes
-    post_res = postprocess_tracks_fn(
-        raw_fragments,
-        cfg=eff_post_cfg,
-        time_interpolation=False,
-    )
-TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2263, in main
+    _save_trained_artifact(artifact, model_out_path, origin_lla_prior=campaign_origin_prior)
+    ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 942, in _save_trained_artifact
+    res = artifact.to_json()
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\models.py", line 510, in to_json
+    rendered = json.dumps(self.to_dict(), indent=2)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 242, in dumps
+    **kw).encode(obj)
+          ~~~~~~^^^^^
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 202, in encode
+    chunks = self.iterencode(o, _one_shot=True)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 263, in iterencode
+    return _iterencode(o, 0)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 182, in default
+    raise TypeError(f'Object of type {o.__class__.__name__} '
+                    f'is not JSON serializable')
+TypeError: Object of type frozenset is not JSON serializable
+when serializing dict item 'friendly_serials'
+when serializing dict item 'postprocess_config'
 
 0 != 1
 
@@ -307,13 +401,23 @@ AssertionError: 1 != 0 : STDOUT:
 
 STDERR:
 Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2176, in train_model_on_episodes
-    post_res = postprocess_tracks_fn(
-        raw_fragments,
-    ...<3 lines>...
-        time_interpolation=False,
-    )
-TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 940, in _save_trained_artifact
+    res = artifact.to_json(out_path)
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\models.py", line 510, in to_json
+    rendered = json.dumps(self.to_dict(), indent=2)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 242, in dumps
+    **kw).encode(obj)
+          ~~~~~~^^^^^
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 202, in encode
+    chunks = self.iterencode(o, _one_shot=True)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 263, in iterencode
+    return _iterencode(o, 0)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 182, in default
+    raise TypeError(f'Object of type {o.__class__.__name__} '
+                    f'is not JSON serializable')
+TypeError: Object of type frozenset is not JSON serializable
+when serializing dict item 'friendly_serials'
+when serializing dict item 'postprocess_config'
 
 During handling of the above exception, another exception occurred:
 
@@ -321,45 +425,50 @@ Traceback (most recent call last):
   File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2404, in <module>
     main()
     ~~~~^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2244, in main
-    artifact = _invoke_train_model_on_episodes(
-        train_episodes=train_episodes,
-    ...<4 lines>...
-        disable_track_postprocess=bool(args.disable_track_postprocess),
-    )
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 1936, in _invoke_train_model_on_episodes
-    artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2184, in train_model_on_episodes
-    post_res = postprocess_tracks_fn(
-        raw_fragments,
-        cfg=eff_post_cfg,
-        time_interpolation=False,
-    )
-TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2263, in main
+    _save_trained_artifact(artifact, model_out_path, origin_lla_prior=campaign_origin_prior)
+    ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 942, in _save_trained_artifact
+    res = artifact.to_json()
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\models.py", line 510, in to_json
+    rendered = json.dumps(self.to_dict(), indent=2)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 242, in dumps
+    **kw).encode(obj)
+          ~~~~~~^^^^^
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 202, in encode
+    chunks = self.iterencode(o, _one_shot=True)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 263, in iterencode
+    return _iterencode(o, 0)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 182, in default
+    raise TypeError(f'Object of type {o.__class__.__name__} '
+                    f'is not JSON serializable')
+TypeError: Object of type frozenset is not JSON serializable
+when serializing dict item 'friendly_serials'
+when serializing dict item 'postprocess_config'
 
 
 
 
-3 != 4
+0 != 2
 
-Expected :4
-Actual   :3
+Expected :2
+Actual   :0
 <Click to see difference>
 
 Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\test_meridian_pipeline.py", line 2511, in test_native_staggered_scans_epoch_window_gnss_gap_exemption_and_grid_autodetect
-    self.assertEqual(rep_auto["meta"]["telemetry_gap_exempted_detections"], 3)
-    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-AssertionError: 4 != 3
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\test_meridian_pipeline.py", line 2513, in test_native_staggered_scans_epoch_window_gnss_gap_exemption_and_grid_autodetect
+    self.assertEqual(rep_auto["clear_mot"]["FP_false"], 0)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 2 != 0
 
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpnl7cx5du\empty_pr\precision_recall_curve.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpnl7cx5du\empty_pr\threshold_extensions_spatial_angular.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpnl7cx5du\plots_test\scenario_2_iteration_1\trajectories_gt_vs_identified.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpnl7cx5du\plots_test\scenario_2_iteration_1\diagnostics_error_nees.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpnl7cx5du\plots_tv\scenario_1_iteration_1\trajectories_gt_vs_identified.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpnl7cx5du\plots_tv\scenario_1_iteration_1\diagnostics_error_nees.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmp6_nq4ar5\pr_plots\precision_recall_curve.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmp6_nq4ar5\pr_plots\threshold_extensions_spatial_angular.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmplet0l283\empty_pr\precision_recall_curve.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmplet0l283\empty_pr\threshold_extensions_spatial_angular.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmplet0l283\plots_test\scenario_2_iteration_1\trajectories_gt_vs_identified.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmplet0l283\plots_test\scenario_2_iteration_1\diagnostics_error_nees.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmplet0l283\plots_tv\scenario_1_iteration_1\trajectories_gt_vs_identified.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmplet0l283\plots_tv\scenario_1_iteration_1\diagnostics_error_nees.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmpva3fq3id\pr_plots\precision_recall_curve.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmpva3fq3id\pr_plots\threshold_extensions_spatial_angular.png
 
 STDOUT:
 [Split] mode=train_val | train=['scenario_1_iteration_1', 'scenario_3_iteration_1', 'scenario_3_iteration_2'] | val=['scenario_3_iteration_3'] | ignored_unlabeled=[]
@@ -367,13 +476,23 @@ STDOUT:
 
 STDERR:
 Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2176, in train_model_on_episodes
-    post_res = postprocess_tracks_fn(
-        raw_fragments,
-    ...<3 lines>...
-        time_interpolation=False,
-    )
-TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 940, in _save_trained_artifact
+    res = artifact.to_json(out_path)
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\models.py", line 510, in to_json
+    rendered = json.dumps(self.to_dict(), indent=2)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 242, in dumps
+    **kw).encode(obj)
+          ~~~~~~^^^^^
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 202, in encode
+    chunks = self.iterencode(o, _one_shot=True)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 263, in iterencode
+    return _iterencode(o, 0)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 182, in default
+    raise TypeError(f'Object of type {o.__class__.__name__} '
+                    f'is not JSON serializable')
+TypeError: Object of type frozenset is not JSON serializable
+when serializing dict item 'friendly_serials'
+when serializing dict item 'postprocess_config'
 
 During handling of the above exception, another exception occurred:
 
@@ -381,21 +500,26 @@ Traceback (most recent call last):
   File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2404, in <module>
     main()
     ~~~~^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2244, in main
-    artifact = _invoke_train_model_on_episodes(
-        train_episodes=train_episodes,
-    ...<4 lines>...
-        disable_track_postprocess=bool(args.disable_track_postprocess),
-    )
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 1936, in _invoke_train_model_on_episodes
-    artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2184, in train_model_on_episodes
-    post_res = postprocess_tracks_fn(
-        raw_fragments,
-        cfg=eff_post_cfg,
-        time_interpolation=False,
-    )
-TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2263, in main
+    _save_trained_artifact(artifact, model_out_path, origin_lla_prior=campaign_origin_prior)
+    ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 942, in _save_trained_artifact
+    res = artifact.to_json()
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\models.py", line 510, in to_json
+    rendered = json.dumps(self.to_dict(), indent=2)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 242, in dumps
+    **kw).encode(obj)
+          ~~~~~~^^^^^
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 202, in encode
+    chunks = self.iterencode(o, _one_shot=True)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 263, in iterencode
+    return _iterencode(o, 0)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 182, in default
+    raise TypeError(f'Object of type {o.__class__.__name__} '
+                    f'is not JSON serializable')
+TypeError: Object of type frozenset is not JSON serializable
+when serializing dict item 'friendly_serials'
+when serializing dict item 'postprocess_config'
 
 0 != 1
 
@@ -413,13 +537,23 @@ AssertionError: 1 != 0 : STDOUT:
 
 STDERR:
 Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2176, in train_model_on_episodes
-    post_res = postprocess_tracks_fn(
-        raw_fragments,
-    ...<3 lines>...
-        time_interpolation=False,
-    )
-TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 940, in _save_trained_artifact
+    res = artifact.to_json(out_path)
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\models.py", line 510, in to_json
+    rendered = json.dumps(self.to_dict(), indent=2)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 242, in dumps
+    **kw).encode(obj)
+          ~~~~~~^^^^^
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 202, in encode
+    chunks = self.iterencode(o, _one_shot=True)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 263, in iterencode
+    return _iterencode(o, 0)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 182, in default
+    raise TypeError(f'Object of type {o.__class__.__name__} '
+                    f'is not JSON serializable')
+TypeError: Object of type frozenset is not JSON serializable
+when serializing dict item 'friendly_serials'
+when serializing dict item 'postprocess_config'
 
 During handling of the above exception, another exception occurred:
 
@@ -427,29 +561,29 @@ Traceback (most recent call last):
   File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2404, in <module>
     main()
     ~~~~^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2244, in main
-    artifact = _invoke_train_model_on_episodes(
-        train_episodes=train_episodes,
-    ...<4 lines>...
-        disable_track_postprocess=bool(args.disable_track_postprocess),
-    )
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 1936, in _invoke_train_model_on_episodes
-    artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2184, in train_model_on_episodes
-    post_res = postprocess_tracks_fn(
-        raw_fragments,
-        cfg=eff_post_cfg,
-        time_interpolation=False,
-    )
-TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 2263, in main
+    _save_trained_artifact(artifact, model_out_path, origin_lla_prior=campaign_origin_prior)
+    ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 942, in _save_trained_artifact
+    res = artifact.to_json()
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\models.py", line 510, in to_json
+    rendered = json.dumps(self.to_dict(), indent=2)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 242, in dumps
+    **kw).encode(obj)
+          ~~~~~~^^^^^
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 202, in encode
+    chunks = self.iterencode(o, _one_shot=True)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 263, in iterencode
+    return _iterencode(o, 0)
+  File "C:\Users\rmanu\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 182, in default
+    raise TypeError(f'Object of type {o.__class__.__name__} '
+                    f'is not JSON serializable')
+TypeError: Object of type frozenset is not JSON serializable
+when serializing dict item 'friendly_serials'
+when serializing dict item 'postprocess_config'
 
 
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpltjwn2cs\plots_labeled\trajectories_gt_vs_identified.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpltjwn2cs\plots_labeled\diagnostics_error_nees.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpltjwn2cs\plots_unlabeled_empty\trajectories_gt_vs_identified.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpltjwn2cs\plots_unlabeled_empty\diagnostics_error_nees.png
-
-
-Ran 49 tests in 28.017s
-
-FAILED (failures=7)
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmpf735u5ey\plots_labeled\trajectories_gt_vs_identified.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmpf735u5ey\plots_labeled\diagnostics_error_nees.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmpf735u5ey\plots_unlabeled_empty\trajectories_gt_vs_identified.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmpf735u5ey\plots_unlabeled_empty\diagnostics_error_nees.png

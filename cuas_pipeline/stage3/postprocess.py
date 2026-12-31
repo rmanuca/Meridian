@@ -1233,7 +1233,7 @@ def postprocess_tracks(
     fragments: Sequence[TrackFragment],
     raw_measurements: Optional[Sequence[CanonicalMeasurement]] = None,
     *,
-    config: PostprocessConfig = PostprocessConfig(),
+    cfg: PostprocessConfig = PostprocessConfig(),
     imm_params: Optional[Any] = None,
     time_interpolation: bool = False,
     grid_timestamps_ns: Optional[Sequence[int]] = None,
@@ -1263,13 +1263,13 @@ def postprocess_tracks(
     smoother = _Joint7DIMMSmoother(imm_params=imm_params)
 
     chains: List[Tuple[List[TrackFragment], List[float]]] = []
-    if config.enable_stitching and M >= 2:
+    if cfg.enable_stitching and M >= 2:
         BIG_COST = 1e9
         cost_mat = np.full((M, 2 * M), BIG_COST, dtype=np.float64)
         for a in range(M):
-            cost_mat[a, M + a] = config.stitch_unlinked_cost
+            cost_mat[a, M + a] = cfg.stitch_unlinked_cost
             for b in range(a + 1, M):
-                c_ab = _evaluate_edge_cost(ordered[a], ordered[b], smoother, config)
+                c_ab = _evaluate_edge_cost(ordered[a], ordered[b], smoother, cfg)
                 if c_ab is not None:
                     cost_mat[a, b] = c_ab
                     report.n_candidate_edges += 1
@@ -1278,7 +1278,7 @@ def postprocess_tracks(
         succ: Dict[int, Tuple[int, float]] = {}
         pred: Set[int] = set()
         for r, c in zip(row_ind, col_ind):
-            if c < M and cost_mat[r, c] < config.stitch_unlinked_cost:
+            if c < M and cost_mat[r, c] < cfg.stitch_unlinked_cost:
                 succ[int(r)] = (int(c), float(cost_mat[r, c]))
                 pred.add(int(c))
                 report.n_links_assigned += 1
@@ -1306,7 +1306,7 @@ def postprocess_tracks(
                 c_costs,
                 raw_measurements,
                 smoother,
-                config,
+                cfg,
                 report,
                 time_interpolation=time_interpolation,
                 grid_timestamps_ns=grid_timestamps_ns,
@@ -1315,12 +1315,12 @@ def postprocess_tracks(
     report.n_tracks_after_stitch = len(reconstructed)
 
     # Step 5: Covariance-trace & cooperative-exempt short-track pruning
-    friendly_set = frozenset(_normalize_serial(s) for s in config.friendly_serials if _normalize_serial(s))
+    friendly_set = frozenset(_normalize_serial(s) for s in cfg.friendly_serials if _normalize_serial(s))
     surviving: List[TrackFragment] = []
 
     for trk in reconstructed:
         traces = np.trace(trk.covs_7d[:, :3, :3], axis1=1, axis2=2)
-        ok_trace = traces <= config.max_export_cov_trace_m2
+        ok_trace = traces <= cfg.max_export_cov_trace_m2
         if not np.any(ok_trace):
             report.n_high_cov_tracks_dropped += 1
             report.n_samples_dropped += int(trk.timestamps_ns.size)
@@ -1333,12 +1333,12 @@ def postprocess_tracks(
             trk.states_7d = trk.states_7d[ok_trace]
             trk.covs_7d = trk.covs_7d[ok_trace]
 
-        if config.enable_short_track_pruning:
+        if cfg.enable_short_track_pruning:
             dur_s = trk.duration_s
             hits = trk.effective_hits
             is_coop = _is_cooperative_track(trk, friendly_set)
-            meets_std = (dur_s >= config.min_track_duration_s) and (hits >= config.min_track_hits)
-            meets_coop = is_coop and (dur_s >= config.min_coop_duration_s) and (hits >= config.min_coop_hits)
+            meets_std = (dur_s >= cfg.min_track_duration_s) and (hits >= cfg.min_track_hits)
+            meets_coop = is_coop and (dur_s >= cfg.min_coop_duration_s) and (hits >= cfg.min_coop_hits)
 
             if not (meets_std or meets_coop):
                 report.n_short_tracks_dropped += 1

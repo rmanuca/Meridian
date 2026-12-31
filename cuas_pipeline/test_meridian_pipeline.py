@@ -3420,7 +3420,7 @@ class TestStage35TrackletPostprocess(unittest.TestCase):
         frag_a = self._make_linear_fragment(uid_a, [0.0, 1.0, 2.0, 3.0, 4.0], p0, vel, confirmed=True)
         frag_b = self._make_linear_fragment(uid_b, [14.0, 15.0, 16.0, 17.0, 18.0], p0, vel, confirmed=False)
 
-        out, rep = postprocess_tracks([frag_b, frag_a], config=PostprocessConfig(), time_interpolation=False)
+        out, rep = postprocess_tracks([frag_b, frag_a], cfg=PostprocessConfig(), time_interpolation=False)
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0].track_uuid, uid_a)
         self.assertEqual(rep.n_links_accepted, 1)
@@ -3466,7 +3466,7 @@ class TestStage35TrackletPostprocess(unittest.TestCase):
             m.R = np.diag([1.0, 1.0, 1.0, 0.5, 0.5, 0.5])
         fb_bad.covs_7d[:, :3, :3] = np.eye(3) * 0.25
         cfg_strict = PostprocessConfig(stitch_fit_rmse_m=20.0, stitch_fit_chi2_3d=3.0)
-        out_bad, rep_bad = postprocess_tracks([fa_bad, fb_bad], config=cfg_strict)
+        out_bad, rep_bad = postprocess_tracks([fa_bad, fb_bad], cfg=cfg_strict)
         self.assertEqual(len(out_bad), 2)
         self.assertGreaterEqual(rep_bad.n_links_rejected_fit, 1)
 
@@ -3496,7 +3496,7 @@ class TestStage35TrackletPostprocess(unittest.TestCase):
             + float(np.sum((frag_b.states_7d[0, :3] - true_beg_b) ** 2))
         ))
 
-        stitched, rep = postprocess_tracks([frag_a, frag_b], config=PostprocessConfig(post_smooth_stitched=True))
+        stitched, rep = postprocess_tracks([frag_a, frag_b], cfg=PostprocessConfig(post_smooth_stitched=True))
         self.assertEqual(len(stitched), 1)
         self.assertEqual(rep.n_links_accepted, 1)
 
@@ -3531,7 +3531,7 @@ class TestStage35TrackletPostprocess(unittest.TestCase):
         )
 
         cfg = PostprocessConfig(friendly_serials=frozenset({"1748FEV2HL7824051124"}))
-        surviving, rep = postprocess_tracks([f_short_clutter, f_short_coop, f_valid_uav], config=cfg)
+        surviving, rep = postprocess_tracks([f_short_clutter, f_short_coop, f_valid_uav], cfg=cfg)
         self.assertEqual(len(surviving), 2)
         self.assertEqual(rep.n_short_tracks_dropped, 1)
         self.assertEqual(rep.n_coop_tracks_exempted, 1)
