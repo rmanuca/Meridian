@@ -41,6 +41,8 @@ ELLIPSOID_DATUM_PATTERNS = (
     r"\bepsg\s*:?\s*4979\b",
 )
 
+_RAD_COORD_SYS_RE = re.compile(r"(?:^|[^A-Z])RAD(?:IAN)?S?(?:[^A-Z]|$)")
+
 _COMPILED_MSL_PATTERNS: Tuple[re.Pattern[str], ...] = tuple(
     re.compile(pat) for pat in MSL_DATUM_PATTERNS
 )
@@ -513,6 +515,144 @@ def _maybe_downcast_alt0_cyber_rf_in_place(
         meas.preprocess_flags.append("alt0_cyber_rf_downcast_pos2d")
     return True
 
+
+def _rescue_radians_lla_in_place(
+    measurements: Sequence[CanonicalMeasurement],
+    frame: Optional[LocalNEUFrame],
+) -> int:
+    """
+    Detect and repair LLA measurements whose coord_system specifies radians
+    (e.g. LOCATION_COORDINATE_SYSTEM_LAT_LNG_RAD_M on Delta_EGOI) but were
+    projected into LocalNEUFrame using raw radian values as degrees.
+    """
+    if frame is None or not measurements:
+        return 0
+
+    lat0 = float(frame.origin_lat_deg)
+    lon0 = float(frame.origin_lon_deg)
+    rad_lat_lim = 0.5 * math.pi + 1e-4
+    rad_lon_lim = math.pi + 1e-4
+
+    groups: Dict[Tuple[Optional[int], Optional[int], str], List[CanonicalMeasurement]] = defaultdict(list)
+    for m in measurements:
+        if "radians_lla_repaired" in m.preprocess_flags:
+            continue
+        cs_u = str(m.coord_system or "").upper()
+        if not cs_u or not _RAD_COORD_SYS_RE.search(cs_u):
+            continue
+        if any(tok in cs_u for tok in ("RANGE", "AZIMUTH", "BEARING", "POLAR", "SPHERICAL")):
+            continue
+        src_file = str(m.metadata.get("source_file", "")).strip() if m.metadata else ""
+        key_str = src_file or (
+            f"{(m.team or '').strip().upper()}_"
+            f"{(m.canonical_sensor_id or m.sensor_id or '').strip().upper()}_"
+            f"{m.meas_type.value}"
+        )
+        groups[(m.scenario_id, m.iteration_id, key_str)].append(m)
+
+    repaired_events = 0
+    for _, grp in groups.items():
+        # 1. Sensor poses (check against origin in both direct and swapped radian->deg order)
+        pose_records: List[Tuple[CanonicalMeasurement, float, float, float]] = []
+        for m in grp:
+            if (
+                "radians_sensor_lla_repaired" not in m.preprocess_flags
+                and m.sensor_lla.size == 3
+                and np.all(np.isfinite(m.sensor_lla))
+                and not _is_null_island_lla(m.sensor_lla)
+            ):
+                s_la, s_lo, s_al = float(m.sensor_lla[0]), float(m.sensor_lla[1]), float(m.sensor_lla[2])
+                if abs(s_la) <= rad_lat_lim and abs(s_lo) <= rad_lon_lim:
+                    pose_records.append((m, s_la, s_lo, s_al))
+
+        if pose_records:
+            s_la_arr = np.asarray([r[1] for r in pose_records], dtype=np.float64)
+            s_lo_arr = np.asarray([r[2] for r in pose_records], dtype=np.float64)
+            med_la, med_lo = float(np.median(s_la_arr)), float(np.median(s_lo_arr))
+            med_d_orig = math.hypot(med_la - lat0, med_lo - lon0)
+            med_deg_la, med_deg_lo = math.degrees(med_la), math.degrees(med_lo)
+            med_d_deg = min(
+                math.hypot(med_deg_la - lat0, med_deg_lo - lon0),
+                math.hypot(med_deg_lo - lat0, med_deg_la - lon0),
+            )
+            if med_d_orig > 1.0 and med_d_deg < 5.0 and med_d_deg < 0.25 * med_d_orig:
+                for m, s_la, s_lo, s_al in pose_records:
+                    new_s_la = math.degrees(s_la)
+                    new_s_lo = math.degrees(s_lo)
+                    m.sensor_lla = np.array([new_s_la, new_s_lo, s_al], dtype=np.float64)
+                    m.sensor_neu = np.asarray(
+                        frame.lla_to_neu(new_s_la, new_s_lo, s_al), dtype=np.float64
+                    ).ravel()
+                    if "radians_sensor_lla_repaired" not in m.preprocess_flags:
+                        m.preprocess_flags.append("radians_sensor_lla_repaired")
+
+        # 2. Target LLA coordinates
+        tgt_records: List[Tuple[CanonicalMeasurement, float, float, float]] = []
+        for m in grp:
+            if m.meas_type not in _CARTESIAN_POS_MEAS_TYPES or m.z.size < 2 or not np.all(np.isfinite(m.z[:2])):
+                continue
+            if m.metadata and "raw_lat_deg" in m.metadata and "raw_lon_deg" in m.metadata:
+                la_t = float(m.metadata["raw_lat_deg"])
+                lo_t = float(m.metadata["raw_lon_deg"])
+                al_t = float(m.metadata.get("raw_alt_m", frame.origin_alt_m))
+            else:
+                u_tmp = (
+                    float(m.z[2])
+                    if (m.meas_type != MeasurementType.POS_2D and m.z.size >= 3 and np.isfinite(m.z[2]))
+                    else 0.0
+                )
+                lla_ing = np.asarray(
+                    frame.neu_to_lla(np.array([float(m.z[0]), float(m.z[1]), u_tmp], dtype=np.float64)),
+                    dtype=np.float64,
+                ).ravel()
+                la_t, lo_t, al_t = float(lla_ing[0]), float(lla_ing[1]), float(lla_ing[2])
+            if np.isfinite(la_t) and np.isfinite(lo_t) and abs(la_t) <= rad_lat_lim and abs(lo_t) <= rad_lon_lim:
+                tgt_records.append((m, la_t, lo_t, al_t))
+
+        if not tgt_records:
+            continue
+
+        la_arr = np.asarray([r[1] for r in tgt_records], dtype=np.float64)
+        lo_arr = np.asarray([r[2] for r in tgt_records], dtype=np.float64)
+        med_t_la, med_t_lo = float(np.median(la_arr)), float(np.median(lo_arr))
+        med_d_orig = math.hypot(med_t_la - lat0, med_t_lo - lon0)
+        med_deg_la, med_deg_lo = math.degrees(med_t_la), math.degrees(med_t_lo)
+        med_d_deg = min(
+            math.hypot(med_deg_la - lat0, med_deg_lo - lon0),
+            math.hypot(med_deg_lo - lat0, med_deg_la - lon0),
+        )
+        whole_file_rad = (med_d_orig > 1.0 and med_d_deg < 5.0 and med_d_deg < 0.25 * med_d_orig)
+
+        for m, la_t, lo_t, al_t in tgt_records:
+            d_orig = math.hypot(la_t - lat0, lo_t - lon0)
+            deg_la, deg_lo = math.degrees(la_t), math.degrees(lo_t)
+            d_deg = min(
+                math.hypot(deg_la - lat0, deg_lo - lon0),
+                math.hypot(deg_lo - lat0, deg_la - lon0),
+            )
+            if whole_file_rad or (d_orig > 1.0 and d_deg < 5.0 and d_deg < 0.25 * d_orig):
+                fixed_neu = np.asarray(frame.lla_to_neu(deg_la, deg_lo, al_t), dtype=np.float64).ravel()
+                m.z[0] = fixed_neu[0]
+                m.z[1] = fixed_neu[1]
+                if m.meas_type != MeasurementType.POS_2D and m.z.size >= 3:
+                    m.z[2] = fixed_neu[2]
+                if m.metadata is None:
+                    m.metadata = {}
+                m.metadata["raw_lat_deg"] = deg_la
+                m.metadata["raw_lon_deg"] = deg_lo
+                m.metadata["alt_m"] = float(al_t)
+                if m.R is not None or m.reported_stds is not None:
+                    # Drop potentially radian-scaled covariance so calibration/defaults apply safely
+                    m.R = None
+                    m.reported_stds = None
+                    if "radians_lla_R_cleared" not in m.preprocess_flags:
+                        m.preprocess_flags.append("radians_lla_R_cleared")
+                if "radians_lla_repaired" not in m.preprocess_flags:
+                    m.preprocess_flags.append("radians_lla_repaired")
+                repaired_events += 1
+
+    return repaired_events
+    
 
 def rescue_mirror_swap_by_file(
     measurements: Sequence[CanonicalMeasurement],
@@ -2109,10 +2249,11 @@ def sanitize_and_harmonize(
     cfg: Optional[PreprocessConfig] = None,
 ) -> Tuple[List[CanonicalMeasurement], PreprocessReport]:
     """
-    Stage 2 Pass A (non-mutating): MSL-to-WGS 84 ellipsoidal datum harmonization,
-    per-file mirror-swap consensus repair, constant-range camera downgrade, alt=0 Cyber/RF
-    POS_2D downcast, optional C-UAS domain gate, rich-attribute exact dedup, frozen-hold
-    R-inflation tagging, and physical sanity filtering.
+    Stage 2 Pass A (non-mutating): radian-LLA rescue (LAT_LNG_RAD_M), MSL-to-WGS 84
+    ellipsoidal datum harmonization, per-file mirror-swap consensus repair,
+    constant-range camera downgrade, alt=0 Cyber/RF POS_2D downcast, optional
+    C-UAS domain gate, rich-attribute exact dedup, frozen-hold R-inflation tagging,
+    and physical sanity filtering.
     """
     cfg = cfg or PreprocessConfig()
     report = PreprocessReport(input_events=len(measurements))
@@ -2139,12 +2280,19 @@ def sanitize_and_harmonize(
     for orig in measurements:
         m = _clone_measurement(orig)
         _handle_null_sensor_pose_on_absolute_target(m)
-        t_adj, s_adj = False, False
-        if cfg.apply_msl_to_wgs84 and abs(undulation_m) > 1e-3:
-            t_adj, s_adj = _apply_msl_harmonization_in_place(m, frame, undulation_m)
-        cloned_with_adj.append((m, t_adj, s_adj))
+        cloned_with_adj.append((m, False, False))
 
     cloned_events = [item[0] for item in cloned_with_adj]
+
+    # Rescue unconverted radian LLA coordinates (e.g. LOCATION_COORDINATE_SYSTEM_LAT_LNG_RAD_M
+    # on Delta_EGOI) BEFORE MSL harmonization, mirror-swap consensus, and geofence filtering.
+    _rescue_radians_lla_in_place(cloned_events, frame)
+
+    if cfg.apply_msl_to_wgs84 and abs(undulation_m) > 1e-3:
+        cloned_with_adj = [
+            (m, *_apply_msl_harmonization_in_place(m, frame, undulation_m))
+            for m in cloned_events
+        ]
 
     if cfg.enable_per_file_mirror_swap or cfg.force_swap_lat_lon:
         report.per_file_swap_repaired_events = rescue_mirror_swap_by_file(

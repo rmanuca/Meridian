@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from decimal import Decimal, InvalidOperation
 import io
+import math
 from pathlib import Path, PurePosixPath
 import random
 import re
@@ -63,6 +64,10 @@ PLACEHOLDER_CONST_RANGE_BY_SENSOR: Dict[str, float] = {
     "NJQL": 1.0,
     "FGIX": 200.0,
 }
+
+# Word-boundary matcher for radian coordinateSystem tags (never matches 'RADAR').
+_RAD_COORD_SYS_RE = re.compile(r"(?:^|[^A-Z])RAD(?:IAN)?S?(?:[^A-Z]|$)")
+_POLAR_COORD_SYS_TOKENS = ("RANGE", "AZIMUTH", "BEARING", "POLAR", "SPHERICAL")
 
 
 def _read_csv_bytes_robust(raw_bytes: bytes) -> pd.DataFrame:
@@ -1328,6 +1333,8 @@ def detect_error_is_degrees(
     coord_sys: Optional[pd.Series] = None,
 ) -> bool:
     if coord_sys is not None:
+        if _coord_sys_implies_radians(coord_sys):
+            return False
         tokens = " ".join(str(v).lower() for v in coord_sys.dropna().unique()[:10])
         if "meter" in tokens or "metre" in tokens or "[m]" in tokens:
             return False
@@ -1361,6 +1368,134 @@ def _coord_sys_implies_lat_lng_in_xy(cs_series: Optional[pd.Series]) -> bool:
         return False
     tokens = " ".join(str(v).strip().upper() for v in cs_series.dropna().unique()[:10])
     return ("LAT_LNG" in tokens) or ("LAT_LON" in tokens) or ("WGS84_LAT_LON" in tokens)
+
+
+def _coord_sys_implies_radians(cs_series: Optional[pd.Series]) -> bool:
+    """
+    Return True when coordinateSystem explicitly specifies radians for Cartesian LLA
+    coordinates (e.g. LOCATION_COORDINATE_SYSTEM_LAT_LNG_RAD_M) rather than degrees
+    or polar/bearing angles. Never matches 'RADAR'.
+    """
+    if cs_series is None:
+        return False
+    non_null = cs_series.dropna()
+    if non_null.empty:
+        return False
+    for raw_val in non_null.unique()[:10]:
+        u = str(raw_val).strip().upper()
+        if not u or any(tok in u for tok in _POLAR_COORD_SYS_TOKENS):
+            continue
+        has_rad = bool(_RAD_COORD_SYS_RE.search(u))
+        has_deg = ("DEG" in u) or ("°" in u)
+        if has_rad and not has_deg:
+            return True
+    return False
+
+
+def _convert_lla_radians_to_degrees(
+    raw_lat: np.ndarray,
+    raw_lon: np.ndarray,
+    coord_sys: Optional[pd.Series] = None,
+    fallback_coord_sys: Optional[pd.Series] = None,
+    *,
+    origin_lat_deg: Optional[float] = None,
+    origin_lon_deg: Optional[float] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Convert LLA (lat, lon) arrays from radians to degrees when coordinateSystem
+    (or fallback_coord_sys) indicates radians (e.g. LAT_LNG_RAD_M on Delta_EGOI),
+    or when an untagged coordinate array is unambiguously in radians relative to
+    the scenario origin. Preserves Null-Island (0, 0) and prevents double conversion.
+
+    Returns (lat_deg_out, lon_deg_out, converted_mask).
+    """
+    lat_out = raw_lat.copy()
+    lon_out = raw_lon.copy()
+    n = lat_out.size
+    converted = np.zeros(n, dtype=bool)
+    if n == 0:
+        return lat_out, lon_out, converted
+
+    rad_lat_lim = 0.5 * math.pi + 1e-4
+    rad_lon_lim = math.pi + 1e-4
+    null_isl = _is_null_island_mask(raw_lat, raw_lon)
+    # Check radian bounds in both direct and potentially (lon, lat)-swapped orders
+    in_rad_direct = (np.abs(raw_lat) <= rad_lat_lim) & (np.abs(raw_lon) <= rad_lon_lim)
+    in_rad_swapped = (np.abs(raw_lon) <= rad_lat_lim) & (np.abs(raw_lat) <= rad_lon_lim)
+    valid_rad = np.isfinite(raw_lat) & np.isfinite(raw_lon) & (~null_isl) & (in_rad_direct | in_rad_swapped)
+    if not np.any(valid_rad):
+        return lat_out, lon_out, converted
+
+    eff_cs = coord_sys if (coord_sys is not None and not coord_sys.dropna().empty) else fallback_coord_sys
+    explicit_rad_mask = np.zeros(n, dtype=bool)
+    if eff_cs is not None and len(eff_cs) == n:
+        cs_non_null = eff_cs.dropna()
+        if not cs_non_null.empty:
+            uniq_vals = cs_non_null.unique()
+            if len(uniq_vals) == 1:
+                if _coord_sys_implies_radians(eff_cs):
+                    explicit_rad_mask = valid_rad.copy()
+            else:
+                rad_tokens: Set[str] = set()
+                for uv in uniq_vals:
+                    u = str(uv).strip().upper()
+                    if (
+                        u
+                        and not any(tok in u for tok in _POLAR_COORD_SYS_TOKENS)
+                        and _RAD_COORD_SYS_RE.search(u)
+                        and ("DEG" not in u)
+                        and ("°" not in u)
+                    ):
+                        rad_tokens.add(str(uv))
+                if rad_tokens:
+                    row_is_rad = eff_cs.isin(rad_tokens).to_numpy(dtype=bool)
+                    explicit_rad_mask = valid_rad & row_is_rad
+    elif eff_cs is not None and _coord_sys_implies_radians(eff_cs):
+        explicit_rad_mask = valid_rad.copy()
+
+    has_origin = (
+        origin_lat_deg is not None
+        and origin_lon_deg is not None
+        and math.isfinite(float(origin_lat_deg))
+        and math.isfinite(float(origin_lon_deg))
+    )
+
+    if np.any(explicit_rad_mask):
+        apply_mask = explicit_rad_mask
+        if has_origin:
+            lat0 = float(origin_lat_deg)  # type: ignore[arg-type]
+            lon0 = float(origin_lon_deg)  # type: ignore[arg-type]
+            idx = np.flatnonzero(explicit_rad_mask)
+            la_r, lo_r = raw_lat[idx], raw_lon[idx]
+            med_la, med_lo = float(np.median(la_r)), float(np.median(lo_r))
+            d_orig = min(math.hypot(med_la - lat0, med_lo - lon0), math.hypot(med_lo - lat0, med_la - lon0))
+            med_dla, med_dlo = math.degrees(med_la), math.degrees(med_lo)
+            d_deg = min(math.hypot(med_dla - lat0, med_dlo - lon0), math.hypot(med_dlo - lat0, med_dla - lon0))
+            # Refuse conversion if explicit RAD header wraps data that is already in degrees near origin
+            if d_orig <= 1.0 and d_deg > 1.0:
+                apply_mask = np.zeros(n, dtype=bool)
+        if np.any(apply_mask):
+            lat_out[apply_mask] = np.degrees(raw_lat[apply_mask])
+            lon_out[apply_mask] = np.degrees(raw_lon[apply_mask])
+            converted[apply_mask] = True
+            return lat_out, lon_out, converted
+
+    # Fallback heuristic when header is missing/mislabeled: require unmistakable radian scale vs origin
+    if has_origin:
+        lat0 = float(origin_lat_deg)  # type: ignore[arg-type]
+        lon0 = float(origin_lon_deg)  # type: ignore[arg-type]
+        idx = np.flatnonzero(valid_rad)
+        la_r, lo_r = raw_lat[idx], raw_lon[idx]
+        med_la, med_lo = float(np.median(la_r)), float(np.median(lo_r))
+        med_d_orig = min(math.hypot(med_la - lat0, med_lo - lon0), math.hypot(med_lo - lat0, med_la - lon0))
+        med_dla, med_dlo = math.degrees(med_la), math.degrees(med_lo)
+        med_d_deg = min(math.hypot(med_dla - lat0, med_dlo - lon0), math.hypot(med_dlo - lat0, med_dla - lon0))
+        if med_d_orig > 1.0 and med_d_deg < 1.0 and med_d_deg < 0.05 * med_d_orig:
+            lat_out[valid_rad] = np.degrees(raw_lat[valid_rad])
+            lon_out[valid_rad] = np.degrees(raw_lon[valid_rad])
+            converted[valid_rad] = True
+
+    return lat_out, lon_out, converted
 
 
 def _resolve_file_latlon_orientation(
@@ -1534,6 +1669,9 @@ def compute_scenario_origin(
         sx = _numeric(_get_col(df, cmap, "sensor_location_x"), len(df))
         sy = _numeric(_get_col(df, cmap, "sensor_location_y"), len(df))
         sz = _numeric(_get_col(df, cmap, "sensor_location_z"), len(df))
+        sens_cs = _get_col(df, cmap, "sensor_location_coordinateSystem")
+        loc_cs = _get_col(df, cmap, "location_coordinateSystem")
+        sy, sx, _ = _convert_lla_radians_to_degrees(sy, sx, sens_cs, loc_cs)
 
         valid_std = _valid_geodetic_mask(sy, sx)
         valid_swp = _valid_geodetic_mask(sx, sy)
@@ -1585,6 +1723,8 @@ def compute_scenario_origin(
         tx = _numeric(_get_col(df, cmap, "location_x"), len(df))
         ty = _numeric(_get_col(df, cmap, "location_y"), len(df))
         tz = _numeric(_get_col(df, cmap, "location_z"), len(df))
+        loc_cs = _get_col(df, cmap, "location_coordinateSystem")
+        ty, tx, _ = _convert_lla_radians_to_degrees(ty, tx, loc_cs)
         valid_std = _valid_geodetic_mask(ty, tx)
         valid_swp = _valid_geodetic_mask(tx, ty)
         if np.any(valid_std):
@@ -1603,8 +1743,7 @@ def compute_scenario_origin(
                 tgt_alts.append(float(np.median(tz_fin)))
         elif np.any(valid_swp):
             tgt_lats.append(float(np.median(tx[valid_swp])))
-            tgt_lons.append(float(np.median(sy_vals := ty[valid_swp])))
-            _ = sy_vals
+            tgt_lons.append(float(np.median(ty[valid_swp])))
             tz_fin = tz[valid_swp & np.isfinite(tz)]
             if tz_fin.size > 0:
                 tgt_alts.append(float(np.median(tz_fin)))
@@ -1748,10 +1887,21 @@ def ingest_sensor_dataframe(
     s_lon_all = _numeric(_get_col(df, cmap_full, "sensor_location_x"), n_full)
     s_lat_all = _numeric(_get_col(df, cmap_full, "sensor_location_y"), n_full)
     s_alt_all = _numeric(_get_col(df, cmap_full, "sensor_location_z"), n_full)
+    sens_cs_col_full = _get_col(df, cmap_full, "sensor_location_coordinateSystem")
+    loc_cs_col_full = _get_col(df, cmap_full, "location_coordinateSystem")
 
-    s_lat_res_all, s_lon_res_all, _ = _resolve_file_latlon_orientation(
+    s_lat_all_deg, s_lon_all_deg, _ = _convert_lla_radians_to_degrees(
         s_lat_all,
         s_lon_all,
+        sens_cs_col_full,
+        loc_cs_col_full,
+        origin_lat_deg=frame.origin_lat_deg,
+        origin_lon_deg=frame.origin_lon_deg,
+    )
+
+    s_lat_res_all, s_lon_res_all, _ = _resolve_file_latlon_orientation(
+        s_lat_all_deg,
+        s_lon_all_deg,
         frame.origin_lat_deg,
         frame.origin_lon_deg,
         force_swap=force_swap_lat_lon,
@@ -1789,13 +1939,30 @@ def ingest_sensor_dataframe(
         return []
     ts_ns = parse_timestamps_ns(ts_col)
 
+    sens_cs_col = _get_col(df, cmap, "sensor_location_coordinateSystem")
+    loc_cs_col = _get_col(df, cmap, "location_coordinateSystem")
+    loc_datum_col = _get_col(df, cmap, "location_datum")
+    rb_cs_col = _get_col(df, cmap, "rangeBearing_coordinateSystem")
+    rb_datum_col = _get_col(df, cmap, "rangeBearing_datum")
+    sens_datum = _get_col(df, cmap, "sensor_location_datum")
+
     s_lon_raw = _numeric(_get_col(df, cmap, "sensor_location_x"), n)
     s_lat_raw = _numeric(_get_col(df, cmap, "sensor_location_y"), n)
     s_alt_raw = _numeric(_get_col(df, cmap, "sensor_location_z"), n)
 
-    s_lat, s_lon, sensor_pose_swapped = _resolve_file_latlon_orientation(
+    # Convert radian sensor poses (e.g. LAT_LNG_RAD_M on Delta_EGOI) to degrees BEFORE swap consensus & NEU projection
+    s_lat_deg_in, s_lon_deg_in, sensor_rad_converted = _convert_lla_radians_to_degrees(
         s_lat_raw,
         s_lon_raw,
+        sens_cs_col,
+        loc_cs_col,
+        origin_lat_deg=frame.origin_lat_deg,
+        origin_lon_deg=frame.origin_lon_deg,
+    )
+
+    s_lat, s_lon, sensor_pose_swapped = _resolve_file_latlon_orientation(
+        s_lat_deg_in,
+        s_lon_deg_in,
         frame.origin_lat_deg,
         frame.origin_lon_deg,
         force_swap=force_swap_lat_lon,
@@ -1818,19 +1985,22 @@ def ingest_sensor_dataframe(
     if np.any(s_valid):
         s_neu[s_valid] = frame.lla_to_neu(s_lat[s_valid], s_lon[s_valid], s_alt[s_valid])
 
-    loc_cs_col = _get_col(df, cmap, "location_coordinateSystem")
-    loc_datum_col = _get_col(df, cmap, "location_datum")
-    rb_cs_col = _get_col(df, cmap, "rangeBearing_coordinateSystem")
-    rb_datum_col = _get_col(df, cmap, "rangeBearing_datum")
-    sens_datum = _get_col(df, cmap, "sensor_location_datum")
-
     t_lon_raw = _numeric(_get_col(df, cmap, "location_x"), n)
     t_lat_raw = _numeric(_get_col(df, cmap, "location_y"), n)
     t_alt_raw = _numeric(_get_col(df, cmap, "location_z"), n)
 
-    t_lat, t_lon, target_swapped = _resolve_file_latlon_orientation(
+    # Convert radian target coordinates (e.g. LAT_LNG_RAD_M on Delta_EGOI) to degrees BEFORE swap consensus & NEU projection
+    t_lat_deg_in, t_lon_deg_in, target_rad_converted = _convert_lla_radians_to_degrees(
         t_lat_raw,
         t_lon_raw,
+        loc_cs_col,
+        origin_lat_deg=frame.origin_lat_deg,
+        origin_lon_deg=frame.origin_lon_deg,
+    )
+
+    t_lat, t_lon, target_swapped = _resolve_file_latlon_orientation(
+        t_lat_deg_in,
+        t_lon_deg_in,
         frame.origin_lat_deg,
         frame.origin_lon_deg,
         force_swap=force_swap_lat_lon,
@@ -1846,7 +2016,22 @@ def ingest_sensor_dataframe(
     err_x = np.where(target_swapped, err_y_raw, err_x_raw)
     err_y = np.where(target_swapped, err_x_raw, err_y_raw)
 
-    if detect_error_is_degrees(err_x, err_y, meta.canonical_sensor_id, coord_sys=loc_cs_col):
+    loc_err_rad_converted = False
+    if bool(np.any(target_rad_converted)) or _coord_sys_implies_radians(loc_cs_col):
+        err_thresh = 0.02 if meta.canonical_sensor_id.upper() == "CEQX" else 0.01
+        err_medians: List[float] = []
+        for arr in (err_x, err_y):
+            pos = arr[np.isfinite(arr) & (arr > 0.0)]
+            if pos.size > 0:
+                err_medians.append(float(np.median(pos)))
+        # Only convert horizontal errors from radians->meters when magnitudes are sub-threshold (not already meters)
+        if err_medians and all(med_e < err_thresh for med_e in err_medians):
+            m_per_lat, m_per_lon = meters_per_degree(frame.origin_lat_deg)
+            rad_to_deg = 180.0 / math.pi
+            err_x = err_x * rad_to_deg * m_per_lon
+            err_y = err_y * rad_to_deg * m_per_lat
+            loc_err_rad_converted = True
+    elif detect_error_is_degrees(err_x, err_y, meta.canonical_sensor_id, coord_sys=loc_cs_col):
         m_per_lat, m_per_lon = meters_per_degree(frame.origin_lat_deg)
         err_x = err_x * m_per_lon
         err_y = err_y * m_per_lat
@@ -2006,10 +2191,17 @@ def ingest_sensor_dataframe(
                 meta_dict[k] = ser.iat[i]
 
         # Provenance coordinates & absolute altitude metadata for Stage 2 Pass A
-        if np.isfinite(t_lat_raw[i]):
-            meta_dict["raw_lat_deg"] = float(t_lat_raw[i])
-        if np.isfinite(t_lon_raw[i]):
-            meta_dict["raw_lon_deg"] = float(t_lon_raw[i])
+        # (raw_lat_deg / raw_lon_deg are guaranteed in degrees even for LAT_LNG_RAD_M sources)
+        if np.isfinite(t_lat_deg_in[i]):
+            meta_dict["raw_lat_deg"] = float(t_lat_deg_in[i])
+        if np.isfinite(t_lon_deg_in[i]):
+            meta_dict["raw_lon_deg"] = float(t_lon_deg_in[i])
+        if bool(target_rad_converted[i]):
+            meta_dict["raw_lat_rad"] = float(t_lat_raw[i])
+            meta_dict["raw_lon_rad"] = float(t_lon_raw[i])
+            meta_dict["coord_rad_to_deg_converted"] = True
+        if loc_err_rad_converted:
+            meta_dict["location_error_rad_to_m_converted"] = True
         if np.isfinite(t_alt_raw[i]):
             meta_dict["raw_alt_m"] = float(t_alt_raw[i])
             meta_dict["alt_m"] = float(t_alt[i])
@@ -2021,6 +2213,8 @@ def ingest_sensor_dataframe(
             meta_dict["resolved_lat_deg"] = float(t_lat[i])
             meta_dict["resolved_lon_deg"] = float(t_lon[i])
 
+        if bool(sensor_rad_converted[i]):
+            meta_dict["sensor_pose_rad_to_deg_converted"] = True
         if bool(sensor_pose_swapped[i]):
             meta_dict["sensor_pose_mirror_swapped_ingest"] = True
         if bool(s_null_island[i]) and not bool(s_valid[i]):
