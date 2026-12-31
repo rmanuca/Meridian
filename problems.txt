@@ -1,38 +1,36 @@
-Launching unittests with arguments python -m unittest C:\Users\rmanu\Python\Meridian\cuas_pipeline\test_meridian_pipeline.py --quiet in C:\Users\rmanu\Python\Meridian\cuas_pipeline
+python -c "
+import subprocess, sys, tempfile
+from pathlib import Path
+import numpy as np, pandas as pd
+from stage1.geo import LocalNEUFrame
 
+with tempfile.TemporaryDirectory() as td:
+    tmp = Path(td); camp = tmp / 'campaign'; out_dir = tmp / 'out_batch'
+    ep = camp / 'Scenario 1' / 'Iteration 1'
+    (ep / 'GroundTruthData').mkdir(parents=True); (ep / 'SensorData').mkdir(parents=True)
+    frame = LocalNEUFrame(44.43, 26.10, 80.0)
+    t_vec = pd.date_range('2024-09-16T07:27:00Z', periods=21, freq='500ms')
+    sec = np.arange(21) * 0.5
+    gt_lla = frame.neu_to_lla(np.column_stack([180.0 + 15.0 * sec, 60.0 + 3.0 * sec, np.full(21, 105.0)]))
+    pd.DataFrame({'timestamp': t_vec.strftime('%Y-%m-%dT%H:%M:%S.%fZ'),
+        'latitude': gt_lla[:, 0], 'longitude': gt_lla[:, 1], 'geo_altitude': gt_lla[:, 2],
+        'velocity_x': 3.0, 'velocity_y': 15.0, 'velocity_z': 0.0
+    }).to_csv(ep / 'GroundTruthData' / 'DroneTag_BLUE_240916_0727_0728_Heidrun.csv', index=False)
+    pd.DataFrame([{'timestamp': t_vec[i].strftime('%Y-%m-%dT%H:%M:%S.%fZ'), 'objectId': 'TR1',
+        'sensor_location_x': 26.10, 'sensor_location_y': 44.43, 'sensor_location_z': 80.0,
+        'location_x': gt_lla[i, 1], 'location_y': gt_lla[i, 0], 'location_z': gt_lla[i, 2],
+        'enuVelocity_eastRate': 3.0, 'enuVelocity_northRate': 15.0, 'enuVelocity_upRate': 0.0,
+        'classification': 'UAV Fixed Wing', 'detectionConfidence': 0.93} for i in range(21)
+    ]).to_csv(ep / 'SensorData' / 'Delta_EGOI_RADAR_240916_0727_0728.csv', index=False)
 
-Failure
-Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\test_meridian_pipeline.py", line 2075, in test_test_mode_leaves_corrupted_labeled_episodes_unopened
-    self.assertTrue(test_xlsx.is_file())
-    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
-AssertionError: False is not true
-
-[SKIP] Alpha_NJQL_CAMERA_240916_1055_1122.csv — placeholder constant range (1.00 m).
-[SKIP] Delta_ORFH_PASSIVE-RF_240916_1055_1123.csv — angle-only (rangeBearing_azimuth, no range column); sensor pose recorded.
-[INFO] Mirror-swap repair applied: 294 target rows, 0 sensor-pose rows.
-
-Failure
-Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\test_meridian_pipeline.py", line 974, in test_scan_partition_causality_and_end_to_end_cli
-    self.assertTrue(out_sm.is_file())
-    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
-AssertionError: False is not true
-
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmp4lx6adoe\empty_pr\precision_recall_curve.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmp4lx6adoe\empty_pr\threshold_extensions_spatial_angular.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmp4lx6adoe\plots_test\scenario_2_iteration_1\trajectories_gt_vs_identified.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmp4lx6adoe\plots_test\scenario_2_iteration_1\diagnostics_error_nees.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmp4lx6adoe\plots_tv\scenario_1_iteration_1\trajectories_gt_vs_identified.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmp4lx6adoe\plots_tv\scenario_1_iteration_1\diagnostics_error_nees.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmp1_39i70e\pr_plots\precision_recall_curve.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmp1_39i70e\pr_plots\threshold_extensions_spatial_angular.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpv7kiwr_z\plots_labeled\trajectories_gt_vs_identified.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpv7kiwr_z\plots_labeled\diagnostics_error_nees.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpv7kiwr_z\plots_unlabeled_empty\trajectories_gt_vs_identified.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpv7kiwr_z\plots_unlabeled_empty\diagnostics_error_nees.png
-
-
-Ran 49 tests in 49.849s
-
-FAILED (failures=2)
+    for label, extra in [('WITH_PLOTS', []), ('NO_PLOTS', ['--no-plots'])]:
+        od = out_dir / label
+        p = subprocess.run([sys.executable, 'run_pipeline.py', '--input', str(camp), '--out-dir', str(od),
+            '--mode', 'train', '--time-interpolation', '--smoothing', 'batch',
+            '--retroactive-confirm', '--geoid-undulation-m', '36.0', *extra],
+            capture_output=True, text=True)
+        print(f'=== {label} rc={p.returncode} ===')
+        print('FILES:', sorted(str(x.relative_to(od)) for x in od.rglob('*')) if od.exists() else 'NO DIR')
+        print('STDOUT:', p.stdout[-800:])
+        print('STDERR:', p.stderr[-800:])
+"
