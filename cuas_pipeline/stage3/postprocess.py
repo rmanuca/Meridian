@@ -9,6 +9,7 @@ from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
+from scipy.linalg import cho_solve
 
 from stage1.geo import wrap_angle_rad
 from stage1.models import CanonicalMeasurement, MeasurementType
@@ -635,8 +636,8 @@ class _Joint7DIMMSmoother:
 
         try:
             L_S = np.linalg.cholesky(S)
-            S_inv_innov = np.linalg.cho_solve((L_S, True), innov)
-            K = np.linalg.cho_solve((L_S, True), Pxz.T).T
+            S_inv_innov = cho_solve((L_S, True), innov)
+            K = cho_solve((L_S, True), Pxz.T).T
             log_det_S = 2.0 * float(np.sum(np.log(np.diag(L_S))))
         except np.linalg.LinAlgError:
             S_inv = np.linalg.pinv(S)
@@ -746,7 +747,7 @@ class _Joint7DIMMSmoother:
                 x_pred, P_pred, C_cross = self.predict_combined_forward(x_filt[k], P_filt[k], dt, mu=mu_hist[k])
                 try:
                     L_p = np.linalg.cholesky(P_pred)
-                    G = np.linalg.cho_solve((L_p, True), C_cross.T).T
+                    G = cho_solve((L_p, True), C_cross.T).T
                 except np.linalg.LinAlgError:
                     G = C_cross @ np.linalg.pinv(P_pred)
                 x_sm[k] = x_filt[k] + G @ (x_sm[k + 1] - x_pred)

@@ -2386,7 +2386,8 @@ class TestStage4EvaluateNewFunctionalities(unittest.TestCase):
         Verifies Math Spec §4.1 native timestamp evaluation:
           1. Asynchronous single-sensor scans updating UAV 1 at t+0.12 s and UAV 2 at t+0.39 s
              incur zero cross-target false negatives.
-          2. Omitting UAV 1's update near t = 5.0 s (nearest updates > 0.55 s away) yields exact FN = 1.
+          2. Omitting UAV 1's update near t = 5.0 s and UAV 2's update near t = 8.0 s
+             (nearest updates > 0.55 s away) yields exact FN = 2 (TP = 15 across 17 GT epochs).
           3. Emitting UAV 2 updates inside a 4.0 s (> 2.0 s) Dronetag GNSS dropout corridor exempts
              all 3 gap detections from false-positive counts (FP = 0).
         """
@@ -2417,7 +2418,7 @@ class TestStage4EvaluateNewFunctionalities(unittest.TestCase):
             iteration_id=1,
         )
 
-        # UAV 2 has a 4.0 s Dronetag telemetry gap between k=3 and k=7 (epochs 4, 5, 6 absent)
+        # UAV 2 has a 4.0 s Dronetag telemetry gap between k=3 and k=7 (epochs 4, 5, 6 absent -> 7 GT epochs)
         kept_k2 = np.array([0, 1, 2, 3, 7, 8, 9], dtype=np.int64)
         t_uav2 = self.t0_ns + kept_k2 * 1_000_000_000
         s_uav2 = kept_k2.astype(np.float64)
@@ -2456,10 +2457,12 @@ class TestStage4EvaluateNewFunctionalities(unittest.TestCase):
         )
 
         native_emissions: List[_DummyNativeEmission] = []
-        # Sensor 1 updates UAV 1 at k=0..3,7,8 (skipping k=4,5,6 dropout corridor)
-        for k in (0, 1, 2, 3, 7, 8):
-            ts_ns = self.t0_ns + k * 1_000_000_000
-            t_sec = float(k)
+        # Sensor 1 updates UAV 1 at staggered t + 0.12 s across k=0..9 EXCEPT k=5 (1 missed epoch -> 9 TP, 1 FN)
+        for k in range(10):
+            if k == 5:
+                continue
+            ts_ns = self.t0_ns + k * 1_000_000_000 + 120_000_000
+            t_sec = float(k) + 0.12
             native_emissions.append(
                 _DummyNativeEmission(
                     ts_ns,
@@ -2471,13 +2474,14 @@ class TestStage4EvaluateNewFunctionalities(unittest.TestCase):
                 )
             )
 
-        # Sensor 2 updates UAV 2 only at GT epochs present in kept_k2 (no emissions at
-        # k=4, 5, 6 which have no corresponding gt2 rows) → FP = 0.
-        for k in kept_k2:
+        # Sensor 2 updates UAV 2 at staggered t + 0.39 s across k=0..9 EXCEPT k=8:
+        # - Hits 6 of the 7 kept_k2 GT epochs (k=0,1,2,3,7,9 -> 6 TP, 1 FN at k=8)
+        # - Emits 3 detections inside the 4.0 s GNSS dropout corridor (k=4,5,6 -> 3 exempted, 0 FP)
+        for k in range(10):
             if k == 8:
-                continue  # intentional 1-epoch GNSS gap for UAV 2 to yield FN = 1
-            ts_ns = self.t0_ns + int(k) * 1_000_000_000
-            t_sec = float(k)
+                continue
+            ts_ns = self.t0_ns + k * 1_000_000_000 + 390_000_000
+            t_sec = float(k) + 0.39
             native_emissions.append(
                 _DummyNativeEmission(
                     ts_ns,
@@ -2504,10 +2508,10 @@ class TestStage4EvaluateNewFunctionalities(unittest.TestCase):
                 nat_xlsx, [gt1, gt2], self.frame, time_interpolated=None,
             )
             self.assertEqual(rep_auto["meta"]["interpolation_mode"], "native_no_interpolation")
-            self.assertEqual(rep_auto["meta"]["telemetry_gap_exempted_detections"], 1)
+            self.assertEqual(rep_auto["meta"]["telemetry_gap_exempted_detections"], 3)
             self.assertEqual(rep_auto["clear_mot"]["FP_false"], 0)
             self.assertEqual(rep_auto["clear_mot"]["FN_missed"], 2)
-            self.assertEqual(rep_auto["clear_mot"]["TP"], 14)
+            self.assertEqual(rep_auto["clear_mot"]["TP"], 15)
 
     def test_scenario3_taxonomy_and_split_micro_vs_macro_pooling(self) -> None:
         for name, exp_cls, exp_mod in (

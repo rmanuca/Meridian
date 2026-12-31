@@ -1840,17 +1840,20 @@ def prune_low_utility_outliers(
     measurements: Sequence[CanonicalMeasurement],
     active_track_states: Optional[Sequence[Any]] = None,
     *,
+    cfg: Optional[PreprocessConfig] = None,
+    config: Optional[PreprocessConfig] = None,
+    report: Optional[PreprocessReport] = None,
     frame: Optional[LocalNEUFrame] = None,
-    k_nn: int = 10,
-    v_ref_mps: float = 12.0,
-    iso_min_dist_m: float = 250.0,
-    iso_quantile: float = 0.98,
-    corridor_dt_s: float = 5.0,
-    corridor_vmax_mps: float = 45.0,
-    corridor_vu_max_mps: float = 15.0,
-    corridor_d0_m: float = 65.0,
-    corridor_u0_m: float = 60.0,
-    min_corridor_neighbors: int = 2,
+    k_nn: Optional[int] = None,
+    v_ref_mps: Optional[float] = None,
+    iso_min_dist_m: Optional[float] = None,
+    iso_quantile: Optional[float] = None,
+    corridor_dt_s: Optional[float] = None,
+    corridor_vmax_mps: Optional[float] = None,
+    corridor_vu_max_mps: Optional[float] = None,
+    corridor_d0_m: Optional[float] = None,
+    corridor_u0_m: Optional[float] = None,
+    min_corridor_neighbors: Optional[int] = None,
     friendly_serials: Optional[Iterable[str]] = None,
 ) -> Tuple[List[CanonicalMeasurement], Dict[str, int]]:
     """
@@ -1861,6 +1864,52 @@ def prune_low_utility_outliers(
     strictly protecting sparse Cyber/UTM/RF identification anchors, SAPIENT/FriendDroneList
     metadata rows, causal motion-corridor neighbors, and is_frozen_hold liveness rows.
     """
+    eff_cfg = cfg or config
+    eff_k_nn = int(k_nn if k_nn is not None else (eff_cfg.utility_k_nn if eff_cfg is not None else 10))
+    eff_v_ref_mps = float(
+        v_ref_mps if v_ref_mps is not None else (eff_cfg.utility_v_ref_mps if eff_cfg is not None else 12.0)
+    )
+    eff_iso_min_dist_m = float(
+        iso_min_dist_m
+        if iso_min_dist_m is not None
+        else (eff_cfg.utility_iso_min_dist_m if eff_cfg is not None else 250.0)
+    )
+    eff_iso_quantile = float(
+        iso_quantile
+        if iso_quantile is not None
+        else (eff_cfg.utility_iso_quantile if eff_cfg is not None else 0.98)
+    )
+    eff_corridor_dt_s = float(
+        corridor_dt_s
+        if corridor_dt_s is not None
+        else (eff_cfg.utility_corridor_dt_s if eff_cfg is not None else 5.0)
+    )
+    eff_corridor_vmax_mps = float(
+        corridor_vmax_mps
+        if corridor_vmax_mps is not None
+        else (eff_cfg.utility_corridor_vmax_mps if eff_cfg is not None else 45.0)
+    )
+    eff_corridor_vu_max_mps = float(
+        corridor_vu_max_mps
+        if corridor_vu_max_mps is not None
+        else (eff_cfg.utility_corridor_vu_max_mps if eff_cfg is not None else 15.0)
+    )
+    eff_corridor_d0_m = float(
+        corridor_d0_m
+        if corridor_d0_m is not None
+        else (eff_cfg.utility_corridor_d0_m if eff_cfg is not None else 65.0)
+    )
+    eff_corridor_u0_m = float(
+        corridor_u0_m
+        if corridor_u0_m is not None
+        else (eff_cfg.utility_corridor_u0_m if eff_cfg is not None else 60.0)
+    )
+    eff_min_corridor_neighbors = int(
+        min_corridor_neighbors
+        if min_corridor_neighbors is not None
+        else (eff_cfg.utility_min_corridor_neighbors if eff_cfg is not None else 2)
+    )
+
     stats: Dict[str, int] = {
         "input_events": len(measurements),
         "output_events": 0,
@@ -1871,6 +1920,9 @@ def prune_low_utility_outliers(
         "dropped_low_utility_outliers": 0,
     }
     if not measurements:
+        if report is not None:
+            report.utility_pruning_stats = dict(stats)
+            report.output_events = 0
         return [], stats
 
     friendly_set: FrozenSet[str] = frozenset(
@@ -1904,7 +1956,6 @@ def prune_low_utility_outliers(
     drop_flags = np.zeros(len(deduped), dtype=bool)
 
     for _, ep_indices in by_ep.items():
-        # Project spatial events to (n, e, optional u, t_s)
         spatial_sub: List[int] = []
         proj_n: List[float] = []
         proj_e: List[float] = []
@@ -1937,13 +1988,19 @@ def prune_low_utility_outliers(
         # 2. Statistical Outlier Indicator O(z_l) via 4D space-time k-NN + static_clutter_cell
         is_stat_outlier = np.zeros(n_sp, dtype=bool)
         if n_sp >= 4:
-            k_eff = max(1, min(k_nn, n_sp - 1))
-            pts_4d = np.column_stack([arr_n, arr_e, arr_u, v_ref_mps * arr_t])
+            k_eff = max(1, min(eff_k_nn, n_sp - 1))
+            pts_4d = np.column_stack([arr_n, arr_e, arr_u, eff_v_ref_mps * arr_t])
             tree_4d = cKDTree(pts_4d)
             dists, _ = tree_4d.query(pts_4d, k=k_eff + 1)
             knn_mean = np.mean(dists[:, 1:], axis=1) if k_eff > 1 else dists[:, 1]
-            q_val = float(np.quantile(knn_mean, np.clip(iso_quantile, 0.50, 0.999))) if n_sp >= 25 else iso_min_dist_m
-            tau_iso = max(float(iso_min_dist_m), q_val)
+            if eff_iso_min_dist_m > 0.0:
+                if n_sp >= 100:
+                    q_val = float(np.quantile(knn_mean, np.clip(eff_iso_quantile, 0.50, 0.999)))
+                    tau_iso = max(eff_iso_min_dist_m, q_val)
+                else:
+                    tau_iso = eff_iso_min_dist_m
+            else:
+                tau_iso = float(np.quantile(knn_mean, np.clip(eff_iso_quantile, 0.50, 0.999)))
             is_stat_outlier |= knn_mean > tau_iso
 
         for loc_j, glob_i in enumerate(spatial_sub):
@@ -1972,29 +2029,33 @@ def prune_low_utility_outliers(
                 continue
 
             # Check Tracking & Liveness Utility U_trk(z_l)
-            is_frozen = ("is_frozen_hold" in m.preprocess_flags) or bool(m.metadata and m.metadata.get("is_frozen_hold"))
+            is_frozen = ("is_frozen_hold" in m.preprocess_flags) or bool(
+                m.metadata and m.metadata.get("is_frozen_hold")
+            )
             pos_tuple = (arr_n[loc_j], arr_e[loc_j], arr_u[loc_j] if arr_has_u[loc_j] else None)
             gates_active = _gates_active_track_states(pos_tuple, m, active_track_states)
 
             u_trk = is_frozen or gates_active
             if not u_trk and "static_clutter_cell" not in m.preprocess_flags:
                 t_c = arr_t[loc_j]
-                lo_idx = int(np.searchsorted(t_sorted, t_c - corridor_dt_s, side="left"))
-                hi_idx = int(np.searchsorted(t_sorted, t_c + corridor_dt_s, side="right"))
-                if hi_idx - lo_idx > min_corridor_neighbors:
+                lo_idx = int(np.searchsorted(t_sorted, t_c - eff_corridor_dt_s, side="left"))
+                hi_idx = int(np.searchsorted(t_sorted, t_c + eff_corridor_dt_s, side="right"))
+                if hi_idx - lo_idx > eff_min_corridor_neighbors:
                     dt_win = np.abs(t_sorted[lo_idx:hi_idx] - t_c)
                     dn_win = n_sorted[lo_idx:hi_idx] - arr_n[loc_j]
                     de_win = e_sorted[lo_idx:hi_idx] - arr_e[loc_j]
                     dh_win = np.hypot(dn_win, de_win)
-                    ok_h = dh_win <= (corridor_vmax_mps * dt_win + corridor_d0_m)
+                    ok_h = dh_win <= (eff_corridor_vmax_mps * dt_win + eff_corridor_d0_m)
                     if arr_has_u[loc_j]:
                         du_win = np.abs(u_sorted[lo_idx:hi_idx] - arr_u[loc_j])
-                        ok_u = (~hu_sorted[lo_idx:hi_idx]) | (du_win <= (corridor_vu_max_mps * dt_win + corridor_u0_m))
+                        ok_u = (~hu_sorted[lo_idx:hi_idx]) | (
+                            du_win <= (eff_corridor_vu_max_mps * dt_win + eff_corridor_u0_m)
+                        )
                     else:
                         ok_u = np.ones_like(ok_h, dtype=bool)
                     not_self = t_order[lo_idx:hi_idx] != loc_j
                     n_nbrs = int(np.sum(ok_h & ok_u & not_self))
-                    if n_nbrs >= min_corridor_neighbors:
+                    if n_nbrs >= eff_min_corridor_neighbors:
                         u_trk = True
 
             if u_trk:
@@ -2006,6 +2067,15 @@ def prune_low_utility_outliers(
     kept = [m for idx, m in enumerate(deduped) if not drop_flags[idx]]
     _sort_measurements_episode_chronological(kept)
     stats["output_events"] = len(kept)
+
+    if report is not None:
+        report.utility_pruning_stats = dict(stats)
+        report.output_events = len(kept)
+        if stats["dropped_low_utility_outliers"] > 0:
+            report.dropped_counts["low_utility_outlier"] = (
+                report.dropped_counts.get("low_utility_outlier", 0)
+                + stats["dropped_low_utility_outliers"]
+            )
     return kept, stats
 
 
