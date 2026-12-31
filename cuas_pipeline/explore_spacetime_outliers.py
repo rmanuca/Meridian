@@ -23,6 +23,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+from os.path import join
 import io
 import math
 import re
@@ -961,7 +962,7 @@ def collapse_consecutive_frozen(
 
     n_removed = int((~keep_pos).sum())
     return df.iloc[np.flatnonzero(keep_pos)].copy(), n_removed
-    
+
 
 # ---------------------------------------------------------------------------
 # Stage 2-aligned 3D static radar clutter voxel tagging
@@ -1546,8 +1547,9 @@ def plot_outlier_scores(
 def main() -> None:
     scenario: int = 1
     iteration: int = 1
-    exclude: bool = True
+    exclude: bool = False
     parser = argparse.ArgumentParser(description="Project Meridian Space-Time Clustering & Outlier EDA")
+    # parser.add_argument("--input", default=join("Evaluation datasets", "Dataset II"), help="Path to Testing datasets.zip or extracted folder")
     parser.add_argument("--input", default="Testing datasets", help="Path to Testing datasets.zip or extracted folder")
     parser.add_argument("--scenario", type=int, default=scenario)
     parser.add_argument("--iteration", type=int, default=iteration)
@@ -1563,7 +1565,7 @@ def main() -> None:
     parser.add_argument("--exclude-clutter-voxels", default=exclude, action=argparse.BooleanOptionalAction, help="Mask Stage 2 static radar clutter before clustering sweep")
     parser.add_argument("--include-2d", action="store_true", help="Include 2D sensors (POLAR_2D/POS_2D) in 3D/4D embedding")
     parser.add_argument("--include-quarantined", action="store_true", help="Include quarantined LJJX FUSION-NODE rows")
-    parser.add_argument("--swap-lat-lon", action="store_true", help="Explicitly swap (lat, lon) on sensors & LLA targets (for unlabeled mislabeled episodes)")
+    parser.add_argument("--swap-lat-lon", default=False, action="store_true", help="Explicitly swap (lat, lon) on sensors & LLA targets (for unlabeled mislabeled episodes)")
     parser.add_argument("--no-domain-gate", action="store_true", help="Disable range/altitude/speed domain gate")
     parser.add_argument("--max-range-m", type=float, default=5000.0, help="Max horizontal range from origin (m; 0 disables)")
     parser.add_argument("--min-alt-m", type=float, default=-50.0, help="Min absolute altitude alt_m (m)")
