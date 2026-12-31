@@ -946,7 +946,9 @@ def _invoke_prune_low_utility_outliers(
 ) -> Tuple[List[CanonicalMeasurement], Any, Dict[str, Any]]:
     """
     Invoke Stage 2 Pass C (`prune_low_utility_outliers`) forwarding all `utility_*` thresholds
-    from `PreprocessConfig` and updating `pre_report.utility_pruning_stats`.
+    from `PreprocessConfig` and updating `pre_report.dropped_counts` with separate keys for
+    statistical outliers (`low_utility_outlier`) vs. hard-invalid/duplicate rows
+    (`pass_c_hard_invalid_or_dup`).
     """
     n_before = len(measurements)
     pruned_meas, util_stats = prune_low_utility_outliers(
@@ -964,25 +966,45 @@ def _invoke_prune_low_utility_outliers(
         min_corridor_neighbors=pre_cfg.utility_min_corridor_neighbors,
         friendly_serials=friendly_serials,
     )
+    n_after = len(pruned_meas)
+    total_pass_c_removed = int(max(n_before - n_after, 0))
+    dropped_stat_outliers = int(util_stats.get("dropped_low_utility_outliers", 0))
+    dropped_hard_invalid = int(util_stats.get("dropped_hard_invalid", 0))
+    dropped_pass_c_other = int(
+        max(total_pass_c_removed - dropped_stat_outliers - dropped_hard_invalid, 0)
+    )
+
     if hasattr(pre_report, "utility_pruning_stats"):
         pre_report.utility_pruning_stats = dict(util_stats)
     if hasattr(pre_report, "output_events"):
-        pre_report.output_events = len(pruned_meas)
+        pre_report.output_events = n_after
     if hasattr(pre_report, "dropped_counts") and isinstance(pre_report.dropped_counts, dict):
-        dropped_low = int(util_stats.get("dropped_low_utility_outliers", 0))
-        if dropped_low > 0:
+        if dropped_stat_outliers > 0:
             pre_report.dropped_counts["low_utility_outlier"] = (
-                int(pre_report.dropped_counts.get("low_utility_outlier", 0)) + dropped_low
+                int(pre_report.dropped_counts.get("low_utility_outlier", 0))
+                + dropped_stat_outliers
+            )
+        if dropped_hard_invalid > 0:
+            pre_report.dropped_counts["pass_c_hard_invalid_or_dup"] = (
+                int(pre_report.dropped_counts.get("pass_c_hard_invalid_or_dup", 0))
+                + dropped_hard_invalid
+            )
+        if dropped_pass_c_other > 0:
+            pre_report.dropped_counts["pass_c_other"] = (
+                int(pre_report.dropped_counts.get("pass_c_other", 0))
+                + dropped_pass_c_other
             )
 
-    n_after = len(pruned_meas)
     summary: Dict[str, Any] = {
+        **dict(util_stats),
         "enabled": True,
         "input_measurements": int(n_before),
         "retained_measurements": int(n_after),
-        "pruned_measurements": int(max(n_before - n_after, 0)),
+        "pruned_measurements": int(total_pass_c_removed),
+        "dropped_statistical_outliers": int(dropped_stat_outliers),
+        "dropped_hard_invalid_or_dup": int(dropped_hard_invalid),
+        "dropped_pass_c_other": int(dropped_pass_c_other),
         "friendly_serials_count": int(len(friendly_serials)),
-        **dict(util_stats),
     }
     return pruned_meas, pre_report, summary
 
@@ -1501,16 +1523,24 @@ def _emit_pruning_and_cleaning_summaries(
     lb: str,
 ) -> Path:
     """
-    Write `pruning_summary.json` plus human-readable `cleaning_effect_summary.csv` and
-    `cleaning_effect_summary.md` reporting:
-      - input sensors removed & range-downgraded,
-      - outliers removed (total & by stage),
-      - 4D space-time clustering before and after cleaning,
-      - tracks before connections, tracks after connections, and tracks after small-track removal.
+    Write `pruning_summary<lb>.json` plus human-readable `cleaning_effect_summary<lb>.csv` and
+    `cleaning_effect_summary<lb>.md` with baseline sanity/lost drops separated from v3.2
+    pre-cleaning drops and Pass C statistical outliers.
     """
     total_raw = sum(int(r.get("raw_input_measurements", 0)) for r in pruning_records)
     total_after_pass_a = sum(int(r.get("after_pass_a_measurements", 0)) for r in pruning_records)
-    total_after_pass_c = sum(int(r.get("final_stage2_measurements", 0)) for r in pruning_records)
+    total_after_stage2 = sum(int(r.get("final_stage2_measurements", 0)) for r in pruning_records)
+    total_dropped = sum(int(r.get("total_dropped_measurements", 0)) for r in pruning_records)
+    total_sanity_or_lost = sum(int(r.get("removed_sanity_or_lost", 0)) for r in pruning_records)
+    total_domain_gate = sum(int(r.get("removed_domain_gate", 0)) for r in pruning_records)
+    total_exact_dups = sum(int(r.get("removed_exact_duplicates", 0)) for r in pruning_records)
+    total_pass_c_hard_inv = sum(
+        int(r.get("removed_pass_c_hard_invalid_or_dup", 0)) for r in pruning_records
+    )
+    total_pass_c_other = sum(int(r.get("removed_pass_c_other", 0)) for r in pruning_records)
+    total_v32_outliers = sum(int(r.get("v32_outliers_removed", 0)) for r in pruning_records)
+    total_v32_preclean = sum(int(r.get("v32_preclean_removed_total", 0)) for r in pruning_records)
+    total_unaccounted = sum(int(r.get("unaccounted_dropped", 0)) for r in pruning_records)
     total_pass_c_pruned = sum(
         int(r.get("utility_pruning", {}).get("pruned_measurements", 0))
         for r in pruning_records
@@ -1523,6 +1553,16 @@ def _emit_pruning_and_cleaning_summaries(
     total_tracks_after_small = sum(int(r.get("tracks_after_small_removal", 0)) for r in pruning_records)
     total_tracks_exported = sum(int(r.get("tracks_exported_above_conf", 0)) for r in pruning_records)
 
+    dropped_counts_totals: Dict[str, int] = {}
+    for r in pruning_records:
+        dc = r.get("dropped_counts", {}) or {}
+        if isinstance(dc, Mapping):
+            for k, v in dc.items():
+                ks = str(k)
+                dropped_counts_totals[ks] = dropped_counts_totals.get(ks, 0) + int(v)
+    dropped_counts_totals = dict(sorted(dropped_counts_totals.items()))
+
+    denom = float(total_raw) if total_raw > 0 else 1.0
     payload = {
         "episodes_count": int(len(pruning_records)),
         "totals": {
@@ -1532,8 +1572,27 @@ def _emit_pruning_and_cleaning_summaries(
             "after_pass_a_measurements": int(total_after_pass_a),
             "pass_a_removed_measurements": int(max(total_raw - total_after_pass_a, 0)),
             "pass_c_pruned_measurements": int(total_pass_c_pruned),
-            "final_stage2_measurements": int(total_after_pass_c),
-            "overall_removed_measurements": int(max(total_raw - total_after_pass_c, 0)),
+            "final_stage2_measurements": int(total_after_stage2),
+            "total_dropped_measurements": int(total_dropped),
+            "total_dropped_pct": round(100.0 * total_dropped / denom, 2) if total_raw > 0 else 0.0,
+            "removed_sanity_or_lost": int(total_sanity_or_lost),
+            "removed_sanity_or_lost_pct": (
+                round(100.0 * total_sanity_or_lost / denom, 2) if total_raw > 0 else 0.0
+            ),
+            "v32_preclean_removed_total": int(total_v32_preclean),
+            "v32_preclean_removed_pct": (
+                round(100.0 * total_v32_preclean / denom, 2) if total_raw > 0 else 0.0
+            ),
+            "removed_domain_gate": int(total_domain_gate),
+            "removed_exact_duplicates": int(total_exact_dups),
+            "removed_pass_c_hard_invalid_or_dup": int(total_pass_c_hard_inv),
+            "removed_pass_c_other": int(total_pass_c_other),
+            "v32_outliers_removed": int(total_v32_outliers),
+            "v32_outliers_removed_pct": (
+                round(100.0 * total_v32_outliers / denom, 2) if total_raw > 0 else 0.0
+            ),
+            "unaccounted_dropped": int(total_unaccounted),
+            "dropped_counts_totals": dropped_counts_totals,
             "tracks_before_connections": int(total_tracks_before_conn),
             "tracks_after_connections": int(total_tracks_after_conn),
             "tracks_after_small_removal": int(total_tracks_after_small),
@@ -1552,6 +1611,7 @@ def _emit_pruning_and_cleaning_summaries(
         removed_str = "; ".join(f"{k}:{v}" for k, v in removed_map.items()) if removed_map else "none"
         downgraded_list = r.get("sensors_const_range_downgraded", []) or []
         downgraded_str = "; ".join(str(x) for x in downgraded_list) if downgraded_list else "none"
+        dc_ep = r.get("dropped_counts", {}) or {}
 
         table_rows.append({
             "split": "validation" if r.get("split") == "val" else r.get("split"),
@@ -1563,12 +1623,19 @@ def _emit_pruning_and_cleaning_summaries(
             "input_sensors_removed": removed_str,
             "sensors_range_downgraded": downgraded_str,
             "raw_measurements_in": int(r.get("raw_input_measurements", 0)),
-            "outliers_removed_total": int(r.get("outliers_removed_total", 0)),
-            "outliers_removed_pct": float(r.get("outliers_removed_pct", 0.0)),
+            "total_dropped_measurements": int(r.get("total_dropped_measurements", 0)),
+            "total_dropped_pct": float(r.get("total_dropped_pct", 0.0)),
+            "removed_sanity_or_lost": int(r.get("removed_sanity_or_lost", 0)),
+            "removed_sanity_or_lost_pct": float(r.get("removed_sanity_or_lost_pct", 0.0)),
+            "v32_preclean_removed_total": int(r.get("v32_preclean_removed_total", 0)),
+            "v32_preclean_removed_pct": float(r.get("v32_preclean_removed_pct", 0.0)),
             "removed_domain_gate": int(r.get("removed_domain_gate", 0)),
             "removed_exact_duplicates": int(r.get("removed_exact_duplicates", 0)),
-            "removed_pass_c_outliers": int(r.get("removed_pass_c_outliers", 0)),
-            "removed_sanity_or_lost": int(r.get("removed_sanity_or_lost", 0)),
+            "removed_pass_c_hard_invalid_or_dup": int(r.get("removed_pass_c_hard_invalid_or_dup", 0)),
+            "removed_pass_c_other": int(r.get("removed_pass_c_other", 0)),
+            "v32_outliers_removed": int(r.get("v32_outliers_removed", 0)),
+            "v32_outliers_removed_pct": float(r.get("v32_outliers_removed_pct", 0.0)),
+            "dropped_counts": json.dumps(dict(sorted(dc_ep.items()))),
             "clustering_before_median_knn_m": cb.get("median_knn_4d_m"),
             "clustering_after_median_knn_m": ca.get("median_knn_4d_m"),
             "clustering_before_mean_knn_m": cb.get("mean_knn_4d_m"),
@@ -1693,6 +1760,9 @@ def _run_episode_inference_and_eval(
             "input_measurements": int(n_after_pass_b),
             "retained_measurements": int(n_after_pass_b),
             "pruned_measurements": 0,
+            "dropped_statistical_outliers": 0,
+            "dropped_hard_invalid_or_dup": 0,
+            "dropped_pass_c_other": 0,
             "friendly_serials_count": int(len(friendly_serials)),
         }
 
@@ -1706,21 +1776,81 @@ def _run_episode_inference_and_eval(
         episode, raw_measurements, measurements, cfg
     )
 
-    dropped_counts = dict(getattr(pre_report, "dropped_counts", {}) or {})
+    # Separate v3.1 baseline sanity/lost drops from v3.2 pre-cleaning & Pass C statistical outliers
+    raw_dropped_counts = getattr(pre_report, "dropped_counts", {}) or {}
+    dropped_counts = {str(k): int(v) for k, v in sorted(raw_dropped_counts.items())}
+    v32_drop_keys = frozenset({
+        "domain_gate",
+        "exact_duplicate",
+        "low_utility_outlier",
+        "pass_c_hard_invalid_or_dup",
+        "pass_c_other",
+    })
+    sanity_dropped_counts = {k: v for k, v in dropped_counts.items() if k not in v32_drop_keys}
+    v32_dropped_counts = {k: v for k, v in dropped_counts.items() if k in v32_drop_keys}
+
     removed_domain_gate = int(dropped_counts.get("domain_gate", 0))
-    removed_exact_dups = int(dropped_counts.get("exact_duplicate", getattr(pre_report, "exact_duplicates_removed", 0)))
-    removed_pass_c = int(pass_c_summary.get("pruned_measurements", 0))
-    outliers_removed_total = int(max(n_raw_input - len(measurements), 0))
-    removed_sanity_or_lost = int(
-        max(outliers_removed_total - removed_domain_gate - removed_exact_dups - removed_pass_c, 0)
+    removed_exact_dups = int(
+        dropped_counts.get("exact_duplicate", getattr(pre_report, "exact_duplicates_removed", 0))
     )
-    outliers_removed_pct = round(
-        (100.0 * outliers_removed_total / n_raw_input) if n_raw_input > 0 else 0.0,
-        2,
+    removed_pass_c_hard_invalid = int(
+        dropped_counts.get("pass_c_hard_invalid_or_dup", pass_c_summary.get("dropped_hard_invalid", 0))
     )
+    removed_pass_c_other = int(
+        dropped_counts.get("pass_c_other", pass_c_summary.get("dropped_pass_c_other", 0))
+    )
+    v32_outliers_removed = int(
+        dropped_counts.get("low_utility_outlier", pass_c_summary.get("dropped_low_utility_outliers", 0))
+    )
+    v32_preclean_removed_total = (
+        removed_domain_gate
+        + removed_exact_dups
+        + removed_pass_c_hard_invalid
+        + removed_pass_c_other
+        + v32_outliers_removed
+    )
+    removed_sanity_or_lost = int(sum(sanity_dropped_counts.values()))
+    total_dropped_measurements = int(max(n_raw_input - len(measurements), 0))
+    unaccounted_dropped = int(
+        total_dropped_measurements - (removed_sanity_or_lost + v32_preclean_removed_total)
+    )
+
+    denom = float(n_raw_input) if n_raw_input > 0 else 1.0
+    total_dropped_pct = round(100.0 * total_dropped_measurements / denom, 2) if n_raw_input > 0 else 0.0
+    removed_sanity_or_lost_pct = (
+        round(100.0 * removed_sanity_or_lost / denom, 2) if n_raw_input > 0 else 0.0
+    )
+    v32_preclean_removed_pct = (
+        round(100.0 * v32_preclean_removed_total / denom, 2) if n_raw_input > 0 else 0.0
+    )
+    v32_outliers_removed_pct = (
+        round(100.0 * v32_outliers_removed / denom, 2) if n_raw_input > 0 else 0.0
+    )
+
+    dg_stats = dict(getattr(pre_report, "domain_gate_stats", {}) or {})
+    dg_detail = ""
+    if removed_domain_gate > 0 and dg_stats:
+        dg_detail = (
+            f" (non-exclusive: range={int(dg_stats.get('dropped_range', 0)):,}, "
+            f"alt_low={int(dg_stats.get('dropped_alt_low', 0)):,}, "
+            f"alt_high={int(dg_stats.get('dropped_alt_high', 0)):,}, "
+            f"speed={int(dg_stats.get('dropped_speed', 0)):,})"
+        )
 
     stage2_dict = pre_report.to_dict() if hasattr(pre_report, "to_dict") else {}
     if isinstance(stage2_dict, dict):
+        stage2_dict["dropped_counts"] = dropped_counts
+        stage2_dict["baseline_sanity_dropped_counts"] = sanity_dropped_counts
+        stage2_dict["v32_dropped_counts"] = v32_dropped_counts
+        stage2_dict["total_dropped_measurements"] = int(total_dropped_measurements)
+        stage2_dict["total_dropped_pct"] = float(total_dropped_pct)
+        stage2_dict["removed_sanity_or_lost"] = int(removed_sanity_or_lost)
+        stage2_dict["removed_sanity_or_lost_pct"] = float(removed_sanity_or_lost_pct)
+        stage2_dict["v32_preclean_removed_total"] = int(v32_preclean_removed_total)
+        stage2_dict["v32_preclean_removed_pct"] = float(v32_preclean_removed_pct)
+        stage2_dict["v32_outliers_removed"] = int(v32_outliers_removed)
+        stage2_dict["v32_outliers_removed_pct"] = float(v32_outliers_removed_pct)
+        stage2_dict["unaccounted_dropped"] = int(unaccounted_dropped)
         stage2_dict["pre_cleaning_enabled"] = pre_clean_on
         stage2_dict["utility_pruning"] = pass_c_summary
         stage2_dict["sensor_cleaning"] = sensor_cleaning
@@ -2025,7 +2155,7 @@ def _run_episode_inference_and_eval(
         else tracks_after_small_removal
     )
 
-    # Print explicit per-episode Cleaning & Consolidation Effect report to console
+    # Print explicit per-episode Cleaning & Consolidation Effect report with unambiguous labels
     med_b = clustering_before.get("median_knn_4d_m")
     med_a = clustering_after.get("median_knn_4d_m")
     mean_b = clustering_before.get("mean_knn_4d_m")
@@ -2051,10 +2181,20 @@ def _run_episode_inference_and_eval(
         f"{sensor_cleaning['input_sensors_active_after_cleaning']} active | "
         f"removed={sensor_cleaning['input_sensors_removed_count']} [{removed_sens_txt}] | "
         f"const-range downgraded={sensor_cleaning['sensors_const_range_downgraded_count']} [{downgraded_txt}]\n"
-        f"    2. Outliers removed: {outliers_removed_total:,} / {n_raw_input:,} ({outliers_removed_pct:.2f}%) -> "
-        f"{len(measurements):,} kept "
-        f"(domain_gate={removed_domain_gate:,}, exact_dup={removed_exact_dups:,}, "
-        f"pass_c_outlier={removed_pass_c:,}, sanity/lost={removed_sanity_or_lost:,})\n"
+        f"    2. Dropped measurements: {total_dropped_measurements:,} / {n_raw_input:,} "
+        f"({total_dropped_pct:.2f}%) -> {len(measurements):,} kept\n"
+        f"       - Baseline sanity/lost (v3.1): {removed_sanity_or_lost:,} "
+        f"({removed_sanity_or_lost_pct:.2f}%) {sanity_dropped_counts}\n"
+        f"       - v3.2 pre-cleaning: {v32_preclean_removed_total:,} "
+        f"({v32_preclean_removed_pct:.2f}%) "
+        f"[domain_gate={removed_domain_gate:,}{dg_detail}, "
+        f"exact_duplicates={removed_exact_dups:,}, "
+        f"pass_c_hard_invalid_or_dup={removed_pass_c_hard_invalid:,}, "
+        f"pass_c_other={removed_pass_c_other:,}, "
+        f"v32_outliers_removed={v32_outliers_removed:,} ({v32_outliers_removed_pct:.2f}%)]\n"
+        f"       - Exact dropped_counts: {dropped_counts}"
+        + (f"\n       - Unaccounted diff: {unaccounted_dropped:,}" if unaccounted_dropped != 0 else "")
+        + "\n"
         f"    3. 4D Clustering (before -> after): "
         f"median_kNN={med_b}m -> {med_a}m | mean_kNN={mean_b}m -> {mean_a}m | "
         f"Hopkins={hop_b} -> {hop_a} | dense_frac={den_b} -> {den_a}\n"
@@ -2079,12 +2219,22 @@ def _run_episode_inference_and_eval(
         "after_pass_a_measurements": int(n_after_pass_a),
         "after_pass_b_measurements": int(n_after_pass_b),
         "final_stage2_measurements": int(len(measurements)),
-        "outliers_removed_total": int(outliers_removed_total),
-        "outliers_removed_pct": float(outliers_removed_pct),
+        "total_dropped_measurements": int(total_dropped_measurements),
+        "total_dropped_pct": float(total_dropped_pct),
+        "removed_sanity_or_lost": int(removed_sanity_or_lost),
+        "removed_sanity_or_lost_pct": float(removed_sanity_or_lost_pct),
+        "v32_preclean_removed_total": int(v32_preclean_removed_total),
+        "v32_preclean_removed_pct": float(v32_preclean_removed_pct),
         "removed_domain_gate": int(removed_domain_gate),
         "removed_exact_duplicates": int(removed_exact_dups),
-        "removed_pass_c_outliers": int(removed_pass_c),
-        "removed_sanity_or_lost": int(removed_sanity_or_lost),
+        "removed_pass_c_hard_invalid_or_dup": int(removed_pass_c_hard_invalid),
+        "removed_pass_c_other": int(removed_pass_c_other),
+        "v32_outliers_removed": int(v32_outliers_removed),
+        "v32_outliers_removed_pct": float(v32_outliers_removed_pct),
+        "unaccounted_dropped": int(unaccounted_dropped),
+        "dropped_counts": dropped_counts,
+        "baseline_sanity_dropped_counts": sanity_dropped_counts,
+        "v32_dropped_counts": v32_dropped_counts,
         "clustering_before": clustering_before,
         "clustering_after": clustering_after,
         "tracks_stage3_confirmed": int(tracks_stage3_confirmed),
@@ -2116,8 +2266,23 @@ def _run_episode_inference_and_eval(
             "input_sensors_removed_count": sensor_cleaning["input_sensors_removed_count"],
             "input_sensors_removed": sensor_cleaning["input_sensors_removed"],
             "sensors_const_range_downgraded": sensor_cleaning["sensors_const_range_downgraded"],
-            "outliers_removed_total": outliers_removed_total,
-            "outliers_removed_pct": outliers_removed_pct,
+            "raw_measurements_in": int(n_raw_input),
+            "total_dropped_measurements": int(total_dropped_measurements),
+            "total_dropped_pct": float(total_dropped_pct),
+            "removed_sanity_or_lost": int(removed_sanity_or_lost),
+            "removed_sanity_or_lost_pct": float(removed_sanity_or_lost_pct),
+            "v32_preclean_removed_total": int(v32_preclean_removed_total),
+            "v32_preclean_removed_pct": float(v32_preclean_removed_pct),
+            "removed_domain_gate": int(removed_domain_gate),
+            "removed_exact_duplicates": int(removed_exact_dups),
+            "removed_pass_c_hard_invalid_or_dup": int(removed_pass_c_hard_invalid),
+            "removed_pass_c_other": int(removed_pass_c_other),
+            "v32_outliers_removed": int(v32_outliers_removed),
+            "v32_outliers_removed_pct": float(v32_outliers_removed_pct),
+            "unaccounted_dropped": int(unaccounted_dropped),
+            "dropped_counts": dropped_counts,
+            "baseline_sanity_dropped_counts": sanity_dropped_counts,
+            "v32_dropped_counts": v32_dropped_counts,
             "clustering_before": clustering_before,
             "clustering_after": clustering_after,
             "tracks_before_connections": tracks_before_connections,
@@ -2302,7 +2467,8 @@ def _emit_split_and_global_summaries(
 ) -> None:
     """
     Aggregate per-(Scenario, Iteration) & Global summary statistics across train and val splits,
-    enriching performance_summary.{json,csv,md} with per-episode cleaning & track-consolidation counts.
+    enriching performance_summary<lb>.{json,csv,md} with per-episode cleaning & track-consolidation
+    counts (separating baseline sanity/lost drops from v3.2 pre-cleaning and statistical outliers).
     """
     agg_fn = getattr(s4_eval, "aggregate_split_evaluations", None)
     plot_pr_fn = getattr(s4_plots, "plot_precision_recall_and_extensions", None)
@@ -2317,8 +2483,17 @@ def _emit_split_and_global_summaries(
             "pre_cleaning": bool(rec.get("pre_cleaning_enabled", True)),
             "post_cleaning": bool(rec.get("track_postprocess_enabled", True)),
             "input_sensors_removed": int(ce.get("input_sensors_removed_count", 0)),
-            "outliers_removed": int(ce.get("outliers_removed_total", 0)),
-            "outliers_removed_pct": float(ce.get("outliers_removed_pct", 0.0)),
+            "raw_measurements_in": int(
+                ce.get("raw_measurements_in", ce.get("raw_input_measurements", 0))
+            ),
+            "total_dropped_measurements": int(ce.get("total_dropped_measurements", 0)),
+            "total_dropped_pct": float(ce.get("total_dropped_pct", 0.0)),
+            "removed_sanity_or_lost": int(ce.get("removed_sanity_or_lost", 0)),
+            "v32_preclean_removed_total": int(ce.get("v32_preclean_removed_total", 0)),
+            "removed_domain_gate": int(ce.get("removed_domain_gate", 0)),
+            "removed_exact_duplicates": int(ce.get("removed_exact_duplicates", 0)),
+            "v32_outliers_removed": int(ce.get("v32_outliers_removed", 0)),
+            "v32_outliers_removed_pct": float(ce.get("v32_outliers_removed_pct", 0.0)),
             "knn4d_median_before_m": cb.get("median_knn_4d_m"),
             "knn4d_median_after_m": ca.get("median_knn_4d_m"),
             "knn4d_mean_before_m": cb.get("mean_knn_4d_m"),
@@ -2356,13 +2531,27 @@ def _emit_split_and_global_summaries(
                 sub_ce = [clean_by_ep[e] for e in split_ep_ids if e in clean_by_ep]
                 glob_clean: Dict[str, Any] = {}
                 if sub_ce:
+                    sum_raw = sum(int(x["raw_measurements_in"]) for x in sub_ce)
+                    sum_tot_drop = sum(int(x["total_dropped_measurements"]) for x in sub_ce)
+                    sum_v32_out = sum(int(x["v32_outliers_removed"]) for x in sub_ce)
                     glob_clean = {
                         "pre_cleaning": sub_ce[0]["pre_cleaning"],
                         "post_cleaning": sub_ce[0]["post_cleaning"],
                         "input_sensors_removed": sum(int(x["input_sensors_removed"]) for x in sub_ce),
-                        "outliers_removed": sum(int(x["outliers_removed"]) for x in sub_ce),
-                        "outliers_removed_pct": round(
-                            float(np.mean([float(x["outliers_removed_pct"]) for x in sub_ce])), 2
+                        "raw_measurements_in": sum_raw,
+                        "total_dropped_measurements": sum_tot_drop,
+                        "total_dropped_pct": (
+                            round(100.0 * sum_tot_drop / sum_raw, 2) if sum_raw > 0 else 0.0
+                        ),
+                        "removed_sanity_or_lost": sum(int(x["removed_sanity_or_lost"]) for x in sub_ce),
+                        "v32_preclean_removed_total": sum(
+                            int(x["v32_preclean_removed_total"]) for x in sub_ce
+                        ),
+                        "removed_domain_gate": sum(int(x["removed_domain_gate"]) for x in sub_ce),
+                        "removed_exact_duplicates": sum(int(x["removed_exact_duplicates"]) for x in sub_ce),
+                        "v32_outliers_removed": sum_v32_out,
+                        "v32_outliers_removed_pct": (
+                            round(100.0 * sum_v32_out / sum_raw, 2) if sum_raw > 0 else 0.0
                         ),
                         "knn4d_median_before_m": round(
                             float(np.mean([x["knn4d_median_before_m"] for x in sub_ce if x["knn4d_median_before_m"] is not None])), 3
