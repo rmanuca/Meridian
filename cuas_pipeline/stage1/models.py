@@ -3,8 +3,9 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 import json
+import math
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, List, Literal, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Literal, Mapping, Optional, Tuple
 import numpy as np
 import pandas as pd
 
@@ -28,6 +29,38 @@ SENSOR_ID_ALIASES: Dict[str, str] = {
     "WVFX": "WCFX",
     "EMXG": "EMXGA",
 }
+
+
+def _coerce_origin_lla_prior(raw: Any) -> Optional[Tuple[float, float, float]]:
+    """Normalize an optional (lat_deg, lon_deg[, alt_m]) prior from tuple/list/dict into a 3-float tuple."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    lat_val: Any = None
+    lon_val: Any = None
+    alt_val: Any = 0.0
+    if isinstance(raw, Mapping):
+        lat_val = raw.get("lat_deg", raw.get("lat", raw.get("lat0_deg", raw.get("lat0"))))
+        lon_val = raw.get("lon_deg", raw.get("lon", raw.get("lon0_deg", raw.get("lon0"))))
+        alt_val = raw.get("alt_m", raw.get("alt", raw.get("alt0_m", raw.get("alt0", 0.0))))
+    elif isinstance(raw, (tuple, list, np.ndarray)) and len(raw) >= 2:
+        lat_val = raw[0]
+        lon_val = raw[1]
+        alt_val = raw[2] if len(raw) >= 3 and raw[2] is not None else 0.0
+    else:
+        return None
+
+    try:
+        lat_f = float(lat_val)
+        lon_f = float(lon_val)
+        alt_f = float(alt_val) if alt_val is not None else 0.0
+    except (TypeError, ValueError):
+        return None
+
+    if not (math.isfinite(lat_f) and math.isfinite(lon_f)):
+        return None
+    if not math.isfinite(alt_f):
+        alt_f = 0.0
+    return (lat_f, lon_f, alt_f)
 
 
 class MeasurementType(str, Enum):
@@ -151,6 +184,26 @@ class FriendlyUASPriors:
     rf_frequency_bands: FrozenSet[str] = frozenset()
     raw_records: Tuple[Dict[str, Any], ...] = ()
 
+    def __post_init__(self) -> None:
+        clean_serials = frozenset(
+            s_clean.upper()
+            for s in self.serial_numbers
+            if s is not None and (s_clean := str(s).strip().strip("'\"").strip())
+        )
+        clean_models = frozenset(
+            m_clean
+            for m in self.models
+            if m is not None and (m_clean := str(m).strip())
+        )
+        clean_bands = frozenset(
+            b_clean
+            for b in self.rf_frequency_bands
+            if b is not None and (b_clean := str(b).strip())
+        )
+        object.__setattr__(self, "serial_numbers", clean_serials)
+        object.__setattr__(self, "models", clean_models)
+        object.__setattr__(self, "rf_frequency_bands", clean_bands)
+
     @property
     def is_empty(self) -> bool:
         return not (
@@ -163,14 +216,27 @@ class FriendlyUASPriors:
     def matches_serial(self, serial: Optional[str]) -> bool:
         if not serial or not self.serial_numbers:
             return False
-        norm = serial.strip().upper()
-        return norm in self.serial_numbers
+        norm = str(serial).strip().strip("'\"").strip().upper()
+        if not norm:
+            return False
+        if norm in self.serial_numbers:
+            return True
+        for blue_sn in self.serial_numbers:
+            if len(norm) >= 12 and len(blue_sn) >= 12 and (norm.endswith(blue_sn) or blue_sn.endswith(norm)):
+                return True
+        return False
 
     def matches_model(self, model: Optional[str]) -> bool:
         if not model or not self.models:
             return False
-        norm = model.strip().upper()
-        return any(norm == m or m in norm or norm in m for m in self.models)
+        norm = str(model).strip().upper()
+        if not norm:
+            return False
+        for m in self.models:
+            m_up = m.strip().upper()
+            if m_up and (norm == m_up or m_up in norm or norm in m_up):
+                return True
+        return False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -184,7 +250,9 @@ class FriendlyUASPriors:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "FriendlyUASPriors":
         return cls(
-            serial_numbers=frozenset(str(x).strip().upper() for x in data.get("serial_numbers", []) if str(x).strip()),
+            serial_numbers=frozenset(
+                str(x).strip().upper() for x in data.get("serial_numbers", []) if str(x).strip()
+            ),
             models=frozenset(str(x).strip().upper() for x in data.get("models", []) if str(x).strip()),
             rf_frequencies_hz=tuple(float(x) for x in data.get("rf_frequencies_hz", [])),
             rf_frequency_bands=frozenset(
@@ -348,11 +416,14 @@ class TrainedModelArtifact:
     preprocess_config: Dict[str, Any] = field(default_factory=dict)
     tracker_config: Dict[str, Any] = field(default_factory=dict)
     imm_config: Dict[str, Any] = field(default_factory=dict)
-    version: str = "3.0"
+    version: str = "3.2"
+    postprocess_config: Dict[str, Any] = field(default_factory=dict)
+    train_origin_lla_prior: Optional[Tuple[float, float, float]] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.per_scenario_cal_params, ScenarioCalMap):
             self.per_scenario_cal_params = ScenarioCalMap(self.per_scenario_cal_params)
+        self.train_origin_lla_prior = _coerce_origin_lla_prior(self.train_origin_lla_prior)
 
     def cal_params_for_scenario(self, scenario_id: Optional[int]) -> Dict[str, SensorCalibrationParams]:
         """
@@ -364,7 +435,7 @@ class TrainedModelArtifact:
         return merged
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "version": self.version,
             "train_episode_ids": list(self.train_episode_ids),
             "val_episode_ids": list(self.val_episode_ids),
@@ -380,7 +451,18 @@ class TrainedModelArtifact:
             "preprocess_config": dict(self.preprocess_config),
             "tracker_config": dict(self.tracker_config),
             "imm_config": dict(self.imm_config),
+            "postprocess_config": dict(self.postprocess_config),
+            "train_origin_lla_prior": (
+                [
+                    round(float(self.train_origin_lla_prior[0]), 8),
+                    round(float(self.train_origin_lla_prior[1]), 8),
+                    round(float(self.train_origin_lla_prior[2]), 3),
+                ]
+                if self.train_origin_lla_prior is not None
+                else None
+            ),
         }
+        return payload
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "TrainedModelArtifact":
@@ -402,6 +484,11 @@ class TrainedModelArtifact:
             }
 
         raw_grid = data.get("threshold_grid", [round(0.05 * i, 2) for i in range(1, 20)])
+        raw_origin = (
+            data.get("train_origin_lla_prior")
+            if "train_origin_lla_prior" in data
+            else data.get("origin_lla_prior", data.get("campaign_origin_lla"))
+        )
         return cls(
             train_episode_ids=tuple(str(x) for x in data.get("train_episode_ids", ())),
             val_episode_ids=tuple(str(x) for x in data.get("val_episode_ids", ())),
@@ -415,6 +502,8 @@ class TrainedModelArtifact:
             tracker_config=dict(data.get("tracker_config", {})),
             imm_config=dict(data.get("imm_config", {})),
             version=str(data.get("version", "3.0")),
+            postprocess_config=dict(data.get("postprocess_config", data.get("postprocess_cfg", {}))),
+            train_origin_lla_prior=_coerce_origin_lla_prior(raw_origin),
         )
 
     def to_json(self, path: Optional[str | Path] = None) -> str:

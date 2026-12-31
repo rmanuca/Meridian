@@ -11,6 +11,11 @@ import numpy as np
 
 from stage1.models import CanonicalMeasurement, FriendlyUASPriors
 
+try:
+    from stage2.preprocess import trust_reported_velocity as _stage2_trust_reported_velocity
+except Exception:  # pragma: no cover - defensive fallback if stage2 is not yet imported
+    _stage2_trust_reported_velocity = None
+
 # Official submission dropdown enumerations (Tables C.2, C.3, C.4)
 CLASSIFICATION_ENUM = (
     "Fixed Wing UAS",
@@ -201,9 +206,53 @@ _IGNORED_PRIOR_TOKENS = frozenset({
 _BROAD_ISM_BANDS = frozenset({"2400-2483.5", "5725-5850", "2200-2500"})
 
 _EXPLICIT_SERIAL_KEY_RE = re.compile(
-    r"\b(?:serial(?:_?number)?|serialnumber|drone_?id|uas_?id|sn)\s*['\"]?\s*[:=]\s*['\"]?([A-Za-z0-9\-]{4,})",
+    r"\b(?:serial(?:[\s_]*number)?|serialnumber|drone_?id|uas_?id|sn)\s*['\"]?\s*[:=]\s*['\"]?\s*([A-Za-z0-9\-]{4,})",
     re.I,
 )
+
+
+def normalize_friendly_serial(raw_serial: Any) -> Optional[str]:
+    """
+    Strip surrounding whitespace/quotes and normalize a UAS serial token to uppercase.
+    Returns None for empty, short (<4 chars), or placeholder ('Unknown', 'N/A', etc.) tokens.
+    """
+    if raw_serial is None or isinstance(raw_serial, bool):
+        return None
+    s = str(raw_serial).strip().strip("'\"").strip()
+    if not s or s.lower() in _IGNORED_PRIOR_TOKENS or len(s) < 4:
+        return None
+    return s.upper()
+
+
+def _is_frozen_hold_measurement(meas: CanonicalMeasurement) -> bool:
+    """Return True if Stage 2 flagged this detection as a frozen/held repeat frame."""
+    flags = getattr(meas, "preprocess_flags", ()) or ()
+    if "is_frozen_hold" in flags:
+        return True
+    meta = getattr(meas, "metadata", None)
+    if isinstance(meta, dict):
+        if bool(meta.get("is_frozen_hold")) or bool(meta.get("skip_attribute_repeat_update")):
+            return True
+    return False
+
+
+def _measurement_trusts_reported_velocity(meas: CanonicalMeasurement) -> bool:
+    """
+    Check whether a measurement's reported velocity is trustworthy (False for Charlie_VKYY
+    0.0 m/s placeholder velocities or explicit metadata['trust_reported_velocity'] == False).
+    """
+    if _stage2_trust_reported_velocity is not None:
+        try:
+            return bool(_stage2_trust_reported_velocity(meas))
+        except Exception:
+            pass
+    meta = getattr(meas, "metadata", None)
+    if isinstance(meta, dict) and meta.get("trust_reported_velocity") is False:
+        return False
+    sid = (getattr(meas, "canonical_sensor_id", None) or getattr(meas, "sensor_id", "") or "").strip().upper()
+    if sid == "VKYY" or sid.endswith("_VKYY"):
+        return False
+    return True
 
 
 @dataclass
@@ -565,12 +614,9 @@ def _normalize_friendly_priors(priors: Optional[Any]) -> Optional[_NormalizedFri
     freq_ranges: Set[Tuple[float, float]] = set()
 
     def add_serial(v: Any) -> None:
-        if v is None:
-            return
-        s = str(v).strip()
-        if s.lower() in _IGNORED_PRIOR_TOKENS or len(s) < 4:
-            return
-        serials.add(s.upper())
+        sn_norm = normalize_friendly_serial(v)
+        if sn_norm is not None:
+            serials.add(sn_norm)
 
     def add_model(v: Any) -> None:
         if v is None:
@@ -700,6 +746,13 @@ def _normalize_friendly_priors(priors: Optional[Any]) -> Optional[_NormalizedFri
     def harvest_object(obj: Any) -> None:
         if obj is None:
             return
+        if isinstance(obj, (set, frozenset, list, tuple)):
+            for item in obj:
+                if isinstance(item, (dict, FriendlyUASPriors)) or dataclasses.is_dataclass(item):
+                    harvest_object(item)
+                else:
+                    add_serial(item)
+            return
         if isinstance(obj, dict):
             harvest_mapping(obj)
             return
@@ -731,11 +784,17 @@ def _normalize_friendly_priors(priors: Optional[Any]) -> Optional[_NormalizedFri
     return None if norm.is_empty else norm
 
 
-def _serial_matches_friendly(obs_serial_upper: str, friendly_serials: FrozenSet[str]) -> bool:
-    if obs_serial_upper in friendly_serials:
+def _serial_matches_friendly(obs_serial_raw: str, friendly_serials: FrozenSet[str]) -> bool:
+    obs_serial_upper = normalize_friendly_serial(obs_serial_raw)
+    if obs_serial_upper is None:
+        return False
+    normalized_friendly = {
+        sn_clean for sn in friendly_serials if (sn_clean := normalize_friendly_serial(sn)) is not None
+    }
+    if obs_serial_upper in normalized_friendly:
         return True
     # Handle CTA-2063-A 4-char manufacturer prefix + serial payload variations (>= 12 chars)
-    for blue_sn in friendly_serials:
+    for blue_sn in normalized_friendly:
         if len(obs_serial_upper) >= 12 and len(blue_sn) >= 12:
             if obs_serial_upper.endswith(blue_sn) or blue_sn.endswith(obs_serial_upper):
                 return True
@@ -775,13 +834,29 @@ class AttributeFusionState:
         self.last_ts_ns: Optional[int] = None
         self._clutter_prior_sum: float = 0.0
 
+        # v3.2 sensor-quirk provenance flags for STAT hover-clutter demotion guard
+        self.has_untrusted_velocity_obs: bool = False
+        self.last_update_was_frozen_hold: bool = False
+        self.last_update_untrusted_velocity: bool = False
+
+    @property
+    def sensor_keys(self) -> Set[str]:
+        """Distinct normalized TEAM:SENSOR keys that contributed non-frozen updates to this track."""
+        return set(self._sensor_hits.keys())
+
     @property
     def mean_clutter_prior(self) -> float:
         """Running mean Stage 2 clutter prior across detections associated to this track."""
         return (self._clutter_prior_sum / self.total_updates) if self.total_updates > 0 else 0.30
 
     def merge_from(self, other: "AttributeFusionState") -> None:
-        """Fold categorical votes, sensor diversity, and identity evidence from a merged shadow track."""
+        """
+        Fold categorical votes, sensor diversity, hit counts, time span, UTM flags,
+        and identity evidence from a merged shadow track or stitched Stage 3.5 TrackFragment.
+        """
+        if other is self:
+            return
+
         for k, v in other.model_votes.items():
             self.model_votes[k] += v
         for k, v in other.protocol_votes.items():
@@ -791,13 +866,41 @@ class AttributeFusionState:
         for k, v in other.freq_votes.items():
             self.freq_votes[k] += v
 
+        for s_key, hits in other._sensor_hits.items():
+            self._sensor_hits[s_key] += int(hits)
+        for s_key, ts_ns in other._sensor_last_ts_ns.items():
+            prev_ts = self._sensor_last_ts_ns.get(s_key)
+            if prev_ts is None or ts_ns > prev_ts:
+                self._sensor_last_ts_ns[s_key] = ts_ns
+
+        self.total_updates += int(other.total_updates)
+        self._clutter_prior_sum += float(other._clutter_prior_sum)
+
+        if other.first_ts_ns is not None:
+            if self.first_ts_ns is None or other.first_ts_ns < self.first_ts_ns:
+                self.first_ts_ns = other.first_ts_ns
+        if other.last_ts_ns is not None:
+            if self.last_ts_ns is None or other.last_ts_ns > self.last_ts_ns:
+                self.last_ts_ns = other.last_ts_ns
+
         self.distinct_modalities |= other.distinct_modalities
         self.has_rf_or_cyber_obs = self.has_rf_or_cyber_obs or other.has_rf_or_cyber_obs
         self.has_utm_obs = self.has_utm_obs or other.has_utm_obs
+        self.episode_has_utm = self.episode_has_utm or other.episode_has_utm
+        self.has_explicit_unknown_class = self.has_explicit_unknown_class or other.has_explicit_unknown_class
         self.has_model_evidence = self.has_model_evidence or other.has_model_evidence
         self.has_protocol_evidence = self.has_protocol_evidence or other.has_protocol_evidence
         self.has_serial_evidence = self.has_serial_evidence or other.has_serial_evidence
         self.has_freq_evidence = self.has_freq_evidence or other.has_freq_evidence
+
+        self.has_untrusted_velocity_obs = self.has_untrusted_velocity_obs or other.has_untrusted_velocity_obs
+        self.last_update_was_frozen_hold = self.last_update_was_frozen_hold and other.last_update_was_frozen_hold
+        self.last_update_untrusted_velocity = (
+            self.last_update_untrusted_velocity or other.last_update_untrusted_velocity
+        )
+
+        if self._friendly_priors is None and other._friendly_priors is not None:
+            self._friendly_priors = other._friendly_priors
 
         if other.has_classifying_obs:
             self.has_classifying_obs = True
@@ -846,9 +949,35 @@ class AttributeFusionState:
         if assoc_weight <= 0.05:
             return
 
+        is_frozen = _is_frozen_hold_measurement(meas)
+        trusts_vel = _measurement_trusts_reported_velocity(meas)
+        self.last_update_was_frozen_hold = is_frozen
+        self.last_update_untrusted_velocity = not trusts_vel
+        if not trusts_vel:
+            self.has_untrusted_velocity_obs = True
+
         sid_upper = (meas.canonical_sensor_id or meas.sensor_id or "").strip().upper()
         mod_upper = meas.modality.strip().upper()
         s_key = f"{meas.team.strip().upper()}:{sid_upper or mod_upper}"
+
+        if self.first_ts_ns is None or meas.timestamp_ns < self.first_ts_ns:
+            self.first_ts_ns = meas.timestamp_ns
+        if self.last_ts_ns is None or meas.timestamp_ns > self.last_ts_ns:
+            self.last_ts_ns = meas.timestamp_ns
+        self.distinct_modalities.add(mod_upper.split("--")[0].strip() or "RADAR")
+
+        # v3.2 frozen-hold guard: skip repeating categorical SAPIENT log-likelihood, vote,
+        # and hit-count accumulation on held repeat frames (e.g. Bravo_UXYJ frozen bursts)
+        # once this sensor has already updated the track.
+        if is_frozen and (self._sensor_hits.get(s_key, 0) > 0 or bool(
+            isinstance(meas.metadata, dict) and meas.metadata.get("skip_attribute_repeat_update")
+            and self.total_updates > 0
+        )):
+            self._sensor_last_ts_ns[s_key] = max(
+                self._sensor_last_ts_ns.get(s_key, meas.timestamp_ns),
+                meas.timestamp_ns,
+            )
+            return
 
         prev_hits = self._sensor_hits[s_key]
         prev_ts = self._sensor_last_ts_ns.get(s_key)
@@ -858,16 +987,10 @@ class AttributeFusionState:
             dt_same_s = 2.0
         self._sensor_hits[s_key] = prev_hits + 1
         self._sensor_last_ts_ns[s_key] = meas.timestamp_ns
-
-        if self.first_ts_ns is None or meas.timestamp_ns < self.first_ts_ns:
-            self.first_ts_ns = meas.timestamp_ns
-        if self.last_ts_ns is None or meas.timestamp_ns > self.last_ts_ns:
-            self.last_ts_ns = meas.timestamp_ns
         self.total_updates += 1
 
         p_c = float(np.clip(getattr(meas, "clutter_prior", 0.30), 0.01, 0.99))
         self._clutter_prior_sum += p_c
-        self.distinct_modalities.add(mod_upper.split("--")[0].strip() or "RADAR")
 
         time_scale = min(1.0, max(dt_same_s, 0.20) / 0.80) if prev_hits >= 1 else 1.0
         rate_discount = time_scale / float(np.sqrt(1.0 + 0.30 * prev_hits))
@@ -912,16 +1035,18 @@ class AttributeFusionState:
             self.class_log_probs += eff_cls_w * np.log(np.maximum(p_obs, 1e-6))
             self.class_log_probs -= float(np.max(self.class_log_probs))
 
-        # 2. Gather metadata blob for structured & regex extraction
-        parts = [meas.raw_classification or ""]
+        # 2. Gather metadata blob for structured & regex extraction (strip whitespace on values)
+        parts = [(meas.raw_classification or "").strip()]
         for key in (
             "objectInfo", "trackInfo", "signal", "additionalInformation", "behaviour",
-            "serialNumber", "serial_number", "uavModel", "uav_model",
-            "protocol", "frequencyBand", "frequency_band",
+            "serialNumber", "serial_number", "Serial Number", "drone_id", "uas_id",
+            "uavModel", "uav_model", "protocol", "frequencyBand", "frequency_band",
         ):
             val = meas.metadata.get(key)
             if val is not None:
-                parts.append(str(val))
+                s_val = str(val).strip()
+                if s_val:
+                    parts.append(s_val)
         blob = " | ".join(p for p in parts if p)
 
         is_utm = (sid_upper in {"VKYY", "QTVS"}) or (mod_upper.split("--")[0].strip() == "UTM")
@@ -972,7 +1097,7 @@ class AttributeFusionState:
                 )
             self.class_log_probs -= float(np.max(self.class_log_probs))
 
-        sig_text = str(meas.metadata.get("signal", ""))
+        sig_text = str(meas.metadata.get("signal", "")).strip()
         matched_protocol: Optional[str] = None
         for pat, canon in PROTOCOL_PATTERNS:
             if pat.search(blob):
@@ -989,28 +1114,58 @@ class AttributeFusionState:
                 self.has_protocol_evidence = True
 
         observed_serials: Set[str] = set()
-        for sn in SERIAL_NUMBER_ENUM:
-            if sn not in ("Unknown", "Not Applicable") and sn.lower() in blob.lower():
-                self.serial_votes[sn] += eff_w
-                self.has_serial_evidence = True
-                observed_serials.add(sn.upper())
 
-        for m_sn in _EXPLICIT_SERIAL_KEY_RE.finditer(blob):
-            sn_cand = m_sn.group(1).strip()
-            if sn_cand.lower() not in _IGNORED_PRIOR_TOKENS:
-                self.has_serial_evidence = True
-                observed_serials.add(sn_cand.upper())
-                for enum_sn in SERIAL_NUMBER_ENUM:
-                    if enum_sn not in ("Unknown", "Not Applicable") and (
-                        sn_cand.upper() == enum_sn.upper()
-                        or (len(sn_cand) >= 12 and sn_cand.upper().endswith(enum_sn.upper()))
+        def _record_observed_serial(raw_sn: Any) -> None:
+            sn_norm = normalize_friendly_serial(raw_sn)
+            if sn_norm is None:
+                return
+            self.has_serial_evidence = True
+            observed_serials.add(sn_norm)
+            for enum_sn in SERIAL_NUMBER_ENUM:
+                if enum_sn not in ("Unknown", "Not Applicable"):
+                    enum_upper = enum_sn.strip().upper()
+                    if sn_norm == enum_upper or (
+                        len(sn_norm) >= 12
+                        and len(enum_upper) >= 12
+                        and (sn_norm.endswith(enum_upper) or enum_upper.endswith(sn_norm))
                     ):
                         self.serial_votes[enum_sn] += eff_w
 
+        # Direct metadata key inspection (handles keys with trailing spaces like 'Serial Number ')
+        for raw_mk, raw_mv in meas.metadata.items():
+            if raw_mv is None:
+                continue
+            mk_clean = str(raw_mk).strip().lower()
+            if mk_clean in {
+                "serialnumber",
+                "serial_number",
+                "serial number",
+                "serial",
+                "sn",
+                "drone_id",
+                "droneid",
+                "uas_id",
+                "uasid",
+            }:
+                _record_observed_serial(raw_mv)
+
+        blob_lower = blob.lower()
+        for sn in SERIAL_NUMBER_ENUM:
+            sn_clean = sn.strip()
+            if sn_clean not in ("Unknown", "Not Applicable") and sn_clean.lower() in blob_lower:
+                if sn_clean.upper() not in observed_serials:
+                    self.serial_votes[sn] += eff_w
+                self.has_serial_evidence = True
+                observed_serials.add(sn_clean.upper())
+
+        for m_sn in _EXPLICIT_SERIAL_KEY_RE.finditer(blob):
+            _record_observed_serial(m_sn.group(1))
+
         if self._friendly_priors is not None and blob:
             for blue_sn in self._friendly_priors.serials:
-                if re.search(rf"(?<![A-Za-z0-9]){re.escape(blue_sn)}(?![A-Za-z0-9])", blob, re.I):
-                    observed_serials.add(blue_sn)
+                blue_clean = normalize_friendly_serial(blue_sn)
+                if blue_clean and re.search(rf"(?<![A-Za-z0-9]){re.escape(blue_clean)}(?![A-Za-z0-9])", blob, re.I):
+                    observed_serials.add(blue_clean)
                     self.has_serial_evidence = True
 
         band, freq_ev, observed_mhz = _extract_freq_details(blob, signal_meta=meas.metadata.get("signal"))
@@ -1151,15 +1306,36 @@ class AttributeFusionState:
         alt_agl_proxy: float,
         mode_probs: np.ndarray,
         dt_s: float = 1.0,
+        *,
+        trust_reported_velocity: Optional[bool] = None,
+        is_frozen_hold: Optional[bool] = None,
     ) -> None:
-        """Time-normalized kinematic likelihood update for cruise, agile/hover, and stationary radar ghosts."""
+        """
+        Time-normalized kinematic likelihood update for cruise, agile/hover, and stationary radar ghosts.
+        Suppresses STAT hover-clutter demotion when reported velocity is untrusted (e.g. VKYY 0.0 m/s)
+        or during frozen-hold repeat bursts (e.g. UXYJ held frames).
+        """
+        eff_frozen = self.last_update_was_frozen_hold if is_frozen_hold is None else bool(is_frozen_hold)
+        if trust_reported_velocity is None:
+            eff_trust_vel = not (self.has_untrusted_velocity_obs or self.last_update_untrusted_velocity)
+        else:
+            eff_trust_vel = bool(trust_reported_velocity) and not self.has_untrusted_velocity_obs
+
+        suppress_stat_demotion = (not eff_trust_vel) or eff_frozen
+
         w_dt = 0.12 * float(np.clip(dt_s, 0.05, 2.0))
-        if speed_horiz > 14.0 and mode_probs[0] > 0.45:
+        if speed_horiz > 14.0 and mode_probs[0] > 0.45 and not eff_frozen:
             self.class_log_probs += w_dt * np.log(np.array([0.70, 0.22, 0.02, 0.06]))
-        elif 1.2 <= speed_horiz <= 11.0 and alt_agl_proxy > 8.0 and (mode_probs[1] + mode_probs[2]) > 0.55:
+        elif (
+            1.2 <= speed_horiz <= 11.0
+            and alt_agl_proxy > 8.0
+            and (mode_probs[1] + mode_probs[2]) > 0.55
+            and not eff_frozen
+        ):
             self.class_log_probs += 0.6 * w_dt * np.log(np.array([0.12, 0.72, 0.06, 0.10]))
         elif (
-            speed_horiz < 0.9
+            not suppress_stat_demotion
+            and speed_horiz < 0.9
             and mode_probs[2] > 0.55
             and not self.has_rf_or_cyber_obs
             and not self.has_classifying_obs

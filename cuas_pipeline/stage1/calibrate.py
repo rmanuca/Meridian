@@ -3,13 +3,13 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, fields, replace
 import math
-from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, cast
 import warnings
 import numpy as np
 from scipy.optimize import least_squares
 
 from .geo import LocalNEUFrame, wrap_angle_rad
-from .ingest import SENSOR_ID_ALIASES
+from .ingest import SENSOR_ID_ALIASES, UNTRUSTED_VELOCITY_SENSOR_IDS
 from .models import (
     CanonicalMeasurement,
     GroundTruthTrack,
@@ -53,6 +53,30 @@ ANGULAR_INDICES_BY_TYPE: Dict[MeasurementType, Tuple[int, ...]] = {
 }
 
 AMBIGUOUS_BEARING_CROSSING_RAD: float = float(np.deg2rad(20.0))
+
+
+def _is_reported_velocity_trusted(meas: CanonicalMeasurement) -> bool:
+    """
+    Check whether a measurement's reported Doppler/ENU velocity vector is trustworthy.
+    Prefers stage2.preprocess.trust_reported_velocity when available, falling back to
+    CanonicalMeasurement.metadata['trust_reported_velocity'] and UNTRUSTED_VELOCITY_SENSOR_IDS.
+    """
+    try:
+        from stage2.preprocess import trust_reported_velocity as _stage2_trust_vel
+
+        return bool(_stage2_trust_vel(meas))
+    except Exception:
+        pass
+
+    meta = getattr(meas, "metadata", None)
+    if isinstance(meta, dict) and "trust_reported_velocity" in meta:
+        return bool(meta["trust_reported_velocity"])
+
+    canon_id = (
+        meas.canonical_sensor_id
+        or SENSOR_ID_ALIASES.get(meas.sensor_id.strip().upper(), meas.sensor_id.strip().upper())
+    ).upper()
+    return canon_id not in UNTRUSTED_VELOCITY_SENSOR_IDS
 
 
 @dataclass
@@ -487,7 +511,7 @@ def _associate_batch(
             matched[cand_idx] = (~np.isnan(sb)) & (sb > AMBIGUOUS_BEARING_CROSSING_RAD)
         elif len(fast_gts) > 1:
             bs = best_score[cand_idx]
-            keep = np.isinf(sb)  # Only 1 GT track active at q_ts -> no multi-UAV ambiguity
+            keep = np.isinf(sb)
             fin_sb = np.isfinite(sb)
             if np.any(fin_sb):
                 keep[fin_sb] = (sb[fin_sb] - bs[fin_sb]) > np.maximum(25.0, 0.35 * bs[fin_sb])
@@ -1007,8 +1031,11 @@ def calibrate_sensors_against_gt(
         ch_key = (team_norm, canon_id, m.meas_type)
         grouped_raw[ch_key].append((resolved_ep, m))
 
+        # Protect untrusted-velocity radars (e.g. Charlie_VKYY reporting 0.0 m/s on moving targets)
+        # from being discarded by the < 0.7 m/s stationary radar clutter pre-filter.
         is_low_speed_radar_clutter = (
-            "RADAR" in m.modality.upper()
+            _is_reported_velocity_trusted(m)
+            and "RADAR" in m.modality.upper()
             and m.meas_type in (MeasurementType.POS_3D_VEL_3D, MeasurementType.POS_3D_VEL_2D)
             and m.z.size >= 5
             and float(np.hypot(m.z[3], m.z[4])) < 0.7
@@ -1298,12 +1325,23 @@ def calibrate_sensors_against_gt(
         )
 
         full_labels = _residual_labels(mtype)
-        post_res_full = _append_velocity_residuals(
-            mtype, post_m_idx, post_gt_idx, post_res_pos, ts_s, z_full, all_fast_gts, opt_dt
-        )
-        eff_res_full = _append_velocity_residuals(
-            mtype, eff_m_idx, eff_gt_idx, eff_res_pos, ts_s, z_full, all_fast_gts, eff_dt
-        )
+        full_velocity_trusted = canon_id not in UNTRUSTED_VELOCITY_SENSOR_IDS
+        if full_velocity_trusted:
+            post_res_full = _append_velocity_residuals(
+                mtype, post_m_idx, post_gt_idx, post_res_pos, ts_s, z_full, all_fast_gts, opt_dt
+            )
+            eff_res_full = _append_velocity_residuals(
+                mtype, eff_m_idx, eff_gt_idx, eff_res_pos, ts_s, z_full, all_fast_gts, eff_dt
+            )
+        else:
+            # Still compute velocity residuals so VKYY's large velocity error against moving GT
+            # naturally inflates recommended_R_diag on the velocity components.
+            post_res_full = _append_velocity_residuals(
+                mtype, post_m_idx, post_gt_idx, post_res_pos, ts_s, z_full, all_fast_gts, opt_dt
+            )
+            eff_res_full = _append_velocity_residuals(
+                mtype, eff_m_idx, eff_gt_idx, eff_res_pos, ts_s, z_full, all_fast_gts, eff_dt
+            )
 
         qualify_ep = len(slices) > 1
         matched_drones: Dict[str, int] = defaultdict(int)
@@ -1322,6 +1360,8 @@ def calibrate_sensors_against_gt(
         rec_r_diag: List[float] = []
         for j, lbl in enumerate(full_labels):
             floor = _physical_variance_floor(mtype, j, lbl)
+            if not full_velocity_trusted and "mps" in lbl:
+                floor = max(floor, float(25.0 ** 2))
             st_lbl = eff_stats.get(lbl, {})
             zero_mad_sig = st_lbl.get("zero_centered_mad_sigma")
             rmse_sig = st_lbl.get("rmse")
@@ -1625,6 +1665,7 @@ def apply_calibration_to_measurements(
     Apply learned clock offsets (t_corr = t_tilde - dt_s) and spatial/angular biases
     (z_corr = z_raw - b_s) once, and populate R from recommended_R_diag ONLY when the
     channel calibration converged on >= 20 matched events (preventing 0-match 2.0 m floors).
+    Preserves Pass A frozen-hold 9x R scaling consistency by tagging R provenance when assigned here.
     """
     if not cal_params:
         return measurements
@@ -1664,16 +1705,28 @@ def apply_calibration_to_measurements(
             )
             r_min = np.maximum(phys_floors, reported_r_floor_ratio * rec_var)
 
-            if m.R is not None and m.R.shape == (m.z.size, m.z.size):
-                m.R = m.R.copy()
+            had_preexisting_r = m.R is not None and m.R.shape == (m.z.size, m.z.size)
+            if had_preexisting_r:
+                # If Pass A already scaled m.R by 9.0 for is_frozen_hold, enforce 9x floor so we neither
+                # shrink nor double-inflate the Pass A frozen-hold covariance.
+                is_frozen = isinstance(m.metadata, dict) and (
+                    bool(m.metadata.get("is_frozen_hold"))
+                    or "is_frozen_hold" in (m.metadata.get("preprocess_flags") or ())
+                )
+                eff_floor = (9.0 * r_min) if is_frozen else r_min
+                m.R = cast(np.ndarray, m.R).copy()
                 diag_idx = np.arange(m.z.size)
-                m.R[diag_idx, diag_idx] = np.maximum(m.R[diag_idx, diag_idx], r_min)
+                m.R[diag_idx, diag_idx] = np.maximum(m.R[diag_idx, diag_idx], eff_floor)
             elif m.reported_stds is not None and m.reported_stds.size == m.z.size:
                 has_rep = np.isfinite(m.reported_stds) & (m.reported_stds > 0.0)
                 merged_var = np.where(has_rep, np.maximum(m.reported_stds ** 2, r_min), rec_var)
                 m.R = np.diag(merged_var)
+                if isinstance(m.metadata, dict):
+                    m.metadata["r_assigned_post_pass_a"] = True
             else:
                 m.R = np.diag(np.maximum(rec_var, phys_floors))
+                if isinstance(m.metadata, dict):
+                    m.metadata["r_assigned_post_pass_a"] = True
 
         m.calibration_applied = True
 
@@ -1699,6 +1752,7 @@ def _clone_measurement_for_training(m: CanonicalMeasurement) -> CanonicalMeasure
         sensor_neu=m.sensor_neu.copy(),
         R=m.R.copy() if m.R is not None else None,
         reported_stds=m.reported_stds.copy() if m.reported_stds is not None else None,
+        metadata=dict(m.metadata) if isinstance(m.metadata, dict) else {},
     )
 
 
@@ -1756,7 +1810,7 @@ def _partition_homogeneous_scans(
 
 
 def _extract_sample_uas_confidence(sample: Any) -> float:
-    """Extract s_UAS = 1 - P(Clutter | Z) in [0, 1] from a NativeTrackSample or SampledTrackState."""
+    """Extract s_UAS = 1 - P(Clutter | Z) in [0, 1] from a NativeTrackSample, PostprocessedNativeSample, or SampledTrackState."""
     for attr_name in ("uas_confidence", "confidence", "conf_score", "identification_confidence"):
         val = getattr(sample, attr_name, None)
         if val is not None and np.isfinite(float(val)):
@@ -1791,6 +1845,14 @@ def _extract_sample_pos_neu(sample: Any, frame: LocalNEUFrame) -> Optional[np.nd
     if lat is not None and lon is not None and alt is not None:
         return np.asarray(frame.lla_to_neu(float(lat), float(lon), float(alt)), dtype=np.float64).ravel()[:3]
     return None
+
+
+def _extract_friendly_serials_from_episode(ep: IngestedEpisode) -> Set[str]:
+    priors = getattr(ep, "friend_priors", None) or getattr(ep, "friendly_uas_priors", None)
+    if priors is None:
+        return set()
+    serials = getattr(priors, "serial_numbers", ()) or ()
+    return {str(s).strip().upper() for s in serials if str(s).strip()}
 
 
 def _sweep_optimal_confidence_threshold_native(
@@ -1936,16 +1998,32 @@ def train_model_on_episodes(
     preprocess_cfg: Any,
     tracker_cfg: Any,
     *,
+    postprocess_cfg: Optional[Any] = None,
+    enable_track_postprocess: Optional[bool] = None,
     val_episode_ids: Sequence[str] = (),
     threshold_grid: Sequence[float] = DEFAULT_CONF_THRESHOLD_GRID,
 ) -> TrainedModelArtifact:
     """
     Fit pooled global and per-scenario sensor calibrations across E_train (preventing
     unconverged scenario entries from overwriting converged global entries) and sweep
-    optimal_conf_threshold using epoch-aligned native F1.
+    optimal_conf_threshold using v3.2 Pass A -> calibration -> Pass B -> Pass C ->
+    Stage 3 -> Stage 3.5 postprocess_tracks identically to inference.
     """
+    import stage2.preprocess as s2_pre
     from stage2.preprocess import sanitize_and_harmonize, score_and_mask_clutter
     from stage3.tracker import MultiTargetTracker, group_measurements_into_scans
+
+    prune_fn = getattr(s2_pre, "prune_low_utility_outliers", None)
+
+    postprocess_tracks_fn = None
+    default_post_cfg_cls = None
+    try:
+        from stage3.postprocess import PostprocessConfig as _PostCfg, postprocess_tracks as _post_fn
+
+        postprocess_tracks_fn = _post_fn
+        default_post_cfg_cls = _PostCfg
+    except Exception:
+        pass
 
     if not train_episodes:
         raise ValueError("train_model_on_episodes requires at least one labeled training episode.")
@@ -1960,7 +2038,15 @@ def train_model_on_episodes(
         "not_needed_all_ellipsoidal",
     }
 
+    origin_lats: List[float] = []
+    origin_lons: List[float] = []
+    origin_alts: List[float] = []
+
     for ep in train_episodes:
+        origin_lats.append(float(ep.frame.origin_lat_deg))
+        origin_lons.append(float(ep.frame.origin_lon_deg))
+        origin_alts.append(float(ep.frame.origin_alt_m))
+
         non_empty_gts = ep.non_empty_gt_tracks
         if not non_empty_gts:
             continue
@@ -1991,6 +2077,24 @@ def train_model_on_episodes(
         for scen_id, cals in sorted(per_scenario_cal_lists.items())
     }
 
+    # Resolve whether Stage 3.5 post-processing should execute during the tau_conf* sweep:
+    # runs whenever postprocess_cfg is explicitly supplied, enable_track_postprocess is True,
+    # or v3.2 Pass A/C flags are enabled on preprocess_cfg (keeping pure v3.1 legacy configs intact
+    # unless Stage 3.5 is requested).
+    if enable_track_postprocess is not None:
+        run_stage35 = bool(enable_track_postprocess)
+    elif postprocess_cfg is not None:
+        run_stage35 = True
+    else:
+        run_stage35 = bool(
+            getattr(preprocess_cfg, "enable_domain_gate", False)
+            or getattr(preprocess_cfg, "enable_utility_pruning", False)
+        )
+
+    eff_post_cfg = postprocess_cfg
+    if run_stage35 and eff_post_cfg is None and default_post_cfg_cls is not None:
+        eff_post_cfg = default_post_cfg_cls()
+
     episode_emissions: List[Tuple[List[Tuple[int, float, np.ndarray]], List[_FastGTTrack]]] = []
     floor_ratio = float(getattr(tracker_cfg, "calibrated_r_floor_ratio", 0.75))
 
@@ -2008,9 +2112,31 @@ def train_model_on_episodes(
             fill_missing_R=True,
             reported_r_floor_ratio=floor_ratio,
         )
-        meas_pass_b, _ = score_and_mask_clutter(meas_pass_a, cfg=preprocess_cfg, report=pre_report)
+        meas_pass_b, pre_report = score_and_mask_clutter(meas_pass_a, cfg=preprocess_cfg, report=pre_report)
 
-        friendly_priors = getattr(ep, "friendly_uas_priors", None)
+        # Stage 2 Pass C: Low-Utility Outlier Pruning (aligned with CLI inference)
+        meas_for_tracker = meas_pass_b
+        if prune_fn is not None and bool(getattr(preprocess_cfg, "enable_utility_pruning", False)):
+            friendly_serials = _extract_friendly_serials_from_episode(ep)
+            try:
+                prune_res = prune_fn(
+                    meas_pass_b,
+                    ep.frame,
+                    cfg=preprocess_cfg,
+                    cal_params=eff_cal,
+                    friendly_serials=friendly_serials,
+                    report=pre_report,
+                )
+            except TypeError:
+                prune_res = prune_fn(
+                    meas_pass_b,
+                    cfg=preprocess_cfg,
+                    friendly_serials=friendly_serials,
+                    report=pre_report,
+                )
+            meas_for_tracker = prune_res[0] if isinstance(prune_res, tuple) else prune_res
+
+        friendly_priors = getattr(ep, "friend_priors", None) or getattr(ep, "friendly_uas_priors", None)
         try:
             tracker = MultiTargetTracker(
                 cfg=tracker_cfg,
@@ -2021,22 +2147,62 @@ def train_model_on_episodes(
             tracker = MultiTargetTracker(cfg=tracker_cfg, cal_params=eff_cal)
 
         scans = group_measurements_into_scans(
-            meas_pass_b,
+            meas_for_tracker,
             scan_window_ns=getattr(tracker_cfg, "scan_window_ns", 25_000_000),
         )
 
         extracted_samples: List[Tuple[int, float, np.ndarray]] = []
+        can_use_stage35 = (
+            run_stage35
+            and postprocess_tracks_fn is not None
+            and hasattr(tracker, "export_track_fragments")
+        )
         has_native_api = hasattr(tracker, "collect_native_scan_emissions")
 
         for scan_ts_ns, scan_batch in scans:
             tracker.process_scan(scan_batch)
-            if not has_native_api:
+            if not can_use_stage35 and not has_native_api:
                 for smp in tracker.sample_active_tracks(scan_ts_ns):
                     pos = _extract_sample_pos_neu(smp, ep.frame)
                     if pos is not None:
                         extracted_samples.append((scan_ts_ns, _extract_sample_uas_confidence(smp), pos))
 
-        if has_native_api:
+        if hasattr(tracker, "finish"):
+            tracker.finish()
+
+        if can_use_stage35 and postprocess_tracks_fn is not None:
+            raw_fragments = tracker.export_track_fragments()
+            try:
+                post_res = postprocess_tracks_fn(
+                    raw_fragments,
+                    ep.frame,
+                    cfg=eff_post_cfg,
+                    cal_params=eff_cal,
+                    time_interpolation=False,
+                )
+            except TypeError:
+                post_res = postprocess_tracks_fn(
+                    raw_fragments,
+                    cfg=eff_post_cfg,
+                    time_interpolation=False,
+                )
+            surviving_frags = post_res[0] if isinstance(post_res, tuple) else post_res
+            for frag in surviving_frags:
+                if hasattr(frag, "to_native_emissions"):
+                    for nsmp in frag.to_native_emissions():
+                        pos = _extract_sample_pos_neu(nsmp, ep.frame)
+                        if pos is not None:
+                            ts_val = int(getattr(nsmp, "timestamp_ns", 0))
+                            extracted_samples.append((ts_val, _extract_sample_uas_confidence(nsmp), pos))
+                else:
+                    ts_arr = getattr(frag, "timestamps_ns", [])
+                    st_arr = getattr(frag, "states_7d", [])
+                    frag_conf = _extract_sample_uas_confidence(frag)
+                    for ts_val, x_vec in zip(ts_arr, st_arr):
+                        vec = np.asarray(x_vec, dtype=np.float64).ravel()
+                        if vec.size >= 3 and np.all(np.isfinite(vec[:3])):
+                            extracted_samples.append((int(ts_val), frag_conf, vec[:3]))
+        elif has_native_api:
             for nsmp in tracker.collect_native_scan_emissions():
                 pos = _extract_sample_pos_neu(nsmp, ep.frame)
                 if pos is not None:
@@ -2055,6 +2221,20 @@ def train_model_on_episodes(
     val_ids = list(val_episode_ids)
     pre_cfg_dict = asdict(preprocess_cfg) if hasattr(preprocess_cfg, "__dataclass_fields__") else {}
     trk_cfg_dict = asdict(tracker_cfg) if hasattr(tracker_cfg, "__dataclass_fields__") else {}
+    post_cfg_dict = (
+        asdict(eff_post_cfg)
+        if (eff_post_cfg is not None and hasattr(eff_post_cfg, "__dataclass_fields__"))
+        else {}
+    )
+    train_origin_prior: Optional[Tuple[float, float, float]] = (
+        (
+            round(float(np.median(origin_lats)), 7),
+            round(float(np.median(origin_lons)), 7),
+            round(float(np.median(origin_alts)), 3),
+        )
+        if origin_lats
+        else None
+    )
 
     artifact_fields = {f.name: f for f in fields(TrainedModelArtifact)}
     global_serialized_as_obj = dict(global_cal)
@@ -2081,11 +2261,16 @@ def train_model_on_episodes(
         kwargs["optimal_conf_threshold"] = float(opt_tau)
     if "threshold_grid" in artifact_fields:
         kwargs["threshold_grid"] = grid_list
+    if "train_origin_lla_prior" in artifact_fields:
+        kwargs["train_origin_lla_prior"] = train_origin_prior
     for pre_field_name in ("preprocess_config", "preprocess_cfg"):
         if pre_field_name in artifact_fields:
             kwargs[pre_field_name] = pre_cfg_dict
     for trk_field_name in ("tracker_config", "tracker_cfg"):
         if trk_field_name in artifact_fields:
             kwargs[trk_field_name] = trk_cfg_dict
+    for post_field_name in ("postprocess_config", "postprocess_cfg"):
+        if post_field_name in artifact_fields:
+            kwargs[post_field_name] = post_cfg_dict
 
     return TrainedModelArtifact(**kwargs)

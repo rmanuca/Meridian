@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import defaultdict
+import copy
+import dataclasses
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, cast
 import uuid
 import numpy as np
 from scipy.optimize import linear_sum_assignment
@@ -30,7 +32,19 @@ try:
 except ImportError:
     FriendlyUASPriors = Any  # type: ignore[misc,assignment]
 
+if TYPE_CHECKING:
+    from .postprocess import TrackFragment
+
 EpisodeKey = Tuple[Optional[int], Optional[int]]
+
+KAPPA_FROZEN_HOLD_R: float = 9.0
+
+_3D_ALT_MEAS_TYPES = (
+    MeasurementType.POS_3D,
+    MeasurementType.POS_3D_VEL_3D,
+    MeasurementType.POS_3D_VEL_2D,
+    MeasurementType.SPHERICAL_3D,
+)
 
 DEFAULT_R_DIAG: Dict[MeasurementType, np.ndarray] = {
     MeasurementType.POS_3D: np.array([15.0**2, 15.0**2, 20.0**2]),
@@ -61,12 +75,53 @@ def _canonical_id(meas: CanonicalMeasurement) -> str:
     return SENSOR_ID_ALIASES.get(raw, raw)
 
 
+def _is_utm_measurement(meas: CanonicalMeasurement) -> bool:
+    sid = _canonical_id(meas)
+    if sid in {"VKYY", "QTVS"}:
+        return True
+    parts = [p.strip() for p in meas.modality.upper().split("--") if p.strip()]
+    if parts and parts[0] == "UTM":
+        return True
+    meta = getattr(meas, "metadata", None)
+    return bool(isinstance(meta, dict) and meta.get("is_cooperative") is True)
+
+
 def _is_primary_cyber_or_utm(meas: CanonicalMeasurement) -> bool:
     sid = _canonical_id(meas)
     if sid in {"CEQX", "STUG", "VKYY", "QTVS"}:
         return True
     parts = [p.strip() for p in meas.modality.upper().split("--") if p.strip()]
     return bool(parts and parts[0] in {"UTM", "CYBER"})
+
+
+def _has_preprocess_tag(meas: CanonicalMeasurement, tag: str) -> bool:
+    flags = getattr(meas, "preprocess_flags", ()) or ()
+    if tag in flags:
+        return True
+    meta = getattr(meas, "metadata", None)
+    return bool(isinstance(meta, dict) and meta.get(tag))
+
+
+def _is_frozen_hold(meas: CanonicalMeasurement) -> bool:
+    return _has_preprocess_tag(meas, "is_frozen_hold")
+
+
+def _is_downgraded_const_range_ray(meas: CanonicalMeasurement) -> bool:
+    return (
+        _has_preprocess_tag(meas, "placeholder_const_range_downgraded")
+        or _has_preprocess_tag(meas, "placeholder_const_range")
+    )
+
+
+def _is_alt0_downcast_pos2d(meas: CanonicalMeasurement) -> bool:
+    return _has_preprocess_tag(meas, "alt0_cyber_rf_downcast_pos2d")
+
+
+def _measurement_trusts_velocity(meas: CanonicalMeasurement) -> bool:
+    meta = getattr(meas, "metadata", None)
+    if isinstance(meta, dict) and meta.get("trust_reported_velocity") is False:
+        return False
+    return _canonical_id(meas) != "VKYY"
 
 
 def _coerce_cal_param_dict(
@@ -127,6 +182,7 @@ class TrackerConfig:
     bearing_triang_min_range_m: float = 10.0
     bearing_triang_max_range_m: float = 6_000.0
     associated_detection_r_inflation: float = 1.35
+    frozen_hold_r_inflation: float = KAPPA_FROZEN_HOLD_R
     calibrated_r_floor_ratio: float = 0.85
     oosm_max_age_s: float = 10.0
     stitch_max_gap_s: float = 12.0
@@ -153,11 +209,8 @@ class TrackerConfig:
 
     def __post_init__(self) -> None:
         """Reconstruct nested dataclass fields that were flattened to dicts by asdict/JSON round-trip."""
-        if isinstance(self.imm, dict):
-            valid = {f.name for f in IMMConfig.__dataclass_fields__}
-            self.imm = IMMConfig(**{k: v for k, v in self.imm.items() if k in valid})
-        if isinstance(self.imm, Mapping):
-            valid = {f.name for f in IMMConfig.__dataclass_fields__}
+        if isinstance(self.imm, (dict, Mapping)):
+            valid = {f.name for f in IMMConfig.__dataclass_fields__.values()}
             self.imm = IMMConfig(**{k: v for k, v in self.imm.items() if k in valid})
 
 
@@ -177,7 +230,19 @@ class Track:
     history: List[SmoothingCheckpoint] = field(default_factory=list)
     _pending_transition: Optional[PredictionTransition] = None
     has_range_or_pos_hit: bool = True
+    has_3d_alt_hit: bool = False
     bearing_sensor_hits: Dict[str, int] = field(default_factory=dict)
+
+    # v3.2 Stage 3.5 TrackFragment history & provenance fields
+    posterior_timestamps_ns: List[int] = field(default_factory=list)
+    posterior_states_7d: List[np.ndarray] = field(default_factory=list)
+    posterior_covs_7d: List[np.ndarray] = field(default_factory=list)
+    measurements: List[CanonicalMeasurement] = field(default_factory=list)
+    _measurement_obj_ids: Set[int] = field(default_factory=set)
+    fragment_sensor_keys: Set[str] = field(default_factory=set)
+    fragment_raw_object_ids: Set[str] = field(default_factory=set)
+    is_cooperative: bool = False
+    non_frozen_hits: int = 0
 
     def age_since_hit_s(self, ts_ns: int) -> float:
         return (ts_ns - self.last_update_ts_ns) * 1e-9
@@ -409,7 +474,8 @@ class MultiTargetTracker:
     """
     Asynchronous multi-sensor C-UAS tracker with 7D IMM-UKF, Stage 2 clutter-aware
     heterogeneous-R connected-component JPDA, FriendDroneList/SAPIENT Bayesian attribute
-    fusion, default native event-timestamp emission, and optional 100 ms IMM-URTS smoothing.
+    fusion, default native event-timestamp emission, Stage 3.5 TrackFragment export,
+    and optional 100 ms IMM-URTS smoothing.
     """
 
     def __init__(
@@ -442,6 +508,7 @@ class MultiTargetTracker:
         self.tracks: List[Track] = []
         self.archived_tracks: List[Track] = []
         self._recently_expired: List[Track] = []
+        self._retired_tracks: Dict[int, Track] = {}
         self._emitted_smoothed: Dict[int, List[SampledTrackState]] = defaultdict(list)
         self._native_emissions: List[NativeTrackSample] = []
         self._native_emission_index: Dict[Tuple[int, str], int] = {}
@@ -451,10 +518,11 @@ class MultiTargetTracker:
         self._episode_has_utm: bool = False
 
     def reset(self, friendly_priors: Optional[FriendlyUASPriors] = None) -> None:
-        """Clear all active, archived, expired, native, and buffered tracker state between episodes."""
+        """Clear all active, archived, retired, expired, native, and buffered tracker state between episodes."""
         self.tracks.clear()
         self.archived_tracks.clear()
         self._recently_expired.clear()
+        self._retired_tracks.clear()
         self._emitted_smoothed.clear()
         self._native_emissions.clear()
         self._native_emission_index.clear()
@@ -513,6 +581,75 @@ class MultiTargetTracker:
                 return cands_raw[0]
         return None
 
+    def _is_prescaled_frozen_R(
+        self,
+        meas: CanonicalMeasurement,
+        R_mat: np.ndarray,
+        p: Optional[SensorCalibrationParams],
+        default_var: np.ndarray,
+        base_var: np.ndarray,
+    ) -> bool:
+        """
+        Determine whether `meas.R` was already inflated by 9x in Stage 2 Pass A (`tag_frozen_holds`)
+        versus assigned later from `recommended_R_diag`, `DEFAULT_R_DIAG`, or unscaled `reported_stds`.
+        """
+        meta = getattr(meas, "metadata", None)
+        if isinstance(meta, dict):
+            if meta.get("r_from_calibration") is True or meta.get("frozen_hold_r_inflated") is False:
+                return False
+
+        r_diag = np.diag(R_mat)
+        off_diag_max = (
+            float(np.max(np.abs(R_mat - np.diag(r_diag))))
+            if R_mat.ndim == 2 and R_mat.shape[0] > 1
+            else 0.0
+        )
+
+        # Check if meas.R matches uninflated calibrated recommended_R_diag or default lookup
+        if off_diag_max <= 1e-7:
+            if p is not None and len(p.recommended_R_diag) == meas.z.size:
+                rec_diag = np.asarray(p.recommended_R_diag, dtype=np.float64)
+                if np.allclose(r_diag, rec_diag, rtol=1e-3, atol=1e-6) or np.allclose(
+                    r_diag, base_var, rtol=1e-3, atol=1e-6
+                ):
+                    return False
+            if np.allclose(r_diag, default_var, rtol=1e-3, atol=1e-6):
+                return False
+
+        # When tag_frozen_holds ran on a measurement that had reported_stds (scaled by sqrt(9)=3),
+        # apply_calibration_to_measurements fills missing diagonal entries from recommended_R_diag (1x).
+        if (
+            off_diag_max <= 1e-7
+            and meas.reported_stds is not None
+            and meas.reported_stds.shape == (meas.z.size,)
+            and p is not None
+            and len(p.recommended_R_diag) == meas.z.size
+        ):
+            missing_rep = ~np.isfinite(meas.reported_stds) | (meas.reported_stds <= 0.0)
+            if np.any(missing_rep):
+                rec_diag = np.asarray(p.recommended_R_diag, dtype=np.float64)
+                if np.allclose(r_diag[missing_rep], rec_diag[missing_rep], rtol=1e-3, atol=1e-6):
+                    return False
+
+        # Orthogonal target-NEU rotation preserves trace: compare trace(R) against sum(reported_stds^2)
+        if meas.reported_stds is not None and meas.reported_stds.shape == (meas.z.size,):
+            valid_rep = np.isfinite(meas.reported_stds) & (meas.reported_stds > 0.0)
+            if np.all(valid_rep):
+                rep_trace = float(np.sum(meas.reported_stds ** 2))
+                cur_trace = float(np.trace(R_mat))
+                if rep_trace > 1e-12:
+                    # tag_frozen_holds scales both R (x9) and reported_stds (x3), so cur_trace / rep_trace ~= 1.0
+                    # If apply_calibration_to_measurements replaced R with unscaled floor without scaling stds, ratio < 0.4
+                    ratio = cur_trace / rep_trace
+                    if ratio < 0.45:
+                        return False
+                    return True
+
+        if isinstance(meta, dict) and meta.get("frozen_hold_r_inflated") is True:
+            return True
+
+        return True
+
     def _resolve_R(
         self,
         meas: CanonicalMeasurement,
@@ -535,17 +672,40 @@ class MultiTargetTracker:
             base_var = default_var.copy()
             floor_var = default_var * 0.25
 
+        is_frozen = _is_frozen_hold(meas)
+        kappa_hold = float(self.cfg.frozen_hold_r_inflation) if (is_frozen and self.cfg.frozen_hold_r_inflation > 1.0) else 1.0
+
         if meas.R is not None and meas.R.shape == (meas.z.size, meas.z.size):
             R_out = meas.R.copy()
+            r_from_prescaled_pass_a = (
+                self._is_prescaled_frozen_R(meas, R_out, p, default_var, base_var)
+                if is_frozen
+                else False
+            )
             diag_idx = np.arange(meas.z.size)
-            R_out[diag_idx, diag_idx] = np.maximum(R_out[diag_idx, diag_idx], floor_var)
+            eff_floor = floor_var * kappa_hold if r_from_prescaled_pass_a else floor_var
+            R_out[diag_idx, diag_idx] = np.maximum(R_out[diag_idx, diag_idx], eff_floor)
             R_out = ensure_spd(R_out)
+            if is_frozen and not r_from_prescaled_pass_a and kappa_hold > 1.0:
+                R_out = R_out * kappa_hold
         elif meas.reported_stds is not None and meas.reported_stds.shape == (meas.z.size,):
             has_rep = np.isfinite(meas.reported_stds) & (meas.reported_stds > 0.0)
-            merged_var = np.where(has_rep, np.maximum(meas.reported_stds ** 2, floor_var), base_var)
+            # Note: tag_frozen_holds already multiplied finite reported_stds by sqrt(r_inflation),
+            # while missing dimensions fall back to unscaled base_var and need kappa_hold once.
+            stds_prescaled = bool(
+                is_frozen
+                and isinstance(getattr(meas, "metadata", None), dict)
+                and meas.metadata.get("r_inflation_factor", 1.0) > 1.0
+            )
+            rep_floor = floor_var * kappa_hold if stds_prescaled else floor_var
+            unrep_base = base_var * kappa_hold if is_frozen else base_var
+            rep_var = np.maximum(meas.reported_stds ** 2, rep_floor)
+            if is_frozen and not stds_prescaled:
+                rep_var = rep_var * kappa_hold
+            merged_var = np.where(has_rep, rep_var, unrep_base)
             R_out = np.diag(merged_var)
         else:
-            R_out = np.diag(base_var)
+            R_out = np.diag(base_var * kappa_hold if is_frozen else base_var)
 
         if apply_assoc_inflation and meas.has_associated_detections and self.cfg.associated_detection_r_inflation > 1.0:
             R_out = R_out * float(self.cfg.associated_detection_r_inflation)
@@ -606,6 +766,54 @@ class MultiTargetTracker:
         R = self._resolve_R(meas)
         return float(np.exp(np.clip(self._effective_log_clutter_density(meas, R), -690.0, 690.0)))
 
+    def _record_posterior_sample(self, tr: Track, scan_ts_ns: int) -> None:
+        """Record 7D IMM posterior state & 7x7 covariance at native event timestamp (sorted, OOSM-adjusted)."""
+        x_post, P_post = tr.imm.combined_state()
+        x_emit = x_post.copy()
+        P_emit = ensure_spd(0.5 * (P_post + P_post.T))
+        if scan_ts_ns < tr.last_predict_ts_ns:
+            lag_s = min((tr.last_predict_ts_ns - scan_ts_ns) * 1e-9, self.cfg.oosm_max_age_s)
+            x_emit[0:3] -= lag_s * x_emit[3:6]
+
+        ts_int = int(scan_ts_ns)
+        if not tr.posterior_timestamps_ns:
+            tr.posterior_timestamps_ns.append(ts_int)
+            tr.posterior_states_7d.append(x_emit)
+            tr.posterior_covs_7d.append(P_emit)
+            return
+
+        if ts_int > tr.posterior_timestamps_ns[-1]:
+            tr.posterior_timestamps_ns.append(ts_int)
+            tr.posterior_states_7d.append(x_emit)
+            tr.posterior_covs_7d.append(P_emit)
+        elif ts_int == tr.posterior_timestamps_ns[-1]:
+            tr.posterior_states_7d[-1] = x_emit
+            tr.posterior_covs_7d[-1] = P_emit
+        else:
+            idx = bisect_left(tr.posterior_timestamps_ns, ts_int)
+            if idx < len(tr.posterior_timestamps_ns) and tr.posterior_timestamps_ns[idx] == ts_int:
+                tr.posterior_states_7d[idx] = x_emit
+                tr.posterior_covs_7d[idx] = P_emit
+            else:
+                tr.posterior_timestamps_ns.insert(idx, ts_int)
+                tr.posterior_states_7d.insert(idx, x_emit)
+                tr.posterior_covs_7d.insert(idx, P_emit)
+
+    def _record_track_measurement(self, tr: Track, meas: CanonicalMeasurement) -> None:
+        """Append constituent calibrated kinematic measurement and provenance tags to `tr`."""
+        meas_id = id(meas)
+        if meas_id not in tr._measurement_obj_ids:
+            tr._measurement_obj_ids.add(meas_id)
+            tr.measurements.append(meas)
+            if not _is_frozen_hold(meas):
+                tr.non_frozen_hits += 1
+        s_key = f"{meas.team.strip().upper()}:{_canonical_id(meas)}"
+        tr.fragment_sensor_keys.add(s_key)
+        if meas.raw_object_id and meas.raw_object_id.strip():
+            tr.fragment_raw_object_ids.add(meas.raw_object_id.strip())
+        if _is_utm_measurement(meas):
+            tr.is_cooperative = True
+
     def _handle_lost_cues(self, lost_cues: List[CanonicalMeasurement]) -> None:
         if not lost_cues or not self.tracks:
             return
@@ -624,6 +832,8 @@ class MultiTargetTracker:
             for tr in self.tracks:
                 if tr.internal_id not in drop_tentative_ids:
                     kept.append(tr)
+                elif tr.posterior_timestamps_ns:
+                    self._retired_tracks[tr.internal_id] = tr
             self.tracks = kept
 
     def _update_attributes_only(self, meas_list: List[CanonicalMeasurement], scan_ts_ns: int) -> None:
@@ -906,7 +1116,7 @@ class MultiTargetTracker:
         smoothing_enabled = self.cfg.smoothing_mode != "none"
 
         first_m = valid_meas[0]
-        if _canonical_id(first_m) in {"VKYY", "QTVS"} or first_m.modality.strip().upper().startswith("UTM"):
+        if _is_utm_measurement(first_m):
             if not self._episode_has_utm:
                 self._episode_has_utm = True
                 for tr in self.tracks:
@@ -1060,20 +1270,32 @@ class MultiTargetTracker:
                         p_g=self.cfg.gate_prob,
                     )
 
-                if float(beta_0[loc_i]) < 0.70:
+                if float(beta_0[loc_i]) < 0.70 and pairs:
                     updated_internal_ids.add(tr.internal_id)
+                    best_mj, best_b = max(pairs, key=lambda item: item[1])
+                    best_m = valid_meas[best_mj]
+                    best_skey = f"{best_m.team.strip().upper()}:{_canonical_id(best_m)}"
+                    is_repeat_frozen = _is_frozen_hold(best_m) and (best_skey in tr.fragment_sensor_keys)
+
                     eff_hit_ts = max(tr.last_update_ts_ns, scan_ts_ns)
                     dt_hit_s = max((eff_hit_ts - prev_hit_ts) * 1e-9, 0.05)
                     tr.last_update_ts_ns = eff_hit_ts
-                    tr.hit_timestamps_ns.append(tr.last_update_ts_ns)
+                    if not is_repeat_frozen:
+                        tr.hit_timestamps_ns.append(tr.last_update_ts_ns)
                     if mtype != MeasurementType.BEARING_1D:
                         tr.has_range_or_pos_hit = True
+                    if mtype in _3D_ALT_MEAS_TYPES:
+                        tr.has_3d_alt_hit = True
+
+                    if best_b > 0.10:
+                        self._record_track_measurement(tr, best_m)
+
                     for loc_j, mj in enumerate(comp_m):
                         b = float(betas[loc_i, loc_j])
                         if b > 0.15:
                             m_hit = valid_meas[mj]
                             tr.attrs.update(m_hit, assoc_weight=b)
-                            if mtype == MeasurementType.BEARING_1D:
+                            if mtype == MeasurementType.BEARING_1D and not _is_frozen_hold(m_hit):
                                 b_skey = f"{m_hit.team.strip().upper()}:{_canonical_id(m_hit)}"
                                 tr.bearing_sensor_hits[b_skey] = tr.bearing_sensor_hits.get(b_skey, 0) + 1
                             if m_hit.raw_object_id:
@@ -1084,11 +1306,26 @@ class MultiTargetTracker:
                                         m_hit.raw_object_id,
                                     )
                                 )
+                                tr.fragment_raw_object_ids.add(m_hit.raw_object_id.strip())
+
+                    self._record_posterior_sample(tr, scan_ts_ns)
 
                     if self.cfg.enable_kinematic_class_hints:
                         x_c, _ = tr.imm.combined_state()
                         speed_h = float(np.hypot(x_c[3], x_c[4]))
-                        tr.attrs.apply_kinematic_hint(speed_h, float(x_c[2]), tr.imm.mu, dt_s=dt_hit_s)
+                        scan_all_frozen = all(_is_frozen_hold(valid_meas[mj]) for mj, _ in pairs)
+                        scan_trust_vel = all(_measurement_trusts_velocity(valid_meas[mj]) for mj, _ in pairs)
+                        try:
+                            tr.attrs.apply_kinematic_hint(
+                                speed_h,
+                                float(x_c[2]),
+                                tr.imm.mu,
+                                dt_s=dt_hit_s,
+                                trust_reported_velocity=scan_trust_vel,
+                                is_frozen_hold=scan_all_frozen,
+                            )
+                        except TypeError:
+                            tr.attrs.apply_kinematic_hint(speed_h, float(x_c[2]), tr.imm.mu, dt_s=dt_hit_s)
 
         if smoothing_enabled:
             for tr in self.tracks:
@@ -1162,6 +1399,7 @@ class MultiTargetTracker:
             return None
 
         revived = self._recently_expired.pop(best_idx)
+        self._retired_tracks.pop(revived.internal_id, None)
         if self.archived_tracks:
             self.archived_tracks = [
                 at for at in self.archived_tracks if at.internal_id != revived.internal_id
@@ -1171,11 +1409,11 @@ class MultiTargetTracker:
         revived.last_update_ts_ns = scan_ts_ns
         revived.last_predict_ts_ns = scan_ts_ns
         revived.hit_timestamps_ns.append(scan_ts_ns)
+        if meas.meas_type in _3D_ALT_MEAS_TYPES:
+            revived.has_3d_alt_hit = True
         revived.attrs.set_friendly_priors(self.friendly_priors)
-        revived.attrs.update(meas, assoc_weight=1.0)
-        if link_key is not None:
-            revived.sensor_object_links.add(link_key)
         if corroborating_meas is not None:
+            self._record_track_measurement(revived, corroborating_meas)
             revived.attrs.update(corroborating_meas, assoc_weight=1.0)
             if corroborating_meas.raw_object_id:
                 revived.sensor_object_links.add(
@@ -1185,6 +1423,12 @@ class MultiTargetTracker:
                         corroborating_meas.raw_object_id,
                     )
                 )
+        self._record_track_measurement(revived, meas)
+        revived.attrs.update(meas, assoc_weight=1.0)
+        if link_key is not None:
+            revived.sensor_object_links.add(link_key)
+
+        self._record_posterior_sample(revived, scan_ts_ns)
 
         if self.cfg.smoothing_mode != "none":
             x_f, P_f = revived.imm.combined_state()
@@ -1196,7 +1440,13 @@ class MultiTargetTracker:
         return revived
 
     def _try_initiate(self, meas: CanonicalMeasurement, scan_ts_ns: int) -> Optional[Track]:
-        if not meas.can_initiate:
+        # Static clutter voxels (can_initiate == False) and other birth-blocked detections never spawn tracks
+        if not meas.can_initiate or _has_preprocess_tag(meas, "static_clutter_cell"):
+            return None
+
+        mt = meas.meas_type
+        # Downgraded constant-range camera rays corroborate active tracks only; block triangulation births
+        if mt == MeasurementType.BEARING_1D and _is_downgraded_const_range_ray(meas):
             return None
 
         R_init = self._resolve_R(meas)
@@ -1211,11 +1461,19 @@ class MultiTargetTracker:
         active_3d_alts = [
             float(t.imm.combined_state()[0][2])
             for t in self.tracks
-            if t.confirmed and t.has_range_or_pos_hit and float(t.imm.combined_state()[1][2, 2]) < (45.0 ** 2)
+            if t.confirmed and t.has_3d_alt_hit and float(t.imm.combined_state()[1][2, 2]) < (65.0 ** 2)
         ]
-        alt_prior_rel_m = float(np.clip(np.median(active_3d_alts), 35.0, 220.0)) if active_3d_alts else 85.0
+        if not active_3d_alts:
+            active_3d_alts = [
+                float(t.imm.combined_state()[0][2])
+                for t in self.tracks
+                if t.has_3d_alt_hit
+                and len(t.hit_timestamps_ns) >= 2
+                and float(t.imm.combined_state()[1][2, 2]) < (50.0 ** 2)
+            ]
+        has_3d_alt_seed = len(active_3d_alts) > 0
+        alt_prior_rel_m = float(np.clip(np.median(active_3d_alts), -40.0, 950.0)) if has_3d_alt_seed else 85.0
 
-        mt = meas.meas_type
         is_bearing_birth = mt == MeasurementType.BEARING_1D
 
         if mt in (MeasurementType.POS_3D, MeasurementType.POS_3D_VEL_3D, MeasurementType.POS_3D_VEL_2D):
@@ -1228,8 +1486,16 @@ class MultiTargetTracker:
                 vel_init[:2] = meas.z[3:5].copy()
                 p_vel[:2] = np.maximum(r_diag[3:5] * 1.5, np.array([3.0**2, 3.0**2]))
         elif mt == MeasurementType.POS_2D:
-            base_u = float(meas.sensor_neu[2]) if (meas.sensor_neu.size >= 3 and np.isfinite(meas.sensor_neu[2])) else 0.0
-            pos_init = np.array([meas.z[0], meas.z[1], max(base_u + 80.0, alt_prior_rel_m)], dtype=np.float64)
+            base_u = (
+                float(meas.sensor_neu[2])
+                if (meas.sensor_neu.size >= 3 and np.isfinite(meas.sensor_neu[2]))
+                else 0.0
+            )
+            if has_3d_alt_seed or _is_alt0_downcast_pos2d(meas):
+                u_init = alt_prior_rel_m
+            else:
+                u_init = max(base_u + 80.0, alt_prior_rel_m)
+            pos_init = np.array([meas.z[0], meas.z[1], u_init], dtype=np.float64)
             p_pos = np.array([max(r_diag[0] * 1.5, 25.0**2), max(r_diag[1] * 1.5, 25.0**2), 85.0**2])
         elif mt == MeasurementType.SPHERICAL_3D:
             r, az, el = float(meas.z[0]), float(meas.z[1]), float(meas.z[2])
@@ -1243,7 +1509,7 @@ class MultiTargetTracker:
         elif mt == MeasurementType.POLAR_2D:
             r, az = float(meas.z[0]), float(meas.z[1])
             s_u = float(meas.sensor_neu[2]) if (meas.sensor_neu.size >= 3 and np.isfinite(meas.sensor_neu[2])) else 0.0
-            du_guess = max(alt_prior_rel_m - s_u, 45.0)
+            du_guess = (alt_prior_rel_m - s_u) if has_3d_alt_seed else max(alt_prior_rel_m - s_u, 45.0)
             if self._use_2d_ground_range(meas):
                 r_h = r
             else:
@@ -1253,7 +1519,11 @@ class MultiTargetTracker:
             p_pos = np.array([horiz_var, horiz_var, 85.0**2], dtype=np.float64)
         elif mt == MeasurementType.BEARING_1D:
             cutoff = scan_ts_ns - int(self.cfg.bearing_triang_window_s * 1e9)
-            self._bearing_buffer = [b for b in self._bearing_buffer if b.timestamp_ns >= cutoff]
+            self._bearing_buffer = [
+                b
+                for b in self._bearing_buffer
+                if b.timestamp_ns >= cutoff and not _is_downgraded_const_range_ray(b)
+            ]
             cur_sensor_key = (meas.team.strip().upper(), _canonical_id(meas))
             var_az_cur = float(r_diag[0])
             matched_buf_idx = -1
@@ -1276,7 +1546,8 @@ class MultiTargetTracker:
                 )
                 if tri_res is not None:
                     pos_tri, P_ne_triang = tri_res
-                    pos_init = np.array([pos_tri[0], pos_tri[1], max(pos_tri[2], alt_prior_rel_m)], dtype=np.float64)
+                    u_tri = alt_prior_rel_m if has_3d_alt_seed else max(pos_tri[2], alt_prior_rel_m)
+                    pos_init = np.array([pos_tri[0], pos_tri[1], u_tri], dtype=np.float64)
                     p_pos = np.array([P_ne_triang[0, 0], P_ne_triang[1, 1], 95.0**2], dtype=np.float64)
                     corroborating_prev = prev
                     matched_buf_idx = buf_idx
@@ -1296,10 +1567,15 @@ class MultiTargetTracker:
             du = abs(float(pos_init[2] - ex_x[2]))
             if dh <= self.cfg.duplicate_birth_horiz_m and (has_2d_only or du <= self.cfg.duplicate_birth_vert_m):
                 existing_tr.attrs.update(meas, assoc_weight=0.50)
+                existing_tr.fragment_sensor_keys.add(f"{meas.team.strip().upper()}:{_canonical_id(meas)}")
+                if _is_utm_measurement(meas):
+                    existing_tr.is_cooperative = True
                 if meas.raw_object_id:
                     existing_tr.sensor_object_links.add(
                         (meas.team.strip().upper(), _canonical_id(meas), meas.raw_object_id)
                     )
+                    if meas.raw_object_id.strip():
+                        existing_tr.fragment_raw_object_ids.add(meas.raw_object_id.strip())
                 return None
 
         x0 = np.concatenate([pos_init, vel_init, [0.0]])
@@ -1317,9 +1593,9 @@ class MultiTargetTracker:
 
         attrs = AttributeFusionState(friendly_priors=self.friendly_priors)
         setattr(attrs, "episode_has_utm", self._episode_has_utm)
-        attrs.update(meas, assoc_weight=1.0)
         if corroborating_prev is not None:
             attrs.update(corroborating_prev, assoc_weight=1.0)
+        attrs.update(meas, assoc_weight=1.0)
 
         auto_confirm = bool((not is_bearing_birth) and _is_primary_cyber_or_utm(meas) and meas.clutter_prior < 0.35)
         hit_ts_init = (
@@ -1348,18 +1624,24 @@ class MultiTargetTracker:
             confirmed_ts_ns=scan_ts_ns if auto_confirm else None,
             hit_timestamps_ns=hit_ts_init,
             has_range_or_pos_hit=(not is_bearing_birth),
+            has_3d_alt_hit=(mt in _3D_ALT_MEAS_TYPES),
             bearing_sensor_hits=brg_hits,
         )
+        if corroborating_prev is not None:
+            self._record_track_measurement(tr, corroborating_prev)
+            if corroborating_prev.raw_object_id:
+                tr.sensor_object_links.add(
+                    (
+                        corroborating_prev.team.strip().upper(),
+                        _canonical_id(corroborating_prev),
+                        corroborating_prev.raw_object_id,
+                    )
+                )
+        self._record_track_measurement(tr, meas)
         if meas.raw_object_id:
             tr.sensor_object_links.add((meas.team.strip().upper(), _canonical_id(meas), meas.raw_object_id))
-        if corroborating_prev is not None and corroborating_prev.raw_object_id:
-            tr.sensor_object_links.add(
-                (
-                    corroborating_prev.team.strip().upper(),
-                    _canonical_id(corroborating_prev),
-                    corroborating_prev.raw_object_id,
-                )
-            )
+
+        self._record_posterior_sample(tr, scan_ts_ns)
 
         if self.cfg.smoothing_mode != "none":
             x_f, P_f = tr.imm.combined_state()
@@ -1384,6 +1666,7 @@ class MultiTargetTracker:
                 distinct_sensors = max(
                     len(sensor_hits_map) if sensor_hits_map is not None else 0,
                     len({k[1] for k in tr.sensor_object_links}),
+                    len(tr.fragment_sensor_keys),
                 )
                 span_ok = (
                     (len(recent) >= 2 and (max(recent) - min(recent)) >= min_span_ns)
@@ -1413,6 +1696,8 @@ class MultiTargetTracker:
             if coast_s <= limit:
                 kept.append(tr)
             else:
+                if tr.posterior_timestamps_ns:
+                    self._retired_tracks[tr.internal_id] = tr
                 if tr.confirmed:
                     self._recently_expired.append(tr)
                     if self.cfg.smoothing_mode != "none" and tr.history:
@@ -1445,15 +1730,207 @@ class MultiTargetTracker:
                         and float(np.linalg.norm(xi[3:6] - xj[3:6])) <= self.cfg.merge_duplicate_vel_mps
                     ):
                         tr_hi.has_range_or_pos_hit = tr_hi.has_range_or_pos_hit or tr_lo.has_range_or_pos_hit
+                        tr_hi.has_3d_alt_hit = tr_hi.has_3d_alt_hit or tr_lo.has_3d_alt_hit
+                        tr_hi.is_cooperative = tr_hi.is_cooperative or tr_lo.is_cooperative
                         tr_hi.sensor_object_links |= tr_lo.sensor_object_links
+                        tr_hi.fragment_sensor_keys |= tr_lo.fragment_sensor_keys
+                        tr_hi.fragment_raw_object_ids |= tr_lo.fragment_raw_object_ids
+                        for m_lo in tr_lo.measurements:
+                            self._record_track_measurement(tr_hi, m_lo)
                         for bk, bv in tr_lo.bearing_sensor_hits.items():
                             tr_hi.bearing_sensor_hits[bk] = tr_hi.bearing_sensor_hits.get(bk, 0) + bv
                         if hasattr(tr_hi.attrs, "merge_from"):
                             tr_hi.attrs.merge_from(tr_lo.attrs)
+                        self._retired_tracks.pop(tr_lo.internal_id, None)
                         dropped_ids.add(tr_lo.internal_id)
             kept = merged
 
         self.tracks = kept
+
+    # -------------------------------------------------------------------------
+    # Stage 3.5 TrackFragment Export (Tentative + Confirmed, Active + Retired)
+    # -------------------------------------------------------------------------
+    def export_track_fragments(
+        self,
+        *,
+        include_tentative: bool = True,
+        include_confirmed: bool = True,
+    ) -> List["TrackFragment"]:
+        """
+        Collect tentative and confirmed tracks (both active and retired/coasted) with their
+        full 7x7 IMM posterior history, constituent calibrated measurements, object/sensor
+        provenance, cooperative flag, hit count, TrackAttributesSnapshot, and deep-copied
+        AttributeFusionState.
+        """
+        from .postprocess import TrackFragment
+
+        by_internal_id: Dict[int, Track] = {}
+        for tr in self._retired_tracks.values():
+            by_internal_id[tr.internal_id] = tr
+        for tr in self._recently_expired:
+            by_internal_id[tr.internal_id] = tr
+        for tr in self.archived_tracks:
+            by_internal_id[tr.internal_id] = tr
+        for tr in self.tracks:
+            by_internal_id[tr.internal_id] = tr
+
+        ordered_tracks = sorted(
+            by_internal_id.values(),
+            key=lambda t: (t.created_ts_ns, t.internal_id),
+        )
+
+        tf_fields = (
+            {f.name: f for f in dataclasses.fields(TrackFragment)}
+            if dataclasses.is_dataclass(TrackFragment)
+            else {}
+        )
+
+        def _format_seq_or_array(
+            field_name: str,
+            items: List[Any],
+            as_array_fn: Any,
+        ) -> Any:
+            f_obj = tf_fields.get(field_name)
+            type_str = str(f_obj.type) if f_obj is not None else "np.ndarray"
+            if "List" in type_str or "Sequence" in type_str:
+                return list(items)
+            if "Tuple" in type_str:
+                return tuple(items)
+            return as_array_fn(items)
+
+        def _format_str_collection(field_name: str, values: Set[str]) -> Any:
+            f_obj = tf_fields.get(field_name)
+            type_str = str(f_obj.type) if f_obj is not None else "Set[str]"
+            if "FrozenSet" in type_str:
+                return frozenset(values)
+            if "List" in type_str or "Sequence" in type_str:
+                return sorted(values)
+            if "Tuple" in type_str:
+                return tuple(sorted(values))
+            return set(values)
+
+        fragments: List[TrackFragment] = []
+        for tr in ordered_tracks:
+            if tr.confirmed and not include_confirmed:
+                continue
+            if (not tr.confirmed) and not include_tentative:
+                continue
+            if not tr.posterior_timestamps_ns:
+                continue
+
+            ts_list = list(tr.posterior_timestamps_ns)
+            states_list = [s.copy() for s in tr.posterior_states_7d]
+            covs_list = [P.copy() for P in tr.posterior_covs_7d]
+
+            meas_sorted = sorted(tr.measurements, key=lambda m: m.timestamp_ns)
+
+            sensor_keys = set(tr.fragment_sensor_keys)
+            for s_k in getattr(tr.attrs, "_sensor_hits", {}).keys():
+                if s_k:
+                    sensor_keys.add(str(s_k))
+            for m in meas_sorted:
+                sensor_keys.add(f"{m.team.strip().upper()}:{_canonical_id(m)}")
+
+            raw_object_ids = set(tr.fragment_raw_object_ids)
+            for _, _, oid in tr.sensor_object_links:
+                if oid and oid.strip():
+                    raw_object_ids.add(oid.strip())
+            for m in meas_sorted:
+                if m.raw_object_id and m.raw_object_id.strip():
+                    raw_object_ids.add(m.raw_object_id.strip())
+
+            is_coop = bool(
+                tr.is_cooperative
+                or getattr(tr.attrs, "has_utm_obs", False)
+                or any(_is_utm_measurement(m) for m in meas_sorted)
+            )
+            hit_cnt = int(
+                tr.non_frozen_hits
+                if tr.non_frozen_hits > 0
+                else max(len(meas_sorted), len(tr.hit_timestamps_ns), 1)
+            )
+            attr_copy = copy.deepcopy(tr.attrs)
+            snap = self._snapshot_attrs(attr_copy)
+
+            ts_val = _format_seq_or_array(
+                "timestamps_ns",
+                ts_list,
+                lambda xs: np.asarray(xs, dtype=np.int64),
+            )
+            states_val = _format_seq_or_array(
+                "states_7d",
+                states_list,
+                lambda xs: np.asarray(xs, dtype=np.float64).reshape(-1, 7),
+            )
+            covs_val = _format_seq_or_array(
+                "covs_7d",
+                covs_list,
+                lambda xs: np.asarray(xs, dtype=np.float64).reshape(-1, 7, 7),
+            )
+            skeys_val = _format_str_collection("sensor_keys", sensor_keys)
+            oids_val = _format_str_collection("raw_object_ids", raw_object_ids)
+
+            candidate_kwargs: Dict[str, Any] = {
+                "track_uuid": tr.track_uuid,
+                "fragment_id": tr.track_uuid,
+                "internal_id": tr.internal_id,
+                "confirmed": bool(tr.confirmed),
+                "is_confirmed": bool(tr.confirmed),
+                "was_confirmed": bool(tr.confirmed),
+                "confirmed_ts_ns": tr.confirmed_ts_ns,
+                "created_ts_ns": int(tr.created_ts_ns),
+                "first_ts_ns": int(ts_list[0]),
+                "last_ts_ns": int(ts_list[-1]),
+                "last_update_ts_ns": int(tr.last_update_ts_ns),
+                "timestamps_ns": ts_val,
+                "states_7d": states_val,
+                "covs_7d": covs_val,
+                "measurements": meas_sorted,
+                "raw_object_ids": oids_val,
+                "sensor_keys": skeys_val,
+                "is_cooperative": is_coop,
+                "hit_count": hit_cnt,
+                "attrs": snap,
+                "uas_confidence": float(snap.uas_confidence),
+                "attr_state": attr_copy,
+                "has_range_or_pos_hit": bool(tr.has_range_or_pos_hit),
+                "has_3d_alt_hit": bool(tr.has_3d_alt_hit),
+                "scenario_id": self._active_episode_key[0] if self._active_episode_key else None,
+                "iteration_id": self._active_episode_key[1] if self._active_episode_key else None,
+            }
+
+            if tf_fields:
+                init_kwargs = {
+                    k: v for k, v in candidate_kwargs.items() if k in tf_fields and tf_fields[k].init
+                }
+                fragments.append(TrackFragment(**init_kwargs))
+            else:
+                fragments.append(
+                    TrackFragment(
+                        track_uuid=tr.track_uuid,
+                        timestamps_ns=ts_val,
+                        states_7d=states_val,
+                        covs_7d=covs_val,
+                        attrs=snap,
+                        uas_confidence=float(snap.uas_confidence),
+                        confirmed=bool(tr.confirmed),
+                        raw_object_ids=oids_val,
+                        sensor_keys=skeys_val,
+                        is_cooperative=is_coop,
+                        measurements=meas_sorted,
+                    )
+                )
+
+        return fragments
+
+    def finish(self) -> List["TrackFragment"]:
+        """
+        Finalize episode tracking: flush any buffered URTS smoothing windows when
+        smoothing is enabled, and return tentative + confirmed TrackFragments.
+        """
+        if self.cfg.smoothing_mode != "none":
+            self.finalize_smoothing()
+        return self.export_track_fragments()
 
     # -------------------------------------------------------------------------
     # Causal 100 ms Grid Sampling (--time-interpolation --smoothing none)

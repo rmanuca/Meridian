@@ -1560,7 +1560,7 @@ def main() -> None:
     parser.add_argument("--max-remove-frac", type=float, default=0.55)
     parser.add_argument("--n-steps", type=int, default=40)
     parser.add_argument("--iterative", action="store_true", help="Iteratively re-score & peel outliers")
-    parser.add_argument("--exclude-clutter-voxels", default=exclude, action="store_true", help="Mask Stage 2 static radar clutter before clustering sweep")
+    parser.add_argument("--exclude-clutter-voxels", default=exclude, action=argparse.BooleanOptionalAction, help="Mask Stage 2 static radar clutter before clustering sweep")
     parser.add_argument("--include-2d", action="store_true", help="Include 2D sensors (POLAR_2D/POS_2D) in 3D/4D embedding")
     parser.add_argument("--include-quarantined", action="store_true", help="Include quarantined LJJX FUSION-NODE rows")
     parser.add_argument("--swap-lat-lon", action="store_true", help="Explicitly swap (lat, lon) on sensors & LLA targets (for unlabeled mislabeled episodes)")

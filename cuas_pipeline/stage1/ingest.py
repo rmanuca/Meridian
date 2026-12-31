@@ -55,6 +55,64 @@ FRIEND_DRONE_SUBDIR_NAMES = frozenset({"frienddronelist", "friend_drone_list"})
 
 _EMPTY_ASSOC_TOKENS = frozenset({"", "[]", "{}", "none", "null", "nan", "false", "0", "0.0"})
 
+# Sensors whose reported Doppler/ENU velocity vector is known to be untrusted (e.g. constant 0.0 m/s).
+UNTRUSTED_VELOCITY_SENSOR_IDS = frozenset({"VKYY"})
+
+# Known constant-range camera placeholder channels (preserved at ingest so Stage 2 downgrades to BEARING_1D).
+PLACEHOLDER_CONST_RANGE_BY_SENSOR: Dict[str, float] = {
+    "NJQL": 1.0,
+    "FGIX": 200.0,
+}
+
+
+def _read_csv_bytes_robust(raw_bytes: bytes) -> pd.DataFrame:
+    """
+    UTF-8-SIG BOM-safe CSV reader with automatic ',' / ';' / '\\t' delimiter fallback.
+    Skips empty or < 10-byte stub files cleanly by returning an empty DataFrame.
+    """
+    if not raw_bytes or len(raw_bytes.strip()) < 10:
+        return pd.DataFrame()
+
+    text = raw_bytes.decode("utf-8-sig", errors="replace")
+    stripped = text.lstrip()
+    if len(stripped) < 10:
+        return pd.DataFrame()
+
+    first_line = stripped.splitlines()[0] if stripped else ""
+    comma_cnt = first_line.count(",")
+    semi_cnt = first_line.count(";")
+    tab_cnt = first_line.count("\t")
+
+    candidates: List[str] = [","]
+    if semi_cnt > comma_cnt and semi_cnt >= tab_cnt:
+        candidates = [";", ",", "\t"]
+    elif tab_cnt > comma_cnt and tab_cnt > semi_cnt:
+        candidates = ["\t", ",", ";"]
+    else:
+        candidates = [",", ";", "\t"]
+
+    last_df = pd.DataFrame()
+    for sep in candidates:
+        try:
+            df = cast(pd.DataFrame, pd.read_csv(io.StringIO(text), sep=sep, low_memory=False))
+        except Exception:
+            continue
+        df.columns = [str(c).strip() for c in df.columns]
+        if len(df.columns) > 1:
+            return df
+        last_df = df
+
+    return last_df
+
+
+def _read_csv_path_robust(csv_path: Path) -> pd.DataFrame:
+    try:
+        if not csv_path.is_file() or csv_path.stat().st_size < 10:
+            return pd.DataFrame()
+        return _read_csv_bytes_robust(csv_path.read_bytes())
+    except OSError:
+        return pd.DataFrame()
+
 
 def _is_ground_truth_member(rel_parent_str: str, basename: str) -> bool:
     return "groundtruth" in rel_parent_str.lower() or basename.lower().startswith("dronetag_")
@@ -142,9 +200,7 @@ def _discover_episodes_in_dir(root_dir: Path) -> List[EpisodeDescriptor]:
     iter_self = ITERATION_DIR_RE.match(root_dir.name)
     scen_parent = SCENARIO_DIR_RE.match(root_dir.parent.name) if root_dir.parent != root_dir else None
     if iter_self and scen_parent:
-        # --- ADD: early-return sentinel so caller can gate on fallback flag ---
         return []
-        # The caller (discover_episodes) now handles direct-iteration dirs explicitly.
     else:
         scen_self = SCENARIO_DIR_RE.match(root_dir.name)
         if scen_self:
@@ -293,8 +349,14 @@ def _discover_episodes_in_zip(zip_path: Path) -> List[EpisodeDescriptor]:
 
 def _build_single_episode_fallback(path: Path) -> EpisodeDescriptor:
     m = LEGACY_EPISODE_STEM_RE.search(path.stem)
-    s_id = int(m.group("scenario")) if m else 1
-    i_id = int(m.group("iteration")) if m else 1
+    if m:
+        s_id = int(m.group("scenario"))
+        i_id = int(m.group("iteration"))
+    else:
+        im = ITERATION_DIR_RE.match(path.name)
+        sm = SCENARIO_DIR_RE.match(path.parent.name) if path.parent != path else None
+        s_id = int(sm.group("scenario")) if sm else 1
+        i_id = int(im.group("iteration")) if im else 1
 
     sensor_members: List[str] = []
     gt_members: List[str] = []
@@ -377,7 +439,6 @@ def discover_episodes(
     if path.is_file() and path.suffix.lower() == ".zip":
         episodes = _discover_episodes_in_zip(path)
     elif path.is_dir():
-        # --- NEW: handle direct Iteration dirs before general discovery ---
         is_direct_iter = bool(ITERATION_DIR_RE.match(path.name)) and (
             path.parent != path and SCENARIO_DIR_RE.match(path.parent.name) is not None
         )
@@ -389,7 +450,6 @@ def discover_episodes(
             )
         if is_direct_iter and allow_single_episode_fallback:
             return [_build_single_episode_fallback(path)]
-        # --- END NEW ---
         episodes = _discover_episodes_in_dir(path)
     else:
         raise FileNotFoundError(f"Input path must be a .zip file or directory: {path}")
@@ -554,7 +614,10 @@ def _parse_friend_dataframe(
     if df.empty:
         return
 
-    clean_df = df.dropna(how="all")
+    clean_df = df.copy()
+    clean_df.columns = [str(c).strip() for c in clean_df.columns]
+    clean_df = clean_df.dropna(how="all")
+
     for _, row in clean_df.iterrows():
         rec: Dict[str, Any] = {}
         for raw_col, val in row.items():
@@ -563,9 +626,10 @@ def _parse_friend_dataframe(
             s_val = str(val).strip()
             if not s_val or s_val.lower() in ("nan", "none", "null", "n/a", "-"):
                 continue
-            col_key = re.sub(r"[^a-z0-9]+", "_", str(raw_col).strip().lower()).strip("_")
+            clean_col_name = str(raw_col).strip()
+            col_key = re.sub(r"[^a-z0-9]+", "_", clean_col_name.lower()).strip("_")
             col_tokens = set(col_key.split("_"))
-            rec[str(raw_col).strip()] = s_val
+            rec[clean_col_name] = s_val
 
             is_freq_col = (
                 any(tok in col_key for tok in ("freq", "band", "channel", "mhz", "ghz", "khz"))
@@ -587,7 +651,7 @@ def _parse_friend_dataframe(
             )
 
             if is_freq_col:
-                freq_bands.add(s_val.upper())
+                freq_bands.add(s_val.strip().upper())
                 for num_match in re.finditer(r"(\d+(?:\.\d+)?)\s*(ghz|mhz|khz|hz)?", s_val.lower()):
                     num = float(num_match.group(1))
                     unit = num_match.group(2) or ""
@@ -606,12 +670,60 @@ def _parse_friend_dataframe(
                     if band:
                         freq_bands.add(band)
             elif is_serial_col:
-                serials.add(s_val.upper())
+                norm_serial = s_val.strip().upper()
+                if norm_serial:
+                    serials.add(norm_serial)
             elif is_model_col:
-                models.add(s_val.upper())
+                norm_model = s_val.strip().upper()
+                if norm_model:
+                    models.add(norm_model)
 
         if rec:
             records.append(rec)
+
+
+def parse_friend_drone_list(source: pd.DataFrame | str | Path | bytes) -> FriendlyUASPriors:
+    """
+    Parse a standalone FriendDroneList DataFrame, CSV/XLSX path, or raw bytes buffer
+    with whitespace-stripped headers and serial/model tokens (fixing 'Serial Number '
+    and trailing-space serial values such as '1748FEV2HL7824051124 ').
+    """
+    serials: Set[str] = set()
+    models: Set[str] = set()
+    freqs_hz: List[float] = []
+    freq_bands: Set[str] = set()
+    records: List[Dict[str, Any]] = []
+
+    dfs: List[pd.DataFrame] = []
+    if isinstance(source, pd.DataFrame):
+        dfs = [source]
+    elif isinstance(source, (str, Path)):
+        p = Path(source)
+        raw_bytes = p.read_bytes()
+        if p.suffix.lower() == ".csv":
+            dfs = [_read_csv_bytes_robust(raw_bytes)]
+        else:
+            sheets = pd.read_excel(io.BytesIO(raw_bytes), sheet_name=None)
+            dfs = list(sheets.values()) if isinstance(sheets, dict) else [sheets]
+    elif isinstance(source, (bytes, bytearray)):
+        raw_b = bytes(source)
+        try:
+            sheets = pd.read_excel(io.BytesIO(raw_b), sheet_name=None)
+            dfs = list(sheets.values()) if isinstance(sheets, dict) else [sheets]
+        except Exception:
+            dfs = [_read_csv_bytes_robust(raw_b)]
+
+    for sheet_df in dfs:
+        _parse_friend_dataframe(sheet_df, serials, models, freqs_hz, freq_bands, records)
+
+    dedup_freqs = tuple(sorted(set(round(f, 1) for f in freqs_hz)))
+    return FriendlyUASPriors(
+        serial_numbers=frozenset(s.strip().upper() for s in serials if s.strip()),
+        models=frozenset(m.strip().upper() for m in models if m.strip()),
+        rf_frequencies_hz=dedup_freqs,
+        rf_frequency_bands=frozenset(b.strip().upper() for b in freq_bands if b.strip()),
+        raw_records=tuple(records),
+    )
 
 
 def load_friend_drone_priors(
@@ -634,7 +746,7 @@ def load_friend_drone_priors(
 
     def _read_member_dfs(raw_bytes: bytes, member_name: str) -> List[pd.DataFrame]:
         if member_name.lower().endswith(".csv"):
-            return [cast(pd.DataFrame, pd.read_csv(io.BytesIO(raw_bytes), low_memory=False))]
+            return [_read_csv_bytes_robust(raw_bytes)]
         sheets = pd.read_excel(io.BytesIO(raw_bytes), sheet_name=None)
         return list(sheets.values()) if isinstance(sheets, dict) else [sheets]
 
@@ -658,12 +770,15 @@ def load_friend_drone_priors(
 
     dedup_freqs = tuple(sorted(set(round(f, 1) for f in freqs_hz)))
     return FriendlyUASPriors(
-        serial_numbers=frozenset(serials),
-        models=frozenset(models),
+        serial_numbers=frozenset(s.strip().upper() for s in serials if s.strip()),
+        models=frozenset(m.strip().upper() for m in models if m.strip()),
         rf_frequencies_hz=dedup_freqs,
-        rf_frequency_bands=frozenset(freq_bands),
+        rf_frequency_bands=frozenset(b.strip().upper() for b in freq_bands if b.strip()),
         raw_records=tuple(records),
     )
+
+
+load_friendly_uas_priors = load_friend_drone_priors
 
 
 def _iter_zip_episode_members(
@@ -674,15 +789,19 @@ def _iter_zip_episode_members(
     for member in descriptor.sensor_members:
         basename = PurePosixPath(member.replace("\\", "/")).name
         with zf.open(member) as f:
-            df = cast(pd.DataFrame, pd.read_csv(io.BytesIO(f.read()), low_memory=False))
-        yield "sensor", basename, df
+            raw_b = f.read()
+        df = _read_csv_bytes_robust(raw_b)
+        if not df.empty:
+            yield "sensor", basename, df
 
     if include_ground_truth:
         for member in descriptor.ground_truth_members:
             basename = PurePosixPath(member.replace("\\", "/")).name
             with zf.open(member) as f:
-                df = cast(pd.DataFrame, pd.read_csv(io.BytesIO(f.read()), low_memory=False))
-            yield "ground_truth", basename, df
+                raw_b = f.read()
+            df = _read_csv_bytes_robust(raw_b)
+            if not df.empty:
+                yield "ground_truth", basename, df
 
 
 def iter_episode_csv_sources(
@@ -704,25 +823,35 @@ def iter_episode_csv_sources(
     else:
         for rel_member in descriptor.sensor_members:
             csv_path = descriptor.root_path / Path(rel_member)
-            yield "sensor", csv_path.name, cast(pd.DataFrame, pd.read_csv(csv_path, low_memory=False))
+            df = _read_csv_path_robust(csv_path)
+            if not df.empty:
+                yield "sensor", csv_path.name, df
 
         if include_ground_truth:
             for rel_member in descriptor.ground_truth_members:
                 csv_path = descriptor.root_path / Path(rel_member)
-                yield "ground_truth", csv_path.name, cast(pd.DataFrame, pd.read_csv(csv_path, low_memory=False))
+                df = _read_csv_path_robust(csv_path)
+                if not df.empty:
+                    yield "ground_truth", csv_path.name, df
 
 
 def compute_episode_origin(
     descriptor: EpisodeDescriptor,
     *,
     include_ground_truth: bool = True,
+    origin_lla_prior: Optional[Sequence[float]] = None,
+    swap_lat_lon: bool = False,
     _open_zf: Optional[zipfile.ZipFile] = None,
 ) -> LocalNEUFrame:
-    """Compute the 3-tier LocalNEUFrame origin for an episode without building CanonicalMeasurements."""
+    """Compute the GT-preferred LocalNEUFrame origin for an episode without building CanonicalMeasurements."""
     raw_datasets = list(
         iter_episode_csv_sources(descriptor, include_ground_truth=include_ground_truth, _open_zf=_open_zf)
     )
-    return compute_scenario_origin(raw_datasets)
+    return compute_scenario_origin(
+        raw_datasets,
+        origin_lla_prior=origin_lla_prior,
+        swap_lat_lon=swap_lat_lon,
+    )
 
 
 def ingest_episode(
@@ -730,6 +859,8 @@ def ingest_episode(
     *,
     mode: IngestionMode = "auto",
     frame: Optional[LocalNEUFrame] = None,
+    origin_lla_prior: Optional[Sequence[float]] = None,
+    swap_lat_lon: bool = False,
     _open_zf: Optional[zipfile.ZipFile] = None,
 ) -> IngestedEpisode:
     """
@@ -767,7 +898,15 @@ def ingest_episode(
     raw_datasets = list(
         iter_episode_csv_sources(descriptor, include_ground_truth=include_gt, _open_zf=_open_zf)
     )
-    ep_frame = frame if frame is not None else compute_scenario_origin(raw_datasets)
+    ep_frame = (
+        frame
+        if frame is not None
+        else compute_scenario_origin(
+            raw_datasets,
+            origin_lla_prior=origin_lla_prior,
+            swap_lat_lon=swap_lat_lon,
+        )
+    )
     friend_priors = load_friend_drone_priors(descriptor, _open_zf=_open_zf)
 
     gt_tracks: List[GroundTruthTrack] = []
@@ -792,6 +931,7 @@ def ingest_episode(
                     ep_frame,
                     scenario_id=descriptor.scenario_id,
                     iteration_id=descriptor.iteration_id,
+                    force_swap_lat_lon=swap_lat_lon,
                 )
             )
 
@@ -816,6 +956,8 @@ def iter_ingested_episodes(
     skip_missing_gt_in_train: bool = False,
     only_unlabeled_in_extrapolate: bool = False,
     allow_single_episode_fallback: bool = False,
+    origin_lla_prior: Optional[Sequence[float]] = None,
+    swap_lat_lon: bool = False,
 ) -> Iterator[IngestedEpisode]:
     """Lazily stream normalized IngestedEpisode objects in numeric (scenario_id, iteration_id) order."""
     if mode not in ("train_val", "train", "val", "test", "auto", "extrapolate"):
@@ -852,14 +994,27 @@ def iter_ingested_episodes(
         with zipfile.ZipFile(selected[0].root_path, "r") as zf:
             for desc in selected:
                 shared_frame = scenario_frames.get(desc.scenario_id) if share_scenario_origin else None
-                episode = ingest_episode(desc, mode=ep_ingest_mode, frame=shared_frame, _open_zf=zf)
+                episode = ingest_episode(
+                    desc,
+                    mode=ep_ingest_mode,
+                    frame=shared_frame,
+                    origin_lla_prior=origin_lla_prior,
+                    swap_lat_lon=swap_lat_lon,
+                    _open_zf=zf,
+                )
                 if share_scenario_origin and desc.scenario_id not in scenario_frames:
                     scenario_frames[desc.scenario_id] = episode.frame
                 yield episode
     else:
         for desc in selected:
             shared_frame = scenario_frames.get(desc.scenario_id) if share_scenario_origin else None
-            episode = ingest_episode(desc, mode=ep_ingest_mode, frame=shared_frame)
+            episode = ingest_episode(
+                desc,
+                mode=ep_ingest_mode,
+                frame=shared_frame,
+                origin_lla_prior=origin_lla_prior,
+                swap_lat_lon=swap_lat_lon,
+            )
             if share_scenario_origin and desc.scenario_id not in scenario_frames:
                 scenario_frames[desc.scenario_id] = episode.frame
             yield episode
@@ -875,6 +1030,8 @@ def ingest_all_episodes(
     skip_missing_gt_in_train: bool = False,
     only_unlabeled_in_extrapolate: bool = False,
     allow_single_episode_fallback: bool = False,
+    origin_lla_prior: Optional[Sequence[float]] = None,
+    swap_lat_lon: bool = False,
 ) -> List[IngestedEpisode]:
     """Eagerly load and return all matching 'Scenario <N>/Iteration <M>' episodes."""
     return list(
@@ -887,6 +1044,8 @@ def ingest_all_episodes(
             skip_missing_gt_in_train=skip_missing_gt_in_train,
             only_unlabeled_in_extrapolate=only_unlabeled_in_extrapolate,
             allow_single_episode_fallback=allow_single_episode_fallback,
+            origin_lla_prior=origin_lla_prior,
+            swap_lat_lon=swap_lat_lon,
         )
     )
 
@@ -926,8 +1085,9 @@ def iter_csv_sources(
                 if category == "ground_truth" and not include_ground_truth:
                     continue
                 with zf.open(member) as f:
-                    df = cast(pd.DataFrame, pd.read_csv(io.BytesIO(f.read()), low_memory=False))
-                yield category, basename, df
+                    df = _read_csv_bytes_robust(f.read())
+                if not df.empty:
+                    yield category, basename, df
     elif path.is_dir():
         episodes = _discover_episodes_in_dir(path)
         if len(episodes) > 1:
@@ -945,8 +1105,9 @@ def iter_csv_sources(
             category = "ground_truth" if _is_ground_truth_member(rel_parent, basename) else "sensor"
             if category == "ground_truth" and not include_ground_truth:
                 continue
-            df = cast(pd.DataFrame, pd.read_csv(csv_path, low_memory=False))
-            yield category, basename, df
+            df = _read_csv_path_robust(csv_path)
+            if not df.empty:
+                yield category, basename, df
     else:
         raise FileNotFoundError(f"Input path must be a .zip file or directory: {path}")
 
@@ -1084,6 +1245,10 @@ def _valid_geodetic_mask(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
     )
 
 
+def _is_null_island_mask(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
+    return np.isfinite(lat) & np.isfinite(lon) & (np.abs(lat) < 1e-6) & (np.abs(lon) < 1e-6)
+
+
 def _velocity_unit_scales(series: Optional[pd.Series], n: int) -> np.ndarray:
     if series is None:
         return np.ones(n, dtype=np.float64)
@@ -1101,6 +1266,12 @@ def detect_azimuth_scale_to_rad(
     coord_sys: Optional[pd.Series] = None,
     err_values: Optional[np.ndarray] = None,
 ) -> float:
+    """
+    Column-wide azimuth unit detector: converts whole column from degrees to radians
+    when coordinateSystem specifies degrees, max(|az|) > 2*pi + 0.05, min(az) < -pi - 0.05,
+    or error column magnitudes indicate degrees—preventing near-zero degree bearings
+    from being misread as radians.
+    """
     if coord_sys is not None:
         tokens = " ".join(str(v).lower() for v in coord_sys.dropna().unique()[:10])
         has_deg = ("deg" in tokens) or ("°" in tokens)
@@ -1110,17 +1281,18 @@ def detect_azimuth_scale_to_rad(
         if has_rad and not has_deg:
             return 1.0
 
-    finite = np.abs(values[np.isfinite(values)])
-    if finite.size == 0:
+    finite_signed = values[np.isfinite(values)]
+    if finite_signed.size == 0:
         return 1.0
 
-    ref_val = float(np.nanpercentile(finite, 99)) if finite.size >= 20 else float(np.nanmax(finite))
-    if ref_val > 2.0 * np.pi + 0.05:
+    max_abs = float(np.max(np.abs(finite_signed)))
+    min_val = float(np.min(finite_signed))
+    if max_abs > 2.0 * np.pi + 0.05 or min_val < -np.pi - 0.05:
         return float(np.pi / 180.0)
 
     if err_values is not None:
         pos_err = err_values[np.isfinite(err_values) & (err_values > 0.0)]
-        if pos_err.size > 0 and float(np.median(pos_err)) > 0.35 and float(np.nanmax(finite)) <= 360.0:
+        if pos_err.size > 0 and float(np.median(pos_err)) > 0.35 and max_abs <= 360.0:
             return float(np.pi / 180.0)
 
     return 1.0
@@ -1131,6 +1303,10 @@ def detect_elevation_scale_to_rad(
     az_scale: float,
     coord_sys: Optional[pd.Series] = None,
 ) -> float:
+    """
+    Column-wide elevation unit detector: converts whole column from degrees to radians
+    when azimuth is in degrees, coordinateSystem indicates degrees, or max(|el|) > pi/2 + 0.05.
+    """
     if az_scale < 1.0:
         return az_scale
     if coord_sys is not None:
@@ -1140,8 +1316,7 @@ def detect_elevation_scale_to_rad(
     finite = np.abs(values[np.isfinite(values)])
     if finite.size == 0:
         return 1.0
-    ref_val = float(np.nanpercentile(finite, 99)) if finite.size >= 20 else float(np.nanmax(finite))
-    if ref_val > 0.5 * np.pi + 0.05:
+    if float(np.max(finite)) > 0.5 * np.pi + 0.05:
         return float(np.pi / 180.0)
     return 1.0
 
@@ -1177,18 +1352,181 @@ def _detect_error_is_degrees(err_vals: np.ndarray, sensor_id: str) -> bool:
     return detect_error_is_degrees(err_vals, np.empty(0, dtype=np.float64), sensor_id)
 
 
-def compute_scenario_origin(raw_datasets: List[Tuple[str, str, pd.DataFrame]]) -> LocalNEUFrame:
+def _coord_sys_implies_lat_lng_in_xy(cs_series: Optional[pd.Series]) -> bool:
     """
-    3-Tier component-wise median estimator for the episode LocalNEUFrame origin:
-      Tier 1: Static sensor site poses (SensorData/)
-      Tier 2: Dronetag ground truth coordinates (GroundTruthData/)
-      Tier 3: Sensor-reported target coordinates (SensorData/)
+    Detect explicit LAT_LNG / LAT_LON coordinateSystem tags where sensor CSV writers
+    placed latitude in *_x and longitude in *_y, or vice versa.
     """
-    lats: List[float] = []
-    lons: List[float] = []
-    alts: List[float] = []
+    if cs_series is None:
+        return False
+    tokens = " ".join(str(v).strip().upper() for v in cs_series.dropna().unique()[:10])
+    return ("LAT_LNG" in tokens) or ("LAT_LON" in tokens) or ("WGS84_LAT_LON" in tokens)
 
-    # Tier 1: Static sensor poses
+
+def _resolve_file_latlon_orientation(
+    raw_lat: np.ndarray,
+    raw_lon: np.ndarray,
+    origin_lat_deg: float,
+    origin_lon_deg: float,
+    *,
+    force_swap: bool = False,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Per-file mirror-swap consensus + wide-radius row fallback:
+      1. If force_swap is True and swapped values satisfy |lat| <= 90, |lon| <= 180, swap whole file.
+      2. If whole-file median angular distance to episode origin satisfies
+         med_d_orig > 1.0 deg AND med_d_swap < 1.0 deg (with valid swapped geodetics), swap whole file.
+      3. Row-level fallback for isolated mirrored rows far from origin (d_orig > 1.0 deg and d_swap < 0.5 deg),
+         plus rows where |raw_lat| > 90 and |raw_lon| <= 90.
+    Returns (lat_out, lon_out, swapped_mask).
+    """
+    lat_out = raw_lat.copy()
+    lon_out = raw_lon.copy()
+    n = lat_out.size
+    swapped_mask = np.zeros(n, dtype=bool)
+    if n == 0:
+        return lat_out, lon_out, swapped_mask
+
+    orig_valid = _valid_geodetic_mask(raw_lat, raw_lon)
+    swap_valid = _valid_geodetic_mask(raw_lon, raw_lat)
+
+    if force_swap:
+        can_swap = swap_valid
+        lat_out[can_swap] = raw_lon[can_swap]
+        lon_out[can_swap] = raw_lat[can_swap]
+        swapped_mask[can_swap] = True
+        return lat_out, lon_out, swapped_mask
+
+    both_or_either = orig_valid | swap_valid
+    if not np.any(both_or_either):
+        return lat_out, lon_out, swapped_mask
+
+    d_orig = np.where(
+        orig_valid,
+        np.hypot(raw_lat - origin_lat_deg, raw_lon - origin_lon_deg),
+        np.inf,
+    )
+    d_swap = np.where(
+        swap_valid,
+        np.hypot(raw_lon - origin_lat_deg, raw_lat - origin_lon_deg),
+        np.inf,
+    )
+
+    eval_idx = np.flatnonzero(both_or_either)
+    med_d_orig = float(np.median(d_orig[eval_idx]))
+    med_d_swap = float(np.median(d_swap[eval_idx]))
+
+    if med_d_orig > 1.0 and med_d_swap < 1.0 and np.any(swap_valid):
+        lat_out[swap_valid] = raw_lon[swap_valid]
+        lon_out[swap_valid] = raw_lat[swap_valid]
+        swapped_mask[swap_valid] = True
+        return lat_out, lon_out, swapped_mask
+
+    row_swap = swap_valid & (
+        (~orig_valid)
+        | ((d_orig > 1.0) & (d_swap < 0.5))
+    )
+    if np.any(row_swap):
+        lat_out[row_swap] = raw_lon[row_swap]
+        lon_out[row_swap] = raw_lat[row_swap]
+        swapped_mask[row_swap] = True
+
+    return lat_out, lon_out, swapped_mask
+
+
+def _validate_unlabeled_origin_against_prior(
+    cand_lat: float,
+    cand_lon: float,
+    *,
+    origin_lla_prior: Optional[Sequence[float]] = None,
+    swap_lat_lon: bool = False,
+) -> Tuple[float, float]:
+    """
+    Validate unlabeled episode origin (e.g. Scenario 2 / Iteration 1) against training-campaign
+    geodetic bounds or explicit swap_lat_lon=True so universal (lon, lat) column swaps in
+    LAT_LNG sensor files cannot invert (lat0, lon0) by thousands of kilometers.
+    """
+    can_swap = abs(cand_lon) <= 90.0 and abs(cand_lat) <= 180.0
+    if abs(cand_lat) > 90.0 and can_swap:
+        return cand_lon, cand_lat
+
+    if swap_lat_lon and can_swap:
+        return cand_lon, cand_lat
+
+    if origin_lla_prior is not None and len(origin_lla_prior) >= 2:
+        p_lat = float(origin_lla_prior[0])
+        p_lon = float(origin_lla_prior[1])
+        if np.isfinite(p_lat) and np.isfinite(p_lon):
+            d_orig = math.hypot(cand_lat - p_lat, cand_lon - p_lon) if "math" in globals() else float(
+                np.hypot(cand_lat - p_lat, cand_lon - p_lon)
+            )
+            d_swap = float(np.hypot(cand_lon - p_lat, cand_lat - p_lon)) if can_swap else float("inf")
+            if d_orig > 1.0 and d_swap < min(1.0, 0.5 * d_orig):
+                return cand_lon, cand_lat
+
+    return cand_lat, cand_lon
+
+
+def _geometric_medoid_2d(lats: Sequence[float], lons: Sequence[float]) -> Tuple[float, float]:
+    arr = np.column_stack([np.asarray(lats, dtype=np.float64), np.asarray(lons, dtype=np.float64)])
+    if arr.shape[0] == 1:
+        return float(arr[0, 0]), float(arr[0, 1])
+    if arr.shape[0] <= 2:
+        return float(np.median(arr[:, 0])), float(np.median(arr[:, 1]))
+    diff = arr[:, None, :] - arr[None, :, :]
+    dists = np.sum(np.hypot(diff[:, :, 0], diff[:, :, 1]), axis=1)
+    best_idx = int(np.argmin(dists))
+    return float(arr[best_idx, 0]), float(arr[best_idx, 1])
+
+
+def compute_scenario_origin(
+    raw_datasets: List[Tuple[str, str, pd.DataFrame]],
+    *,
+    origin_lla_prior: Optional[Sequence[float]] = None,
+    swap_lat_lon: bool = False,
+) -> LocalNEUFrame:
+    """
+    GT-Preferred 3-Tier origin estimator for the episode LocalNEUFrame:
+      1. Tier 2 (GT-preferred): Dronetag ground truth coordinates (GroundTruthData/) when present,
+         preventing universal (lon, lat) mislabeling in LAT_LNG sensor CSVs from flipping (lat0, lon0).
+      2. Tier 1: Static sensor site poses (SensorData/), validated against origin_lla_prior / swap_lat_lon.
+      3. Tier 3: Sensor-reported target coordinates (SensorData/), validated against origin_lla_prior / swap_lat_lon.
+    """
+    gt_lats: List[float] = []
+    gt_lons: List[float] = []
+    gt_alts: List[float] = []
+
+    # Priority 1 (Tier 2 GT): Unambiguous Dronetag latitude/longitude columns
+    for cat, _, df in raw_datasets:
+        if cat != "ground_truth" or df.empty:
+            continue
+        cmap = normalize_columns(df)
+        lat_col = _get_col(df, cmap, "latitude")
+        lon_col = _get_col(df, cmap, "longitude")
+        if lat_col is None or lon_col is None:
+            continue
+        lat_v = _numeric(lat_col, len(df))
+        lon_v = _numeric(lon_col, len(df))
+        alt_v = _numeric(_get_col(df, cmap, "geo_altitude", "altitude"), len(df))
+        valid = _valid_geodetic_mask(lat_v, lon_v)
+        if np.any(valid):
+            gt_lats.append(float(np.median(lat_v[valid])))
+            gt_lons.append(float(np.median(lon_v[valid])))
+            alt_fin = alt_v[valid & np.isfinite(alt_v)]
+            if alt_fin.size > 0:
+                gt_alts.append(float(np.median(alt_fin)))
+
+    if gt_lats:
+        return LocalNEUFrame(
+            origin_lat_deg=float(np.median(gt_lats)),
+            origin_lon_deg=float(np.median(gt_lons)),
+            origin_alt_m=float(np.median(gt_alts)) if gt_alts else 0.0,
+        )
+
+    # Priority 2 (Tier 1 Static Sensor Poses) on unlabeled episodes
+    pose_lats: List[float] = []
+    pose_lons: List[float] = []
+    pose_alts: List[float] = []
     for cat, _, df in raw_datasets:
         if cat != "sensor" or df.empty:
             continue
@@ -1196,59 +1534,95 @@ def compute_scenario_origin(raw_datasets: List[Tuple[str, str, pd.DataFrame]]) -
         sx = _numeric(_get_col(df, cmap, "sensor_location_x"), len(df))
         sy = _numeric(_get_col(df, cmap, "sensor_location_y"), len(df))
         sz = _numeric(_get_col(df, cmap, "sensor_location_z"), len(df))
-        valid = _valid_geodetic_mask(sy, sx)
-        if np.any(valid):
-            lats.append(float(np.median(sy[valid])))
-            lons.append(float(np.median(sx[valid])))
-            sz_fin = sz[valid & np.isfinite(sz)]
+
+        valid_std = _valid_geodetic_mask(sy, sx)
+        valid_swp = _valid_geodetic_mask(sx, sy)
+        if np.any(valid_std):
+            cand_lat = float(np.median(sy[valid_std]))
+            cand_lon = float(np.median(sx[valid_std]))
+            cand_lat, cand_lon = _validate_unlabeled_origin_against_prior(
+                cand_lat,
+                cand_lon,
+                origin_lla_prior=origin_lla_prior,
+                swap_lat_lon=swap_lat_lon,
+            )
+            pose_lats.append(cand_lat)
+            pose_lons.append(cand_lon)
+            sz_fin = sz[valid_std & np.isfinite(sz)]
             if sz_fin.size > 0:
-                alts.append(float(np.median(sz_fin)))
+                pose_alts.append(float(np.median(sz_fin)))
+        elif np.any(valid_swp):
+            cand_lat = float(np.median(sx[valid_swp]))
+            cand_lon = float(np.median(sy[valid_swp]))
+            pose_lats.append(cand_lat)
+            pose_lons.append(cand_lon)
+            sz_fin = sz[valid_swp & np.isfinite(sz)]
+            if sz_fin.size > 0:
+                pose_alts.append(float(np.median(sz_fin)))
 
-    # Tier 2: Ground truth fallback
-    if not lats:
-        for cat, _, df in raw_datasets:
-            if cat != "ground_truth" or df.empty:
-                continue
-            cmap = normalize_columns(df)
-            lat_col = _get_col(df, cmap, "latitude")
-            lon_col = _get_col(df, cmap, "longitude")
-            if lat_col is None or lon_col is None:
-                continue
-            lat_v = _numeric(lat_col, len(df))
-            lon_v = _numeric(lon_col, len(df))
-            alt_v = _numeric(_get_col(df, cmap, "geo_altitude", "altitude"), len(df))
-            valid = _valid_geodetic_mask(lat_v, lon_v)
-            if np.any(valid):
-                lats.append(float(np.median(lat_v[valid])))
-                lons.append(float(np.median(lon_v[valid])))
-                alt_fin = alt_v[valid & np.isfinite(alt_v)]
-                if alt_fin.size > 0:
-                    alts.append(float(np.median(alt_fin)))
+    if pose_lats:
+        med_lat, med_lon = _geometric_medoid_2d(pose_lats, pose_lons)
+        med_lat, med_lon = _validate_unlabeled_origin_against_prior(
+            med_lat,
+            med_lon,
+            origin_lla_prior=origin_lla_prior,
+            swap_lat_lon=swap_lat_lon,
+        )
+        return LocalNEUFrame(
+            origin_lat_deg=med_lat,
+            origin_lon_deg=med_lon,
+            origin_alt_m=float(np.median(pose_alts)) if pose_alts else 0.0,
+        )
 
-    # Tier 3: Target-coordinate fallback
-    if not lats:
-        for cat, _, df in raw_datasets:
-            if cat != "sensor" or df.empty:
-                continue
-            cmap = normalize_columns(df)
-            tx = _numeric(_get_col(df, cmap, "location_x"), len(df))
-            ty = _numeric(_get_col(df, cmap, "location_y"), len(df))
-            tz = _numeric(_get_col(df, cmap, "location_z"), len(df))
-            valid = _valid_geodetic_mask(ty, tx)
-            if np.any(valid):
-                lats.append(float(np.median(ty[valid])))
-                lons.append(float(np.median(tx[valid])))
-                tz_fin = tz[valid & np.isfinite(tz)]
-                if tz_fin.size > 0:
-                    alts.append(float(np.median(tz_fin)))
+    # Priority 3 (Tier 3 Target Coordinates) fallback
+    tgt_lats: List[float] = []
+    tgt_lons: List[float] = []
+    tgt_alts: List[float] = []
+    for cat, _, df in raw_datasets:
+        if cat != "sensor" or df.empty:
+            continue
+        cmap = normalize_columns(df)
+        tx = _numeric(_get_col(df, cmap, "location_x"), len(df))
+        ty = _numeric(_get_col(df, cmap, "location_y"), len(df))
+        tz = _numeric(_get_col(df, cmap, "location_z"), len(df))
+        valid_std = _valid_geodetic_mask(ty, tx)
+        valid_swp = _valid_geodetic_mask(tx, ty)
+        if np.any(valid_std):
+            cand_lat = float(np.median(ty[valid_std]))
+            cand_lon = float(np.median(tx[valid_std]))
+            cand_lat, cand_lon = _validate_unlabeled_origin_against_prior(
+                cand_lat,
+                cand_lon,
+                origin_lla_prior=origin_lla_prior,
+                swap_lat_lon=swap_lat_lon,
+            )
+            tgt_lats.append(cand_lat)
+            tgt_lons.append(cand_lon)
+            tz_fin = tz[valid_std & np.isfinite(tz)]
+            if tz_fin.size > 0:
+                tgt_alts.append(float(np.median(tz_fin)))
+        elif np.any(valid_swp):
+            tgt_lats.append(float(np.median(tx[valid_swp])))
+            tgt_lons.append(float(np.median(sy_vals := ty[valid_swp])))
+            _ = sy_vals
+            tz_fin = tz[valid_swp & np.isfinite(tz)]
+            if tz_fin.size > 0:
+                tgt_alts.append(float(np.median(tz_fin)))
 
-    if not lats:
+    if not tgt_lats:
         raise ValueError("Unable to determine scenario origin: no valid coordinates found.")
 
+    med_lat, med_lon = _geometric_medoid_2d(tgt_lats, tgt_lons)
+    med_lat, med_lon = _validate_unlabeled_origin_against_prior(
+        med_lat,
+        med_lon,
+        origin_lla_prior=origin_lla_prior,
+        swap_lat_lon=swap_lat_lon,
+    )
     return LocalNEUFrame(
-        origin_lat_deg=float(np.median(lats)),
-        origin_lon_deg=float(np.median(lons)),
-        origin_alt_m=float(np.median(alts)) if alts else 0.0,
+        origin_lat_deg=med_lat,
+        origin_lon_deg=med_lon,
+        origin_alt_m=float(np.median(tgt_alts)) if tgt_alts else 0.0,
     )
 
 
@@ -1344,11 +1718,11 @@ def _finalize_noise(stds: np.ndarray) -> Tuple[Optional[np.ndarray], Optional[np
 def _pick_str(primary: Optional[pd.Series], secondary: Optional[pd.Series], idx: int) -> Optional[str]:
     if primary is not None and pd.notna(primary.iat[idx]):
         s = str(primary.iat[idx]).strip()
-        if s:
+        if s and s.lower() not in ("nan", "none", "null"):
             return s
     if secondary is not None and pd.notna(secondary.iat[idx]):
         s = str(secondary.iat[idx]).strip()
-        if s:
+        if s and s.lower() not in ("nan", "none", "null"):
             return s
     return None
 
@@ -1360,9 +1734,52 @@ def ingest_sensor_dataframe(
     *,
     scenario_id: Optional[int] = None,
     iteration_id: Optional[int] = None,
+    force_swap_lat_lon: bool = False,
 ) -> List[CanonicalMeasurement]:
     if df.empty:
         return []
+
+    n_full = len(df)
+    cmap_full = normalize_columns(df)
+
+    # Extract stationary sensor pose BEFORE any messageType filtering so registration/heartbeat
+    # rows populate stationary sensor_location_x/y/z for subsequent detection rows (including
+    # ANGLE_ONLY bearing CSVs without a range column).
+    s_lon_all = _numeric(_get_col(df, cmap_full, "sensor_location_x"), n_full)
+    s_lat_all = _numeric(_get_col(df, cmap_full, "sensor_location_y"), n_full)
+    s_alt_all = _numeric(_get_col(df, cmap_full, "sensor_location_z"), n_full)
+
+    s_lat_res_all, s_lon_res_all, _ = _resolve_file_latlon_orientation(
+        s_lat_all,
+        s_lon_all,
+        frame.origin_lat_deg,
+        frame.origin_lon_deg,
+        force_swap=force_swap_lat_lon,
+    )
+    valid_pose_all = _valid_geodetic_mask(s_lat_res_all, s_lon_res_all)
+    stationary_lat_med: Optional[float] = (
+        float(np.median(s_lat_res_all[valid_pose_all])) if np.any(valid_pose_all) else None
+    )
+    stationary_lon_med: Optional[float] = (
+        float(np.median(s_lon_res_all[valid_pose_all])) if np.any(valid_pose_all) else None
+    )
+    valid_pose_alt = s_alt_all[valid_pose_all & np.isfinite(s_alt_all)]
+    stationary_alt_med: Optional[float] = (
+        float(np.median(valid_pose_alt)) if valid_pose_alt.size > 0 else None
+    )
+
+    # If a messageType column exists and contains "detect" / "detection" rows, filter out
+    # pure status/heartbeat/registration rows after extracting stationary sensor pose.
+    msg_type_col = _get_col(df, cmap_full, "messageType", "message_type")
+    if msg_type_col is not None:
+        mt_norm = msg_type_col.fillna("").astype(str).str.strip().str.lower()
+        non_empty_mt = mt_norm[mt_norm != ""]
+        if not non_empty_mt.empty:
+            detect_mask = mt_norm.str.contains("detect|track|report|target", regex=True) | (mt_norm == "")
+            if bool(np.any(detect_mask)) and not bool(np.all(detect_mask)):
+                df = df.loc[detect_mask].reset_index(drop=True)
+                if df.empty:
+                    return []
 
     n = len(df)
     cmap = normalize_columns(df)
@@ -1372,12 +1789,31 @@ def ingest_sensor_dataframe(
         return []
     ts_ns = parse_timestamps_ns(ts_col)
 
-    s_lon = _numeric(_get_col(df, cmap, "sensor_location_x"), n)
-    s_lat = _numeric(_get_col(df, cmap, "sensor_location_y"), n)
+    s_lon_raw = _numeric(_get_col(df, cmap, "sensor_location_x"), n)
+    s_lat_raw = _numeric(_get_col(df, cmap, "sensor_location_y"), n)
     s_alt_raw = _numeric(_get_col(df, cmap, "sensor_location_z"), n)
-    s_alt = np.where(np.isfinite(s_alt_raw), s_alt_raw, frame.origin_alt_m)
 
+    s_lat, s_lon, sensor_pose_swapped = _resolve_file_latlon_orientation(
+        s_lat_raw,
+        s_lon_raw,
+        frame.origin_lat_deg,
+        frame.origin_lon_deg,
+        force_swap=force_swap_lat_lon,
+    )
+    s_null_island = _is_null_island_mask(s_lat_raw, s_lon_raw)
     s_valid = _valid_geodetic_mask(s_lat, s_lon)
+
+    # Median-backfill missing stationary sensor pose across rows in the same sensor CSV
+    # (preserving explicit Null-Island sensor_pose_zero quirk flags when the entire file is (0,0,0)).
+    if stationary_lat_med is not None and stationary_lon_med is not None and not np.all(s_valid):
+        fill_pose = ~s_valid
+        s_lat = np.where(fill_pose, stationary_lat_med, s_lat)
+        s_lon = np.where(fill_pose, stationary_lon_med, s_lon)
+        if stationary_alt_med is not None:
+            s_alt_raw = np.where(fill_pose & ~np.isfinite(s_alt_raw), stationary_alt_med, s_alt_raw)
+        s_valid = _valid_geodetic_mask(s_lat, s_lon)
+
+    s_alt = np.where(np.isfinite(s_alt_raw), s_alt_raw, frame.origin_alt_m)
     s_neu = np.full((n, 3), np.nan, dtype=np.float64)
     if np.any(s_valid):
         s_neu[s_valid] = frame.lla_to_neu(s_lat[s_valid], s_lon[s_valid], s_alt[s_valid])
@@ -1388,13 +1824,27 @@ def ingest_sensor_dataframe(
     rb_datum_col = _get_col(df, cmap, "rangeBearing_datum")
     sens_datum = _get_col(df, cmap, "sensor_location_datum")
 
-    t_lon = _numeric(_get_col(df, cmap, "location_x"), n)
-    t_lat = _numeric(_get_col(df, cmap, "location_y"), n)
-    t_alt = _numeric(_get_col(df, cmap, "location_z"), n)
+    t_lon_raw = _numeric(_get_col(df, cmap, "location_x"), n)
+    t_lat_raw = _numeric(_get_col(df, cmap, "location_y"), n)
+    t_alt_raw = _numeric(_get_col(df, cmap, "location_z"), n)
 
-    err_x = _numeric(_get_col(df, cmap, "location_xError"), n)
-    err_y = _numeric(_get_col(df, cmap, "location_yError"), n)
+    t_lat, t_lon, target_swapped = _resolve_file_latlon_orientation(
+        t_lat_raw,
+        t_lon_raw,
+        frame.origin_lat_deg,
+        frame.origin_lon_deg,
+        force_swap=force_swap_lat_lon,
+    )
+    t_alt = t_alt_raw.copy()
+    t_null_island = _is_null_island_mask(t_lat_raw, t_lon_raw)
+
+    err_x_raw = _numeric(_get_col(df, cmap, "location_xError"), n)
+    err_y_raw = _numeric(_get_col(df, cmap, "location_yError"), n)
     err_z = _numeric(_get_col(df, cmap, "location_zError"), n)
+
+    # Swap horizontal error components whenever (location_x, location_y) were mirror-swapped
+    err_x = np.where(target_swapped, err_y_raw, err_x_raw)
+    err_y = np.where(target_swapped, err_x_raw, err_y_raw)
 
     if detect_error_is_degrees(err_x, err_y, meta.canonical_sensor_id, coord_sys=loc_cs_col):
         m_per_lat, m_per_lon = meters_per_degree(frame.origin_lat_deg)
@@ -1411,6 +1861,7 @@ def ingest_sensor_dataframe(
     vn_err = _numeric(_get_col(df, cmap, "enuVelocity_northRateError"), n) * en_scale
     vu_err = _numeric(_get_col(df, cmap, "enuVelocity_upRateError"), n) * up_scale
 
+    has_range_col = _get_col(df, cmap, "rangeBearing_range") is not None
     rb_range = _numeric(_get_col(df, cmap, "rangeBearing_range"), n)
     rb_range_err = _numeric(_get_col(df, cmap, "rangeBearing_rangeError"), n)
     rb_az_raw = _numeric(_get_col(df, cmap, "rangeBearing_azimuth"), n)
@@ -1428,10 +1879,13 @@ def ingest_sensor_dataframe(
     rb_az_err = rb_az_err_raw * az_scale
     rb_el_err = rb_el_err_raw * el_scale
 
-    has_valid_range = np.isfinite(rb_range) & (rb_range > 0.0)
+    is_angle_only_file = (not has_range_col) or ("ANGLE" in meta.sensor_type and not np.any(np.isfinite(rb_range)))
+    has_valid_range = (not is_angle_only_file) & np.isfinite(rb_range) & (rb_range > 0.0)
     has_valid_az = np.isfinite(rb_az)
     has_valid_el = np.isfinite(rb_el) & (np.abs(rb_el) <= 0.5 * np.pi + 1e-3)
 
+    # Valid target WGS 84 coordinates remain valid even when sensor pose is (0,0,0) (e.g. VKYY, QTVS),
+    # whereas Null-Island target coordinates (0, 0) are rejected by _valid_geodetic_mask -> METADATA_ONLY.
     has_latlon = _valid_geodetic_mask(t_lat, t_lon)
     has_alt = np.isfinite(t_alt)
     t_neu = np.full((n, 3), np.nan, dtype=np.float64)
@@ -1451,10 +1905,36 @@ def ingest_sensor_dataframe(
         for k in ("trackInfo", "objectInfo", "signal", "behaviour", "additionalInformation", "derivedDetection")
     }
 
+    canon_id_upper = meta.canonical_sensor_id.upper()
+    velocity_trusted = canon_id_upper not in UNTRUSTED_VELOCITY_SENSOR_IDS
+    placeholder_const_r = PLACEHOLDER_CONST_RANGE_BY_SENSOR.get(canon_id_upper)
+
     events: List[CanonicalMeasurement] = []
     for i in range(n):
         if ts_ns[i] <= 0:
             continue
+
+        row_loc_cs = _pick_str(loc_cs_col, None, i)
+        row_rb_cs = _pick_str(rb_cs_col, None, i)
+
+        # Sensor quirk: drop malformed rows with empty coord_sys AND completely non-finite coordinates
+        # (e.g., Charlie_CEQX 4 corrupt rows in Scenario 2 / Iteration 1) unless rich metadata is carried.
+        no_spatial_coords = (not has_latlon[i]) and (not has_valid_az[i]) and (not t_null_island[i])
+        if no_spatial_coords and row_loc_cs is None and row_rb_cs is None:
+            has_any_coord_attempt = (
+                (_get_col(df, cmap, "location_x") is not None)
+                or (_get_col(df, cmap, "rangeBearing_azimuth") is not None)
+            )
+            has_extra_payload = any(
+                (ser is not None and pd.notna(ser.iat[i]) and str(ser.iat[i]).strip() != "")
+                for ser in extra_fields.values()
+            )
+            has_cls_or_obj = (
+                (classes is not None and pd.notna(classes.iat[i]) and str(classes.iat[i]).strip() != "")
+                or (obj_ids is not None and pd.notna(obj_ids.iat[i]) and str(obj_ids.iat[i]).strip() != "")
+            )
+            if has_any_coord_attempt and not has_extra_payload and not has_cls_or_obj:
+                continue
 
         R: Optional[np.ndarray] = None
         rep_stds: Optional[np.ndarray] = None
@@ -1518,15 +1998,75 @@ def ingest_sensor_dataframe(
             row_cs = _pick_str(loc_cs_col, rb_cs_col, i)
             row_datum = _pick_str(loc_datum_col, rb_datum_col, i)
 
-        meta_dict = {}
+        meta_dict: Dict[str, Any] = {
+            "source_file": meta.filename,
+        }
         for k, ser in extra_fields.items():
             if ser is not None and pd.notna(ser.iat[i]):
                 meta_dict[k] = ser.iat[i]
+
+        # Provenance coordinates & absolute altitude metadata for Stage 2 Pass A
+        if np.isfinite(t_lat_raw[i]):
+            meta_dict["raw_lat_deg"] = float(t_lat_raw[i])
+        if np.isfinite(t_lon_raw[i]):
+            meta_dict["raw_lon_deg"] = float(t_lon_raw[i])
+        if np.isfinite(t_alt_raw[i]):
+            meta_dict["raw_alt_m"] = float(t_alt_raw[i])
+            meta_dict["alt_m"] = float(t_alt[i])
+        if bool(target_swapped[i]):
+            meta_dict["mirror_swapped_ingest"] = True
+            meta_dict["resolved_lat_deg"] = float(t_lat[i])
+            meta_dict["resolved_lon_deg"] = float(t_lon[i])
+        elif has_latlon[i]:
+            meta_dict["resolved_lat_deg"] = float(t_lat[i])
+            meta_dict["resolved_lon_deg"] = float(t_lon[i])
+
+        if bool(sensor_pose_swapped[i]):
+            meta_dict["sensor_pose_mirror_swapped_ingest"] = True
+        if bool(s_null_island[i]) and not bool(s_valid[i]):
+            meta_dict["sensor_pose_null_island"] = True
+        if bool(t_null_island[i]):
+            meta_dict["target_lla_null_island"] = True
+        if not velocity_trusted:
+            meta_dict["trust_reported_velocity"] = False
+        if (
+            is_polar_family
+            and placeholder_const_r is not None
+            and has_valid_range[i]
+            and abs(float(rb_range[i]) - placeholder_const_r) <= 1e-2
+        ):
+            meta_dict["ingest_placeholder_const_range_candidate"] = True
 
         s_lla_row = (
             np.array([s_lat[i], s_lon[i], s_alt[i]], dtype=np.float64)
             if s_valid[i]
             else np.full(3, np.nan, dtype=np.float64)
+        )
+
+        raw_obj_str = (
+            None
+            if obj_ids is None or pd.isna(obj_ids.iat[i])
+            else str(obj_ids.iat[i]).strip() or None
+        )
+        rep_id_str = (
+            None
+            if rep_ids is None or pd.isna(rep_ids.iat[i])
+            else str(rep_ids.iat[i]).strip() or None
+        )
+        state_str = (
+            None
+            if states is None or pd.isna(states.iat[i])
+            else str(states.iat[i]).strip() or None
+        )
+        cls_str = (
+            None
+            if classes is None or pd.isna(classes.iat[i])
+            else str(classes.iat[i]).strip() or None
+        )
+        s_datum_str = (
+            None
+            if sens_datum is None or pd.isna(sens_datum.iat[i])
+            else str(sens_datum.iat[i]).strip() or None
         )
 
         events.append(
@@ -1541,18 +2081,18 @@ def ingest_sensor_dataframe(
                 sensor_neu=s_neu[i].copy(),
                 z=z,
                 R=R,
-                raw_object_id=None if obj_ids is None or pd.isna(obj_ids.iat[i]) else str(obj_ids.iat[i]),
-                report_id=None if rep_ids is None or pd.isna(rep_ids.iat[i]) else str(rep_ids.iat[i]),
-                state=None if states is None or pd.isna(states.iat[i]) else str(states.iat[i]),
+                raw_object_id=raw_obj_str,
+                report_id=rep_id_str,
+                state=state_str,
                 detection_confidence=None if not np.isfinite(confs[i]) else float(confs[i]),
-                raw_classification=None if classes is None or pd.isna(classes.iat[i]) else str(classes.iat[i]),
+                raw_classification=cls_str,
                 is_quarantined=meta.is_fusion_node,
                 has_associated_detections=has_assoc,
                 coord_system=row_cs,
                 datum=row_datum,
                 metadata=meta_dict,
                 reported_stds=rep_stds,
-                sensor_datum=None if sens_datum is None or pd.isna(sens_datum.iat[i]) else str(sens_datum.iat[i]),
+                sensor_datum=s_datum_str,
                 scenario_id=scenario_id,
                 iteration_id=iteration_id,
             )

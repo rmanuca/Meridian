@@ -1,5 +1,6 @@
 """
-Comprehensive v3.0 unittest suite for the Project Meridian C-UAS Multi-Sensor Fusion Pipeline.
+Comprehensive v3.2 unittest suite for the Project Meridian C-UAS Multi-Sensor Fusion Pipeline
+(50 automated tests across 24 unittest.TestCase classes: 39 v3.1 baseline + 11 v3.2 cleaning, Stage 3.5 & EDA tests).
 
 Covers:
   - Stage 1: WGS 84 geodesy & LocalNEUFrame (stage1.geo), canonical models, DatasetSplit &
@@ -95,8 +96,25 @@ from stage2.preprocess import (
     PreprocessConfig,
     _extract_primary_classification,
     _is_msl_datum,
+    apply_domain_gate,
+    deduplicate_exact_measurements,
+    normalize_friend_drone_rows,
+    normalize_friendly_serial,
+    preprocess_measurements,
+    prune_low_utility_outliers,
+    rescue_mirror_swap_by_file,
+    resolve_measurement_alt_m,
     sanitize_and_harmonize,
     score_and_mask_clutter,
+    tag_frozen_holds,
+    trust_reported_velocity,
+)
+from stage3.postprocess import (
+    PostprocessConfig,
+    PostprocessReport,
+    TrackFragment,
+    postprocess_tracks,
+    write_postprocess_report,
 )
 from stage3.attributes import (
     AttributeFusionState,
@@ -2944,6 +2962,788 @@ class TestPipelineHelpersAndSecondaryV3Domain(unittest.TestCase):
                     self.assertGreaterEqual(len(trk_fr.tracks), 1)
                     snap_fr = trk_fr.tracks[0].attrs.snapshot()
                     self.assertEqual(snap_fr.identity, "Friendly")
+
+
+def _resolve_eda_module_and_script() -> Tuple[Any, Path]:
+    """Locate eda/explore_spacetime_outliers.py or root explore_spacetime_outliers.py."""
+    cand_pkg = _ROOT / "eda" / "explore_spacetime_outliers.py"
+    cand_root = _ROOT / "explore_spacetime_outliers.py"
+    if cand_pkg.is_file():
+        return importlib.import_module("eda.explore_spacetime_outliers"), cand_pkg
+    if cand_root.is_file():
+        return importlib.import_module("explore_spacetime_outliers"), cand_root
+    raise FileNotFoundError("Could not find explore_spacetime_outliers.py in eda/ or project root")
+
+
+# =============================================================================
+# 22. v3.2 DATA CLEANING, SENSOR QUIRKS & PASS C UTILITY-AWARE PRUNING (4 TESTS)
+# =============================================================================
+class TestV32DataCleaningAndUtilityPruning(unittest.TestCase):
+    def setUp(self) -> None:
+        self.frame = LocalNEUFrame(51.513729, 5.840705, 104.0)
+        self.t0_ns = 1_726_471_620_000_000_000
+
+    def test_per_file_mirror_swap_preserves_far_field_tracks_unsplit(self) -> None:
+        """
+        Verifies that when a sensor file mislabels (lon, lat) as (lat, lon) (all 84 archive CSVs),
+        per-file medoid consensus swaps the ENTIRE file atomically — keeping > 1.0 deg far-field
+        airliner tracks unified with local detections instead of splitting the file across hemispheres.
+        """
+        true_pts_lla = [
+            (51.5180, 5.8480, 140.0),   # local UAV (~680 m)
+            (51.5210, 5.8510, 155.0),   # local UAV (~1.1 km)
+            (51.5160, 5.8430, 130.0),   # local UAV (~300 m)
+            (53.0500, 7.2500, 9200.0),  # far-field airliner (~1.96 deg > 1.0 deg away!)
+        ]
+        mislabeled_events: List[CanonicalMeasurement] = []
+        for idx, (lat_true, lon_true, alt_true) in enumerate(true_pts_lla):
+            # Ingested with swapped (lat_ing = lon_true, lon_ing = lat_true)
+            swapped_neu = np.asarray(self.frame.lla_to_neu(lon_true, lat_true, alt_true), dtype=np.float64).ravel()
+            swapped_s_neu = np.asarray(self.frame.lla_to_neu(5.840705, 51.513729, 104.0), dtype=np.float64).ravel()
+            mislabeled_events.append(
+                CanonicalMeasurement(
+                    timestamp_ns=self.t0_ns + idx * 1_000_000_000,
+                    sensor_id="EGOI",
+                    canonical_sensor_id="EGOI",
+                    team="Delta",
+                    modality="RADAR",
+                    meas_type=MeasurementType.POS_3D_VEL_3D,
+                    sensor_lla=np.array([5.840705, 51.513729, 104.0], dtype=np.float64),
+                    sensor_neu=swapped_s_neu,
+                    z=np.array([swapped_neu[0], swapped_neu[1], swapped_neu[2], 12.0, 4.0, 0.0], dtype=np.float64),
+                    R=None,
+                    metadata={"source_file": "Delta_EGOI_RADAR_240916_1103_1125.csv"},
+                    scenario_id=3,
+                    iteration_id=1,
+                )
+            )
+
+        # Wide sanity geofence (250 km) before domain gating proves the > 1.0 deg far-field track was swapped too
+        cfg_wide = PreprocessConfig(geoid_undulation_m=0.0, max_geofence_radius_m=250_000.0, max_alt_rel_origin_m=15_000.0)
+        san, rep = sanitize_and_harmonize(mislabeled_events, self.frame, cfg=cfg_wide)
+        self.assertEqual(len(san), 4)
+        self.assertEqual(rep.per_file_swap_repaired_events, 4)
+
+        for idx, (lat_true, lon_true, alt_true) in enumerate(true_pts_lla):
+            expected_neu = np.asarray(self.frame.lla_to_neu(lat_true, lon_true, alt_true), dtype=np.float64).ravel()
+            np.testing.assert_allclose(san[idx].z[:3], expected_neu, atol=1e-3)
+            self.assertIn("per_file_mirror_swap_repaired", san[idx].preprocess_flags)
+
+        # Applying the 5 km / 1000 m domain gate afterward cleanly drops only the far-field airliner
+        gated, dg_stats = apply_domain_gate(san, frame=self.frame)
+        self.assertEqual(len(gated), 3)
+        self.assertEqual(dg_stats["dropped_any"], 1)
+        self.assertEqual(dg_stats["dropped_range"], 1)
+        self.assertEqual(dg_stats["dropped_alt_high"], 1)
+
+    def test_placeholder_constant_range_camera_downgrade_njql_and_fgix(self) -> None:
+        """
+        Verifies Alpha_NJQL (constant 1.00 m <= 1.01 m) and FGIX (>= 5 hits at constant 200.00 m,
+        std < 1e-3 m) are stripped of bogus range and downgraded to angle-only BEARING_1D rays
+        while preserving azimuth, elevation metadata, and SAPIENT classification.
+        """
+        events: List[CanonicalMeasurement] = []
+        # 1. NJQL unit-range placeholder (even 2 rows <= 1.01 m trigger unit-range downgrade)
+        for k in range(2):
+            events.append(
+                CanonicalMeasurement(
+                    timestamp_ns=self.t0_ns + k * 500_000_000,
+                    sensor_id="NJQL",
+                    canonical_sensor_id="NJQL",
+                    team="Alpha",
+                    modality="CAMERA",
+                    meas_type=MeasurementType.SPHERICAL_3D,
+                    sensor_lla=np.array([51.513729, 5.840705, 104.0]),
+                    sensor_neu=np.zeros(3),
+                    z=np.array([1.00, 0.45 + 0.02 * k, 0.18]),
+                    R=np.diag([25.0, 0.0004, 0.0009]),
+                    raw_classification="UAV Rotary Wing",
+                    scenario_id=3,
+                    iteration_id=1,
+                )
+            )
+        # 2. FGIX constant 200.00 m placeholder (6 rows @ 200.00 m, std = 0.0 < 1e-3 m)
+        for k in range(6):
+            events.append(
+                CanonicalMeasurement(
+                    timestamp_ns=self.t0_ns + (k + 2) * 500_000_000,
+                    sensor_id="FGIX",
+                    canonical_sensor_id="FGIX",
+                    team="Charlie",
+                    modality="CAMERA",
+                    meas_type=MeasurementType.SPHERICAL_3D,
+                    sensor_lla=np.array([51.513729, 5.840705, 104.0]),
+                    sensor_neu=np.zeros(3),
+                    z=np.array([200.00, -0.75 + 0.03 * k, 0.12]),
+                    R=None,
+                    reported_stds=np.array([10.0, 0.02, 0.03]),
+                    raw_classification="UAV Fixed Wing",
+                    scenario_id=3,
+                    iteration_id=2,
+                )
+            )
+        # 3. Legitimate varying-range POLAR_2D sensor (must remain POLAR_2D)
+        for k in range(6):
+            events.append(
+                CanonicalMeasurement(
+                    timestamp_ns=self.t0_ns + (k + 10) * 500_000_000,
+                    sensor_id="WVFX",
+                    canonical_sensor_id="WCFX",
+                    team="Delta",
+                    modality="CAMERA",
+                    meas_type=MeasurementType.POLAR_2D,
+                    sensor_lla=np.array([51.513729, 5.840705, 104.0]),
+                    sensor_neu=np.zeros(3),
+                    z=np.array([180.0 + 15.0 * k, 0.30 + 0.01 * k]),
+                    R=None,
+                    raw_classification="UAV Rotary Wing",
+                    scenario_id=3,
+                    iteration_id=2,
+                )
+            )
+
+        san, rep = sanitize_and_harmonize(events, self.frame, cfg=PreprocessConfig(geoid_undulation_m=0.0))
+        self.assertEqual(len(san), 14)
+        self.assertEqual(rep.const_range_downgraded_events, 8)
+
+        njql_out = [m for m in san if m.canonical_sensor_id == "NJQL"]
+        fgix_out = [m for m in san if m.canonical_sensor_id == "FGIX"]
+        wcfx_out = [m for m in san if m.canonical_sensor_id == "WCFX"]
+
+        self.assertTrue(all(m.meas_type == MeasurementType.BEARING_1D and m.z.size == 1 and not m.can_initiate for m in njql_out))
+        self.assertAlmostEqual(float(njql_out[0].metadata["elevation_rad"]), 0.18, places=6)
+        self.assertEqual(cast(np.ndarray, njql_out[0].R).shape, (1, 1))
+        self.assertTrue(all(m.meas_type == MeasurementType.BEARING_1D and m.z.size == 1 for m in fgix_out))
+        self.assertEqual(cast(np.ndarray, fgix_out[0].reported_stds).shape, (1,))
+        self.assertTrue(all(m.meas_type == MeasurementType.POLAR_2D and m.z.size == 2 for m in wcfx_out))
+
+    def test_domain_gate_alt0_cyber_pos2d_downcast_vkyy_quirks_and_friendlist_strip(self) -> None:
+        """
+        Verifies on elevated origin h0 = 104.0 m:
+          - alt_m == 0.0 Cyber/RF anchors (IKJX/MMJJ, u_m ~ -104 m) survive and downcast to POS_2D.
+          - Valid low-altitude UAV at alt_m = 18 m (u_m = -86 m) survives.
+          - Underground glitch (alt_m = -95 m) and stuck airliner (alt_m = 2,157 m) are dropped.
+          - Charlie_VKYY (0, 0, 0) sensor pose is accepted and its untrusted 0.0 m/s velocity
+            neither drops fast targets nor triggers static radar clutter voxel masking.
+          - FriendDroneList whitespace ('Serial Number ', '1748FEV2HL7824051124 ') is stripped.
+        """
+        neu_ikjx = np.asarray(self.frame.lla_to_neu(51.5150, 5.8420, 0.0), dtype=np.float64).ravel()
+        m_ikjx_alt0 = CanonicalMeasurement(
+            timestamp_ns=self.t0_ns,
+            sensor_id="IKJX",
+            canonical_sensor_id="IKJX",
+            team="Delta",
+            modality="PASSIVE-RF--JAMMER--CYBER",
+            meas_type=MeasurementType.POS_3D,
+            sensor_lla=np.array([51.513729, 5.840705, 104.0]),
+            sensor_neu=np.zeros(3),
+            z=neu_ikjx.copy(),
+            R=np.diag([25.0, 25.0, 100.0]),
+            raw_classification="UAV Rotary Wing",
+            metadata={"serialNumber": "1748FEV2HL7824051124"},
+        )
+
+        neu_low_ok = np.asarray(self.frame.lla_to_neu(51.5155, 5.8425, 18.0), dtype=np.float64).ravel()
+        m_low_ok = CanonicalMeasurement(
+            timestamp_ns=self.t0_ns + 1_000_000_000,
+            sensor_id="NYTF",
+            canonical_sensor_id="NYTF",
+            team="Delta",
+            modality="RADAR",
+            meas_type=MeasurementType.POS_3D_VEL_3D,
+            sensor_lla=np.array([51.513729, 5.840705, 104.0]),
+            sensor_neu=np.zeros(3),
+            z=np.array([neu_low_ok[0], neu_low_ok[1], neu_low_ok[2], 9.0, 3.0, 0.0]),
+            R=None,
+        )
+
+        neu_ug = np.asarray(self.frame.lla_to_neu(51.5155, 5.8425, -95.0), dtype=np.float64).ravel()
+        m_underground = CanonicalMeasurement(
+            timestamp_ns=self.t0_ns + 2_000_000_000,
+            sensor_id="EGOI",
+            canonical_sensor_id="EGOI",
+            team="Delta",
+            modality="RADAR",
+            meas_type=MeasurementType.POS_3D_VEL_3D,
+            sensor_lla=np.array([51.513729, 5.840705, 104.0]),
+            sensor_neu=np.zeros(3),
+            z=np.array([neu_ug[0], neu_ug[1], neu_ug[2], 5.0, 0.0, 0.0]),
+            R=None,
+        )
+
+        neu_air = np.asarray(self.frame.lla_to_neu(51.5160, 5.8430, 2157.0), dtype=np.float64).ravel()
+        m_airliner = CanonicalMeasurement(
+            timestamp_ns=self.t0_ns + 3_000_000_000,
+            sensor_id="EGOI",
+            canonical_sensor_id="EGOI",
+            team="Delta",
+            modality="RADAR",
+            meas_type=MeasurementType.POS_3D_VEL_3D,
+            sensor_lla=np.array([51.513729, 5.840705, 104.0]),
+            sensor_neu=np.zeros(3),
+            z=np.array([neu_air[0], neu_air[1], neu_air[2], 140.0, 20.0, 0.0]),
+            R=None,
+        )
+
+        # 28 hits from Charlie_VKYY with (0, 0, 0) sensor pose and bogus 0.0 m/s velocity
+        vkyy_hits: List[CanonicalMeasurement] = []
+        for k in range(28):
+            vkyy_hits.append(
+                CanonicalMeasurement(
+                    timestamp_ns=self.t0_ns + k * 2_000_000_000,
+                    sensor_id="VKYY",
+                    canonical_sensor_id="VKYY",
+                    team="Charlie",
+                    modality="RADAR",
+                    meas_type=MeasurementType.POS_3D_VEL_3D,
+                    sensor_lla=np.zeros(3),
+                    sensor_neu=np.array([-5_000_000.0, -500_000.0, -2_000_000.0]),
+                    z=np.array([120.0, 80.0, 40.0, 0.0, 0.0, 0.0]),
+                    R=None,
+                )
+            )
+        self.assertFalse(trust_reported_velocity(vkyy_hits[0]))
+
+        cfg = PreprocessConfig(geoid_undulation_m=0.0, enable_domain_gate=True)
+        out, rep = preprocess_measurements(
+            [m_ikjx_alt0, m_low_ok, m_underground, m_airliner] + vkyy_hits,
+            self.frame,
+            cfg=cfg,
+        )
+        # m_underground & m_airliner dropped; m_ikjx_alt0 + m_low_ok + 28 vkyy_hits = 30 kept
+        self.assertEqual(len(out), 30)
+        self.assertEqual(rep.static_clutter_cells, 0)
+        ikjx_res = [m for m in out if m.canonical_sensor_id == "IKJX"][0]
+        self.assertEqual(ikjx_res.meas_type, MeasurementType.POS_2D)
+        self.assertEqual(ikjx_res.z.shape, (2,))
+        self.assertEqual(cast(np.ndarray, ikjx_res.R).shape, (2, 2))
+        self.assertIn("alt0_cyber_rf_downcast_pos2d", ikjx_res.preprocess_flags)
+        self.assertAlmostEqual(float(resolve_measurement_alt_m(m_low_ok, self.frame) or 0.0), 18.0, delta=0.1)
+
+        # FriendDroneList trailing space hygiene
+        raw_excel_rows = [
+            {"Manufacturer": "DJI Matrice 300R", "Serial Number ": "1ZNBJAB00C00MQ"},
+            {"Manufacturer": "Autel Evo 2", "Serial Number ": "1748FEV2HL7824051124 "},
+        ]
+        norm_rows = normalize_friend_drone_rows(raw_excel_rows)
+        self.assertEqual(norm_rows[1]["serial_number"], "1748FEV2HL7824051124")
+        self.assertEqual(normalize_friendly_serial(" 1748FEV2HL7824051124.0 "), "1748FEV2HL7824051124")
+
+    def test_pass_c_utility_aware_pruning_and_frozen_hold_r_inflation(self) -> None:
+        """
+        Verifies:
+          1. Exact (0.01 m, 1 ms) NYTF duplicate collapses to 1 row keeping richest taxonomy/serial.
+          2. Consecutive 0.05 m held UXYJ rows on OBJ_HOVER are kept, tagged is_frozen_hold, and
+             have R inflated 9x.
+          3. Pass C prune_low_utility_outliers drops an isolated uninformative radar outlier while
+             preserving an isolated Cyber/RF identification anchor (U_id=1), a 3-hit motion-corridor
+             tracklet (U_trk=1), and is_frozen_hold liveness rows (U_trk=1).
+        """
+        # 1. Exact duplicate pair (second row has richer classification & serial metadata)
+        dup_bare = CanonicalMeasurement(
+            timestamp_ns=self.t0_ns,
+            sensor_id="NYTF", canonical_sensor_id="NYTF", team="Delta",
+            modality="RADAR", meas_type=MeasurementType.POS_3D,
+            sensor_lla=np.zeros(3), sensor_neu=np.zeros(3),
+            z=np.array([200.001, 100.002, 50.001]), R=np.eye(3) * 9.0,
+            detection_confidence=0.40,
+        )
+        dup_rich = CanonicalMeasurement(
+            timestamp_ns=self.t0_ns + 200_000,  # +0.2 ms -> same 1 ms bucket
+            sensor_id="NYTF", canonical_sensor_id="NYTF", team="Delta",
+            modality="RADAR", meas_type=MeasurementType.POS_3D,
+            sensor_lla=np.zeros(3), sensor_neu=np.zeros(3),
+            z=np.array([200.003, 100.001, 50.002]), R=np.eye(3) * 9.0,
+            raw_classification="UAV Rotary Wing",
+            detection_confidence=0.91,
+            metadata={"uavModel": "DJI Mavic 3"},
+        )
+        deduped, n_rm = deduplicate_exact_measurements([dup_bare, dup_rich])
+        self.assertEqual(n_rm, 1)
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(deduped[0].raw_classification, "UAV Rotary Wing")
+
+        # 2. Dense main trajectory cluster (30 radar hits) + 3 UXYJ frozen holds + isolated ID anchor
+        #    + 3-hit distant motion-corridor UAV + 1 isolated bare radar outlier
+        pool: List[CanonicalMeasurement] = []
+        for k in range(30):
+            pool.append(
+                CanonicalMeasurement(
+                    timestamp_ns=self.t0_ns + k * 500_000_000,
+                    sensor_id="EGOI", canonical_sensor_id="EGOI", team="Delta",
+                    modality="RADAR", meas_type=MeasurementType.POS_3D,
+                    sensor_lla=np.zeros(3), sensor_neu=np.zeros(3),
+                    z=np.array([100.0 + 4.0 * k, 50.0, 40.0]), R=np.eye(3) * 9.0,
+                )
+            )
+        for k in range(3):
+            pool.append(
+                CanonicalMeasurement(
+                    timestamp_ns=self.t0_ns + (k + 1) * 1_000_000_000,
+                    sensor_id="UXYJ", canonical_sensor_id="UXYJ", team="Charlie",
+                    modality="RADAR", meas_type=MeasurementType.POS_3D,
+                    sensor_lla=np.zeros(3), sensor_neu=np.zeros(3),
+                    z=np.array([-1200.0 + 0.01 * k, -900.0, 75.0]),
+                    R=np.eye(3) * 4.0,
+                    raw_object_id="OBJ_HOVER",
+                )
+            )
+        tagged_pool, n_frz = tag_frozen_holds(pool, eps_m=0.05, r_inflation=9.0)
+        self.assertEqual(n_frz, 2)
+        uxyj_frz = [m for m in tagged_pool if m.canonical_sensor_id == "UXYJ" and "is_frozen_hold" in m.preprocess_flags]
+        self.assertEqual(len(uxyj_frz), 2)
+        self.assertAlmostEqual(float(cast(np.ndarray, uxyj_frz[0].R)[0, 0]), 36.0, places=5)
+
+        # Far-away isolated Cyber ID anchor (U_id = 1 -> MUST survive)
+        iso_cyber = CanonicalMeasurement(
+            timestamp_ns=self.t0_ns + 40_000_000_000,
+            sensor_id="CEQX", canonical_sensor_id="CEQX", team="Charlie",
+            modality="CYBER", meas_type=MeasurementType.POS_3D,
+            sensor_lla=np.zeros(3), sensor_neu=np.zeros(3),
+            z=np.array([2200.0, -1800.0, 90.0]), R=np.eye(3) * 16.0,
+            metadata={"serialNumber": "1ZNBJAB00C00MQ"},
+        )
+        # Far-away 3-hit motion-corridor tracklet (dt = 1 s, step = 20 m <= 45*1 + 65 -> U_trk = 1 -> MUST survive)
+        corridor_hits = [
+            CanonicalMeasurement(
+                timestamp_ns=self.t0_ns + (50 + k) * 1_000_000_000,
+                sensor_id="EGOI", canonical_sensor_id="EGOI", team="Delta",
+                modality="RADAR", meas_type=MeasurementType.POS_3D,
+                sensor_lla=np.zeros(3), sensor_neu=np.zeros(3),
+                z=np.array([-2400.0 + 20.0 * k, 1900.0, 110.0]), R=np.eye(3) * 9.0,
+            )
+            for k in range(3)
+        ]
+        # Far-away single bare radar spike (O = 1, U_id = 0, U_trk = 0 -> MUST be dropped)
+        iso_noise = CanonicalMeasurement(
+            timestamp_ns=self.t0_ns + 80_000_000_000,
+            sensor_id="EGOI", canonical_sensor_id="EGOI", team="Delta",
+            modality="RADAR", meas_type=MeasurementType.POS_3D,
+            sensor_lla=np.zeros(3), sensor_neu=np.zeros(3),
+            z=np.array([3100.0, 2900.0, 320.0]), R=np.eye(3) * 9.0,
+        )
+
+        pruned, p_stats = prune_low_utility_outliers(
+            tagged_pool + [iso_cyber] + corridor_hits + [iso_noise],
+            frame=self.frame,
+            iso_min_dist_m=250.0,
+            friendly_serials={"1ZNBJAB00C00MQ"},
+        )
+        self.assertEqual(p_stats["dropped_low_utility_outliers"], 1)
+        self.assertGreaterEqual(p_stats["protected_by_id_utility"], 1)
+        self.assertGreaterEqual(p_stats["protected_by_trk_utility"], 1)
+        self.assertTrue(any(m.canonical_sensor_id == "CEQX" for m in pruned))
+        self.assertEqual(sum(1 for m in pruned if m.canonical_sensor_id == "UXYJ"), 3)
+        self.assertFalse(any(np.isclose(m.z[0], 3100.0) for m in pruned))
+
+
+# =============================================================================
+# 23. v3.2 STAGE 3.5 TRACKLET STITCHING, JOINT REFIT & SHORT-TRACK PRUNING (5 TESTS)
+# =============================================================================
+class TestStage35TrackletPostprocess(unittest.TestCase):
+    def setUp(self) -> None:
+        self.t0_ns = 1_726_471_620_000_000_000
+        self.base_snap = TrackAttributesSnapshot(
+            "Fixed Wing UAS", 0.91, "Hostile", "Unknown", "Unknown", "Unknown", "Unknown", 0.09
+        )
+
+    def _make_linear_fragment(
+        self,
+        uid: str,
+        t_secs: Sequence[float],
+        p0: np.ndarray,
+        vel: np.ndarray,
+        *,
+        snap: Optional[TrackAttributesSnapshot] = None,
+        noise_vec: Optional[np.ndarray] = None,
+        confirmed: bool = True,
+        oid: str = "OBJ1",
+        sensor_id: str = "EGOI",
+        modality: str = "RADAR",
+        is_coop: bool = False,
+    ) -> TrackFragment:
+        ts_ns = np.array([self.t0_ns + int(round(t * 1e9)) for t in t_secs], dtype=np.int64)
+        n_pts = len(t_secs)
+        states = np.zeros((n_pts, 7), dtype=np.float64)
+        covs = np.zeros((n_pts, 7, 7), dtype=np.float64)
+        meas_list: List[CanonicalMeasurement] = []
+
+        for k, t in enumerate(t_secs):
+            pos = p0 + vel * float(t)
+            if noise_vec is not None:
+                pos = pos + noise_vec[k]
+            states[k, :3] = pos
+            states[k, 3:6] = vel
+            covs[k] = np.diag([25.0, 25.0, 16.0, 4.0, 4.0, 2.0, 0.04])
+            meas_list.append(
+                CanonicalMeasurement(
+                    timestamp_ns=int(ts_ns[k]),
+                    sensor_id=sensor_id,
+                    canonical_sensor_id=sensor_id,
+                    team="Delta",
+                    modality=modality,
+                    meas_type=MeasurementType.POS_3D_VEL_3D,
+                    sensor_lla=np.zeros(3),
+                    sensor_neu=np.zeros(3),
+                    z=np.concatenate([pos, vel]),
+                    R=np.diag([36.0, 36.0, 25.0, 4.0, 4.0, 2.0]),
+                    raw_object_id=oid,
+                )
+            )
+
+        return TrackFragment(
+            track_uuid=uid,
+            timestamps_ns=ts_ns,
+            states_7d=states,
+            covs_7d=covs,
+            attrs=snap or self.base_snap,
+            uas_confidence=0.90,
+            confirmed=confirmed,
+            raw_object_ids={oid} if oid else set(),
+            sensor_keys={f"DELTA_{sensor_id}"},
+            is_cooperative=is_coop,
+            measurements=meas_list,
+        )
+
+    def test_stitch_two_fragments_across_10s_dropout_native_timestamps(self) -> None:
+        uid_a = str(uuid.uuid4())
+        uid_b = str(uuid.uuid4())
+        p0 = np.array([150.0, -60.0, 90.0])
+        vel = np.array([14.0, 5.0, 0.2])
+
+        frag_a = self._make_linear_fragment(uid_a, [0.0, 1.0, 2.0, 3.0, 4.0], p0, vel, confirmed=True)
+        frag_b = self._make_linear_fragment(uid_b, [14.0, 15.0, 16.0, 17.0, 18.0], p0, vel, confirmed=False)
+
+        out, rep = postprocess_tracks([frag_b, frag_a], config=PostprocessConfig(), time_interpolation=False)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0].track_uuid, uid_a)
+        self.assertEqual(rep.n_links_accepted, 1)
+        self.assertEqual(rep.n_stitched_chains, 1)
+        self.assertEqual(rep.stitched_uuid_map.get(uid_b), uid_a)
+
+        expected_ts = np.unique(np.concatenate([frag_a.timestamps_ns, frag_b.timestamps_ns]))
+        np.testing.assert_array_equal(out[0].timestamps_ns, expected_ts)
+
+        with tempfile.TemporaryDirectory() as td:
+            rep_path = write_postprocess_report(rep, Path(td) / "scenario_3_iteration_1.postprocess.json")
+            self.assertTrue(rep_path.is_file())
+            loaded_rep = json.loads(rep_path.read_text(encoding="utf-8"))
+            self.assertEqual(loaded_rep["n_links_accepted"], 1)
+
+    def test_reject_conflicting_serial_iff_and_failed_explanation_fit(self) -> None:
+        p0 = np.array([100.0, 50.0, 80.0])
+        vel = np.array([10.0, 0.0, 0.0])
+
+        # 1. Distinct confirmed serial numbers -> hard veto
+        snap_s1 = TrackAttributesSnapshot("Rotary Wing UAS", 0.92, "Friendly", "DJI Mavic 3", "DJI Ocusync", "F45TB21BR1AE03FP", "2400-2483.5", 0.05)
+        snap_s2 = TrackAttributesSnapshot("Rotary Wing UAS", 0.92, "Friendly", "MTRC 300R", "DJI Ocusync", "1ZNBJAB00C00MQ", "2400-2483.5", 0.05)
+        fa_s = self._make_linear_fragment(str(uuid.uuid4()), [0.0, 1.0, 2.0, 3.0, 4.0], p0, vel, snap=snap_s1)
+        fb_s = self._make_linear_fragment(str(uuid.uuid4()), [7.0, 8.0, 9.0, 10.0, 11.0], p0, vel, snap=snap_s2)
+        out_s, rep_s = postprocess_tracks([fa_s, fb_s])
+        self.assertEqual(len(out_s), 2)
+        self.assertEqual(rep_s.n_links_accepted, 0)
+
+        # 2. Conflicting confirmed Friendly vs Hostile IFF -> hard veto
+        snap_fr = TrackAttributesSnapshot("Rotary Wing UAS", 0.90, "Friendly", "Unknown", "Unknown", "Unknown", "Unknown", 0.08)
+        snap_ho = TrackAttributesSnapshot("Rotary Wing UAS", 0.90, "Hostile", "Unknown", "Unknown", "Unknown", "Unknown", 0.08)
+        fa_iff = self._make_linear_fragment(str(uuid.uuid4()), [0.0, 1.0, 2.0, 3.0, 4.0], p0, vel, snap=snap_fr)
+        fb_iff = self._make_linear_fragment(str(uuid.uuid4()), [7.0, 8.0, 9.0, 10.0, 11.0], p0, vel, snap=snap_ho)
+        out_iff, _ = postprocess_tracks([fa_iff, fb_iff])
+        self.assertEqual(len(out_iff), 2)
+
+        # 3. Endpoints compatible at gap boundary, but interior raw measurements diverge wildly (> 45 m RMSE) -> fit rejection
+        fa_bad = self._make_linear_fragment(str(uuid.uuid4()), [0.0, 1.0, 2.0, 3.0, 4.0], p0, vel)
+        fb_bad = self._make_linear_fragment(str(uuid.uuid4()), [6.0, 7.0, 8.0, 9.0, 10.0], p0, vel)
+        # Corrupt interior raw measurements of fb_bad by +220 m East so joint refit diverges from fragment states
+        for m in fb_bad.measurements[1:]:
+            m.z[1] += 220.0
+            m.R = np.diag([1.0, 1.0, 1.0, 0.5, 0.5, 0.5])
+        fb_bad.covs_7d[:, :3, :3] = np.eye(3) * 0.25
+        cfg_strict = PostprocessConfig(stitch_fit_rmse_m=20.0, stitch_fit_chi2_3d=3.0)
+        out_bad, rep_bad = postprocess_tracks([fa_bad, fb_bad], config=cfg_strict)
+        self.assertEqual(len(out_bad), 2)
+        self.assertGreaterEqual(rep_bad.n_links_rejected_fit, 1)
+
+    def test_joint_imm_urts_raw_measurement_refit_reduces_gap_boundary_rmse(self) -> None:
+        rng = np.random.default_rng(77)
+        p0 = np.array([200.0, -100.0, 85.0])
+        vel = np.array([12.0, 6.0, 0.0])
+
+        t_a = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0]
+        t_b = [10.0, 10.5, 11.0, 11.5, 12.0, 12.5, 13.0, 13.5, 14.0]
+
+        noise_a = rng.normal(0.0, 6.0, size=(len(t_a), 3))
+        noise_b = rng.normal(0.0, 6.0, size=(len(t_b), 3))
+        # Inject realistic measurement Perturbations right at the gap boundaries (t=4.0 s and t=10.0 s)
+        noise_a[-1] = np.array([16.0, -14.0, 9.0])
+        noise_b[0] = np.array([-15.0, 17.0, -8.0])
+
+        frag_a = self._make_linear_fragment(str(uuid.uuid4()), t_a, p0, vel, noise_vec=noise_a)
+        frag_b = self._make_linear_fragment(str(uuid.uuid4()), t_b, p0, vel, noise_vec=noise_b)
+        for m in frag_a.measurements + frag_b.measurements:
+            m.R = np.diag([144.0, 144.0, 81.0, 9.0, 9.0, 4.0])
+
+        true_end_a = p0 + vel * 4.0
+        true_beg_b = p0 + vel * 10.0
+        raw_boundary_rmse = math.sqrt(0.5 * (
+            float(np.sum((frag_a.states_7d[-1, :3] - true_end_a) ** 2))
+            + float(np.sum((frag_b.states_7d[0, :3] - true_beg_b) ** 2))
+        ))
+
+        stitched, rep = postprocess_tracks([frag_a, frag_b], config=PostprocessConfig(post_smooth_stitched=True))
+        self.assertEqual(len(stitched), 1)
+        self.assertEqual(rep.n_links_accepted, 1)
+
+        tr = stitched[0]
+        idx_a_end = int(np.searchsorted(tr.timestamps_ns, frag_a.timestamps_ns[-1]))
+        idx_b_beg = int(np.searchsorted(tr.timestamps_ns, frag_b.timestamps_ns[0]))
+        smoothed_boundary_rmse = math.sqrt(0.5 * (
+            float(np.sum((tr.states_7d[idx_a_end, :3] - true_end_a) ** 2))
+            + float(np.sum((tr.states_7d[idx_b_beg, :3] - true_beg_b) ** 2))
+        ))
+        self.assertLess(smoothed_boundary_rmse, raw_boundary_rmse * 0.65)
+        for k in range(tr.timestamps_ns.size):
+            min_eig = float(np.min(np.linalg.eigvalsh(tr.covs_7d[k, :3, :3])))
+            self.assertGreater(min_eig, 0.0)
+
+    def test_short_track_pruning_with_cooperative_utm_and_friendlist_exemption(self) -> None:
+        # 1. Short uncorroborated 3-hit / 2.0 s radar clutter fragment -> DROPPED (< 4.0 s, < 4 hits)
+        f_short_clutter = self._make_linear_fragment(
+            str(uuid.uuid4()), [0.0, 1.0, 2.0], np.array([-800.0, -800.0, 40.0]), np.array([3.0, 1.0, 0.0]), oid="CLUT1"
+        )
+        # 2. Short 2-hit / 1.5 s cooperative FriendDroneList beacon -> EXEMPTED & KEPT (>= 1.0 s, >= 2 hits)
+        coop_snap = TrackAttributesSnapshot(
+            "Rotary Wing UAS", 0.95, "Friendly", "Autel Drone", "Autel Skylink", "1748FEV2HL7824051124", "2400-2483.5", 0.03
+        )
+        f_short_coop = self._make_linear_fragment(
+            str(uuid.uuid4()), [20.0, 21.5], np.array([500.0, 400.0, 75.0]), np.array([8.0, 2.0, 0.0]),
+            snap=coop_snap, oid="COOP1", sensor_id="CEQX", modality="CYBER"
+        )
+        # 3. Normal 6-hit / 5.0 s non-cooperative UAV track -> KEPT
+        f_valid_uav = self._make_linear_fragment(
+            str(uuid.uuid4()), [40.0, 41.0, 42.0, 43.0, 44.0, 45.0], np.array([100.0, 200.0, 95.0]), np.array([11.0, -4.0, 0.0]), oid="UAV1"
+        )
+
+        cfg = PostprocessConfig(friendly_serials=frozenset({"1748FEV2HL7824051124"}))
+        surviving, rep = postprocess_tracks([f_short_clutter, f_short_coop, f_valid_uav], config=cfg)
+        self.assertEqual(len(surviving), 2)
+        self.assertEqual(rep.n_short_tracks_dropped, 1)
+        self.assertEqual(rep.n_coop_tracks_exempted, 1)
+        kept_uuids = {t.track_uuid for t in surviving}
+        self.assertIn(f_short_coop.track_uuid, kept_uuids)
+        self.assertIn(f_valid_uav.track_uuid, kept_uuids)
+        self.assertNotIn(f_short_clutter.track_uuid, kept_uuids)
+
+    def test_native_vs_100ms_grid_interpolation_contract_parity(self) -> None:
+        frame = LocalNEUFrame(51.513729, 5.840705, 74.75)
+        p0 = np.array([120.0, 60.0, 80.0])
+        vel = np.array([10.0, 4.0, 0.0])
+        fa = self._make_linear_fragment(str(uuid.uuid4()), [0.0, 1.0, 2.0], p0, vel)
+        fb = self._make_linear_fragment(str(uuid.uuid4()), [5.0, 6.0, 7.0], p0, vel)
+
+        # Native mode: strictly 6 native timestamps (no synthetic ticks in [2.0 s, 5.0 s])
+        nat_tracks, _ = postprocess_tracks([fa, fb], time_interpolation=False)
+        self.assertEqual(len(nat_tracks), 1)
+        self.assertEqual(nat_tracks[0].timestamps_ns.size, 6)
+        nat_emissions = nat_tracks[0].to_native_emissions()
+        self.assertEqual(len(nat_emissions), 6)
+
+        # 100 ms grid mode: 71 slots spanning 0.0 s .. 7.0 s inclusive (bridging the 2..5 s gap smoothly)
+        wb_g, slots_g = build_synthetic_grid(self.t0_ns, self.t0_ns + 7_000_000_000, step_ms=100)
+        slot_ts = [sl.timestamp_ns for sl in slots_g]
+        grid_tracks, _ = postprocess_tracks([fa, fb], time_interpolation=True, grid_timestamps_ns=slot_ts)
+        self.assertEqual(len(grid_tracks), 1)
+        self.assertEqual(grid_tracks[0].timestamps_ns.size, len(slots_g))
+        by_slot = grid_tracks[0].to_grid_samples_by_slot(slot_ts)
+        self.assertEqual(len(by_slot), len(slots_g))
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            nat_xlsx = tmp / "nat.xlsx"
+            grd_xlsx = tmp / "grd.xlsx"
+            st_n = write_native_tracks_workbook(nat_emissions, frame, nat_xlsx, conf_threshold=0.30)
+            st_g = write_submission_workbook(wb_g, slots_g, by_slot, frame, grd_xlsx, conf_threshold=0.30)
+            self.assertEqual(st_n["total_output_rows"], 6)
+            self.assertEqual(st_g["empty_timestamps"], 0)
+            self.assertEqual(st_g["total_output_rows"], len(slots_g))
+
+
+# =============================================================================
+# 24. v3.2 SPACE-TIME OUTLIER EXPLORATION MODULE (2 TESTS)
+# =============================================================================
+class TestExploreSpacetimeOutliersEDA(unittest.TestCase):
+    def _build_synthetic_eda_zip(self, zip_path: Path) -> None:
+        lat0, lon0, h0 = 51.513729, 5.840705, 74.75
+        frame = LocalNEUFrame(lat0, lon0, h0)
+        t0_ns = 1_726_471_620_000_000_000
+
+        gt_lines = ["timestamp,latitude,longitude,altitude,geo_altitude"]
+        egoi_lines = [
+            "timestamp,sensor_location_x,sensor_location_y,sensor_location_z,"
+            "location_x,location_y,location_z,location_coordinateSystem,speed,objectId,confidence"
+        ]
+        uxyj_lines = [
+            "timestamp,sensor_location_x,sensor_location_y,sensor_location_z,"
+            "location_x,location_y,location_z,location_coordinateSystem,speed,objectId,confidence"
+        ]
+        njql_lines = [
+            "timestamp,sensor_location_x,sensor_location_y,sensor_location_z,"
+            "rangeBearing_range,rangeBearing_azimuth,rangeBearing_elevation,rangeBearing_coordinateSystem,objectId"
+        ]
+        orfh_lines = [
+            "timestamp,sensor_location_x,sensor_location_y,sensor_location_z,"
+            "rangeBearing_azimuth,rangeBearing_coordinateSystem,objectId"
+        ]
+
+        rng = np.random.default_rng(101)
+        for k in range(90):
+            ts = t0_ns + k * 500_000_000
+            t_s = 0.5 * k
+            n_uav = 150.0 + 10.0 * t_s
+            e_uav = -80.0 + 4.0 * t_s
+            u_uav = 65.0 + 0.3 * t_s
+            lla_gt = frame.neu_to_lla(np.array([n_uav, e_uav, u_uav]))
+            gt_lines.append(f"{ts},{lla_gt[0]:.8f},{lla_gt[1]:.8f},{lla_gt[2]:.3f},{lla_gt[2]:.3f}")
+
+            # Mislabeled LAT_LNG_DEG_M storing (lon, lat) + exact duplicate every 10th step
+            lla_obs = frame.neu_to_lla(
+                np.array([n_uav + rng.normal(0, 2.0), e_uav + rng.normal(0, 2.0), u_uav + rng.normal(0, 1.5)])
+            )
+            row_egoi = (
+                f"{ts},{lon0:.8f},{lat0:.8f},{h0:.2f},"
+                f"{lla_obs[1]:.8f},{lla_obs[0]:.8f},{lla_obs[2]:.3f},LAT_LNG_DEG_M,11.2,OBJ_UAV,0.92"
+            )
+            egoi_lines.append(row_egoi)
+            if k % 10 == 0:
+                egoi_lines.append(row_egoi)  # exact duplicate
+
+            # Scattered radar background points + out-of-envelope airliners (alt > 2000 m, range > 8 km)
+            bg_neu = np.array([rng.uniform(-900, 900), rng.uniform(-900, 900), rng.uniform(30, 350)])
+            bg_lla = frame.neu_to_lla(bg_neu)
+            egoi_lines.append(
+                f"{ts + 100_000_000},{lon0:.8f},{lat0:.8f},{h0:.2f},"
+                f"{bg_lla[1]:.8f},{bg_lla[0]:.8f},{bg_lla[2]:.3f},LAT_LNG_DEG_M,14.0,OBJ_BG_{k},0.55"
+            )
+            if k < 15:
+                air_lla = frame.neu_to_lla(np.array([9500.0, 4000.0, 2400.0]))
+                egoi_lines.append(
+                    f"{ts + 200_000_000},{lon0:.8f},{lat0:.8f},{h0:.2f},"
+                    f"{air_lla[1]:.8f},{air_lla[0]:.8f},{air_lla[2]:.3f},LAT_LNG_DEG_M,185.0,OBJ_AIR,0.80"
+                )
+
+            # Consecutive frozen-hold rows on UXYJ (identical xyz across 6 consecutive timestamps)
+            frz_lla = frame.neu_to_lla(np.array([300.0 + 25.0 * (k // 6), 200.0, 80.0]))
+            uxyj_lines.append(
+                f"{ts + 50_000_000},{lon0:.8f},{lat0:.8f},{h0:.2f},"
+                f"{frz_lla[1]:.8f},{frz_lla[0]:.8f},{frz_lla[2]:.3f},LAT_LNG_DEG_M,0.2,OBJ_HOLD,0.85"
+            )
+
+            # Placeholder constant-range camera NJQL (range = 1.00 m) & angle-only ORFH
+            njql_lines.append(f"{ts},{lon0:.8f},{lat0:.8f},{h0:.2f},1.00,35.0,12.0,DEGREES_M,CAM1")
+            orfh_lines.append(f"{ts},{lon0:.8f},{lat0:.8f},{h0:.2f},42.5,DEGREES,RF1")
+
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            base = "Testing datasets/Scenario 3/Iteration 1"
+            zf.writestr(
+                f"{base}/GroundTruthData/DroneTag_RED_240916_1055_1122_FPV.csv",
+                "\n".join(gt_lines) + "\n",
+            )
+            zf.writestr(
+                f"{base}/SensorData/Delta_EGOI_RADAR_240916_1103_1125.csv",
+                "\n".join(egoi_lines) + "\n",
+            )
+            zf.writestr(
+                f"{base}/SensorData/Charlie_UXYJ_RADAR_240916_1103_1125.csv",
+                "\n".join(uxyj_lines) + "\n",
+            )
+            zf.writestr(
+                f"{base}/SensorData/Alpha_NJQL_CAMERA_240916_1055_1122.csv",
+                "\n".join(njql_lines) + "\n",
+            )
+            zf.writestr(
+                f"{base}/SensorData/Delta_ORFH_PASSIVE-RF_240916_1055_1123.csv",
+                "\n".join(orfh_lines) + "\n",
+            )
+
+    def test_eda_zip_ingest_placeholder_camera_skip_and_monotonic_knn_curve(self) -> None:
+        eda_mod, _ = _resolve_eda_module_and_script()
+        with tempfile.TemporaryDirectory() as td:
+            zp = Path(td) / "Testing_datasets.zip"
+            self._build_synthetic_eda_zip(zp)
+
+            ds = eda_mod.DataSource(zp)
+            try:
+                eps = eda_mod.discover_episodes(ds)
+                self.assertIn((3, 1), eps)
+                sensor_df, gt_df, inv_df, origin_lla = eda_mod.load_episode(ds, eps[(3, 1)])
+            finally:
+                ds.close()
+
+            self.assertAlmostEqual(origin_lla[0], 51.513729, delta=0.02)
+            self.assertAlmostEqual(origin_lla[1], 5.840705, delta=0.02)
+            inv_status = dict(zip(inv_df["sensor_id"], inv_df["status"]))
+            self.assertEqual(inv_status["NJQL"], "placeholder_const_range")
+            self.assertEqual(inv_status["ORFH"], "angle_only_no_range")
+            self.assertEqual(inv_status["EGOI"], "loaded")
+
+            gated_df, gate_stats = eda_mod.apply_domain_gate(
+                sensor_df, max_range_m=5000.0, min_alt_m=-50.0, max_alt_m=1000.0, max_speed_mps=60.0
+            )
+            self.assertEqual(gate_stats["dropped_any"], 15)
+
+            collapsed_df, n_frz = eda_mod.collapse_consecutive_frozen(gated_df, eps_m=0.05)
+            self.assertGreaterEqual(n_frz, 70)
+
+            pts = np.column_stack([
+                collapsed_df["n_m"].to_numpy(),
+                collapsed_df["e_m"].to_numpy(),
+                collapsed_df["u_m"].to_numpy(),
+                12.0 * collapsed_df["t_rel_s"].to_numpy(),
+            ])
+            gt_mask = eda_mod.compute_gt_match_mask(collapsed_df.reset_index(drop=True), gt_df)
+            curve_df, _ = eda_mod.sweep_clustering_vs_removed(
+                pts, method="knn", k_nn=8, max_remove_frac=0.45, n_steps=16, gt_matched=gt_mask, seed=42
+            )
+            med_knn = curve_df["median_knn_dist"].to_numpy(dtype=np.float64)
+            # Zero upward steps across deterministic full-cKDTree peel
+            self.assertEqual(int(np.sum(np.diff(med_knn) > 1e-9)), 0)
+
+    def test_eda_cli_end_to_end_csv_and_180dpi_png_artifacts(self) -> None:
+        _, script_path = _resolve_eda_module_and_script()
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            zp = tmp / "Testing_datasets.zip"
+            out_dir = tmp / "eda_out"
+            self._build_synthetic_eda_zip(zp)
+
+            proc = subprocess.run(
+                [
+                    sys.executable, str(script_path),
+                    "--input", str(zp),
+                    "--scenario", "3",
+                    "--iteration", "1",
+                    "--out-dir", str(out_dir),
+                    "--n-steps", "12",
+                    "--k-nn", "8",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+
+            expected_files = [
+                "sensor_inventory_s3i1_dyn.csv",
+                "clustering_curve_s3i1_dyn.csv",
+                "eda_summary_s3i1_dyn.csv",
+                "clustering_vs_removed_outliers_s3i1_dyn.png",
+                "spacetime_3d_and_projections_s3i1_dyn.png",
+                "sensor_timeline_and_outliers_s3i1_dyn.png",
+                "outlier_score_distribution_s3i1_dyn.png",
+            ]
+            for fn in expected_files:
+                fp = out_dir / fn
+                self.assertTrue(fp.is_file() and fp.stat().st_size > 150, msg=f"Missing or empty EDA output: {fp}")
 
 
 if __name__ == "__main__":

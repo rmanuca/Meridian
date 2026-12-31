@@ -2,15 +2,16 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
+import dataclasses
 from dataclasses import asdict, is_dataclass, replace
+import inspect
 import json
 import math
 from pathlib import Path
 import shutil
 import sys
-from os.path import join
 import tempfile
-from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, cast
 import warnings
 import zipfile
 
@@ -46,7 +47,13 @@ from stage1.models import (
     IngestionMode,
     TrainedModelArtifact,
 )
-from stage2.preprocess import PreprocessConfig, sanitize_and_harmonize, score_and_mask_clutter
+from stage2.preprocess import (
+    PreprocessConfig,
+    normalize_friendly_serial,
+    prune_low_utility_outliers,
+    sanitize_and_harmonize,
+    score_and_mask_clutter,
+)
 from stage3.attributes import (
     CLASSIFICATION_ENUM,
     FREQ_BAND_ENUM,
@@ -54,6 +61,13 @@ from stage3.attributes import (
     PROTOCOL_ENUM,
     SERIAL_NUMBER_ENUM,
     UAV_MODEL_ENUM,
+)
+from stage3.postprocess import (
+    PostprocessConfig,
+    PostprocessReport,
+    TrackFragment,
+    postprocess_tracks,
+    write_postprocess_report,
 )
 from stage3.tracker import (
     MultiTargetTracker,
@@ -81,9 +95,14 @@ def _sanitize_for_json(obj: Any) -> Any:
         return str(obj)
     if isinstance(obj, np.ndarray):
         return _sanitize_for_json(obj.tolist())
-    if isinstance(obj, dict):
+    if hasattr(obj, "to_dict") and callable(obj.to_dict):
+        try:
+            return _sanitize_for_json(obj.to_dict())
+        except TypeError:
+            pass
+    if isinstance(obj, Mapping):
         return {str(k): _sanitize_for_json(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple, set)):
+    if isinstance(obj, (list, tuple, set, frozenset)):
         return [_sanitize_for_json(v) for v in obj]
     if is_dataclass(obj) and not isinstance(obj, type):
         return _sanitize_for_json(asdict(obj))
@@ -95,7 +114,7 @@ def _json_dumps(payload: Any) -> str:
 
 
 def _clone_measurements(measurements: Sequence[CanonicalMeasurement]) -> List[CanonicalMeasurement]:
-    """Deep-copy mutable arrays and flag lists on CanonicalMeasurement before Stage 2 mutation."""
+    """Deep-copy mutable arrays, metadata dicts, and flag lists on CanonicalMeasurement before Stage 2 mutation."""
     cloned: List[CanonicalMeasurement] = []
     for m in measurements:
         fields = dict(m.__dict__)
@@ -109,8 +128,66 @@ def _clone_measurements(measurements: Sequence[CanonicalMeasurement]) -> List[Ca
             fields["reported_stds"] = fields["reported_stds"].copy()
         if "preprocess_flags" in fields and fields["preprocess_flags"] is not None:
             fields["preprocess_flags"] = list(fields["preprocess_flags"])
+        if "metadata" in fields and isinstance(fields["metadata"], dict):
+            fields["metadata"] = dict(fields["metadata"])
         cloned.append(CanonicalMeasurement(**fields))
     return cloned
+
+
+def _extract_friendly_serials(friendly_priors: Optional[Any]) -> Set[str]:
+    """Extract whitespace-normalized uppercase serial strings from FriendlyUASPriors / FriendDroneList."""
+    serials: Set[str] = set()
+    if friendly_priors is None:
+        return serials
+
+    ignored = {"", "unknown", "not applicable", "n/a", "na", "none", "null", "nan", "-"}
+
+    def _add(raw_val: Any) -> None:
+        if raw_val is None or isinstance(raw_val, bool):
+            return
+        sn = normalize_friendly_serial(raw_val).strip("\"'").strip()
+        if len(sn) >= 4 and sn.lower() not in ignored:
+            serials.add(sn.upper())
+
+    def _iter_items(val: Any) -> Iterable[Any]:
+        if val is None or isinstance(val, bool):
+            return ()
+        if isinstance(val, (str, bytes, Mapping)):
+            return (val,)
+        if isinstance(val, Iterable):
+            return val
+        return (val,)
+
+    def _harvest(node: Any) -> None:
+        if node is None or isinstance(node, bool):
+            return
+        if isinstance(node, str):
+            _add(node)
+            return
+        if isinstance(node, Mapping):
+            for raw_k, val in node.items():
+                if val is None or isinstance(val, bool):
+                    continue
+                k = str(raw_k).strip().lower()
+                if any(tok in k for tok in ("entr", "record", "row", "drone", "item", "platform_list")):
+                    for sub in _iter_items(val):
+                        _harvest(sub)
+                elif "serial" in k or k in {"sn", "sns", "uas_id", "drone_id"}:
+                    for sub in _iter_items(val):
+                        _add(sub)
+            return
+        if is_dataclass(node) and not isinstance(node, type):
+            _harvest({f.name: getattr(node, f.name) for f in dataclasses.fields(node)})
+            return
+        if isinstance(node, (set, frozenset, list, tuple)):
+            for item in node:
+                _harvest(item)
+            return
+        if hasattr(node, "__dict__") and not isinstance(node, type):
+            _harvest(vars(node))
+
+    _harvest(friendly_priors)
+    return serials
 
 
 def _partition_scans_homogeneous(
@@ -302,6 +379,8 @@ def _select_calibration_for_scenario(
     scen_entry = per_scen.get(scenario_id)
     if scen_entry is None:
         scen_entry = per_scen.get(str(scenario_id))
+    if scen_entry is None:
+        scen_entry = per_scen.get(f"scenario_{scenario_id}")
     scen_cal = _coerce_cal_dict(scen_entry)
     global_cal = _coerce_cal_dict(getattr(artifact, "global_cal_params", None))
 
@@ -323,7 +402,11 @@ def _select_calibration_for_scenario(
     return noise_only_global, False
 
 
-def _extract_dataclass_overrides(artifact: Optional[TrainedModelArtifact], attr_names: Sequence[str], cls: Any) -> Dict[str, Any]:
+def _extract_dataclass_overrides(
+    artifact: Optional[TrainedModelArtifact],
+    attr_names: Sequence[str],
+    cls: Any,
+) -> Dict[str, Any]:
     if artifact is None or not hasattr(cls, "__dataclass_fields__"):
         return {}
     valid_fields = set(cls.__dataclass_fields__.keys())
@@ -340,22 +423,50 @@ def _extract_dataclass_overrides(artifact: Optional[TrainedModelArtifact], attr_
     return {}
 
 
+def _set_first_matching_field(
+    kw: Dict[str, Any],
+    valid_fields: Set[str],
+    candidates: Sequence[str],
+    value: Any,
+) -> None:
+    for name in candidates:
+        if name in valid_fields:
+            kw[name] = value
+            return
+
+
 def _build_preprocess_config(
     artifact: Optional[TrainedModelArtifact],
     args: argparse.Namespace,
     eff_geoid_m: Optional[float],
 ) -> PreprocessConfig:
+    """
+    Construct v3.2 PreprocessConfig for CLI runs:
+    explicitly flips backward-compatible PreprocessConfig defaults
+    (`enable_domain_gate=False`, `enable_utility_pruning=False`) to `True` unless disabled via CLI.
+    """
+    valid_fields = set(PreprocessConfig.__dataclass_fields__.keys())
     kw = _extract_dataclass_overrides(
         artifact,
         ("preprocess_cfg", "preprocess_config"),
         PreprocessConfig,
     )
-    kw["apply_msl_to_wgs84"] = not args.disable_msl_harmonization
-    kw["geoid_undulation_m"] = eff_geoid_m
-    kw["enable_static_clutter_map"] = not args.disable_static_clutter_map
-    kw["drop_lost_state"] = not args.preserve_lost_cues
-    kw["drop_quarantined"] = args.drop_quarantined
-    return PreprocessConfig(**kw)
+    _set_first_matching_field(kw, valid_fields, ("apply_msl_to_wgs84",), not getattr(args, "disable_msl_harmonization", False))
+    _set_first_matching_field(kw, valid_fields, ("geoid_undulation_m",), eff_geoid_m)
+    _set_first_matching_field(kw, valid_fields, ("enable_static_clutter_map",), not getattr(args, "disable_static_clutter_map", False))
+    _set_first_matching_field(kw, valid_fields, ("drop_lost_state",), not getattr(args, "preserve_lost_cues", False))
+    _set_first_matching_field(kw, valid_fields, ("drop_quarantined",), bool(getattr(args, "drop_quarantined", False)))
+
+    # v3.2 domain gate, mirror-swap override, and Pass C utility pruning CLI overrides
+    _set_first_matching_field(kw, valid_fields, ("enable_domain_gate",), not getattr(args, "disable_domain_gate", False))
+    _set_first_matching_field(kw, valid_fields, ("domain_max_range_m", "max_range_m"), float(getattr(args, "max_range_m", 5000.0)))
+    _set_first_matching_field(kw, valid_fields, ("domain_min_alt_m", "min_alt_m"), float(getattr(args, "min_alt_m", -50.0)))
+    _set_first_matching_field(kw, valid_fields, ("domain_max_alt_m", "max_alt_m"), float(getattr(args, "max_alt_m", 1000.0)))
+    _set_first_matching_field(kw, valid_fields, ("domain_max_speed_mps", "max_speed_mps"), float(getattr(args, "max_speed_mps", 60.0)))
+    _set_first_matching_field(kw, valid_fields, ("enable_utility_pruning",), not getattr(args, "disable_utility_pruning", False))
+    _set_first_matching_field(kw, valid_fields, ("force_swap_lat_lon", "swap_lat_lon"), bool(getattr(args, "swap_lat_lon", False)))
+
+    return PreprocessConfig(**{k: v for k, v in kw.items() if k in valid_fields})
 
 
 def _build_tracker_config(
@@ -369,24 +480,26 @@ def _build_tracker_config(
         ("tracker_cfg", "tracker_config"),
         TrackerConfig,
     )
-    kw["smoothing_mode"] = args.smoothing if args.time_interpolation else "none"
-    kw["smoothing_lag_s"] = args.lag_s
-    kw["smooth_attributes"] = not args.causal_attributes
-    kw["retroactive_confirm_export"] = args.retroactive_confirm
+    time_interp = bool(getattr(args, "time_interpolation", False))
+    disable_pp = bool(getattr(args, "disable_track_postprocess", False))
+    smoothing_arg = str(getattr(args, "smoothing", "none"))
+    kw["smoothing_mode"] = (
+        smoothing_arg
+        if (time_interp and disable_pp)
+        else ("none" if not time_interp else smoothing_arg)
+    )
+    kw["smoothing_lag_s"] = float(getattr(args, "lag_s", 2.0))
+    kw["smooth_attributes"] = not bool(getattr(args, "causal_attributes", False))
+    kw["retroactive_confirm_export"] = bool(getattr(args, "retroactive_confirm", False))
     if "conf_threshold" in TrackerConfig.__dataclass_fields__:
         kw["conf_threshold"] = (
             min(float(conf_threshold), 0.05) if is_labeled_split else float(conf_threshold)
         )
 
-    # Reconstruct nested dataclass fields that were flattened to dicts by asdict()
     for field_name, field_obj in TrackerConfig.__dataclass_fields__.items():
         if field_name in kw and isinstance(kw[field_name], dict):
-            # Try to reconstruct using the field's declared type
-            from stage3.tracker import TrackerConfig as TC
             ann = field_obj.type
-            # Check if the annotation refers to a dataclass
             if isinstance(ann, str):
-                # Resolve common nested config types
                 nested_cls = None
                 for candidate in ("IMMConfig", "IMMUKFConfig", "ImmConfig"):
                     try:
@@ -405,6 +518,345 @@ def _build_tracker_config(
                         pass
 
     return TrackerConfig(**kw)
+
+
+def _build_postprocess_config(
+    artifact: Optional[TrainedModelArtifact],
+    args: argparse.Namespace,
+    trk_cfg: Optional[TrackerConfig] = None,
+    friendly_serials: Iterable[str] = (),
+) -> PostprocessConfig:
+    """Build Stage 3.5 PostprocessConfig from artifact defaults + v3.2 CLI flags + FriendDroneList serials."""
+    valid_fields = set(PostprocessConfig.__dataclass_fields__.keys())
+    kw = _extract_dataclass_overrides(
+        artifact,
+        ("postprocess_cfg", "postprocess_config"),
+        PostprocessConfig,
+    )
+    _set_first_matching_field(
+        kw,
+        valid_fields,
+        ("enabled", "enable_track_postprocess", "enable_postprocess"),
+        not bool(getattr(args, "disable_track_postprocess", False)),
+    )
+    _set_first_matching_field(
+        kw,
+        valid_fields,
+        ("stitch_max_gap_s", "max_gap_s"),
+        float(getattr(args, "stitch_max_gap_s", 15.0)),
+    )
+    _set_first_matching_field(
+        kw,
+        valid_fields,
+        ("stitch_max_overlap_s", "max_overlap_s"),
+        float(getattr(args, "stitch_max_overlap_s", 1.5)),
+    )
+    _set_first_matching_field(
+        kw,
+        valid_fields,
+        ("stitch_max_dist_m", "max_dist_m"),
+        float(getattr(args, "stitch_max_dist_m", 450.0)),
+    )
+    _set_first_matching_field(
+        kw,
+        valid_fields,
+        ("stitch_fit_rmse_m", "fit_rmse_m", "max_fit_rmse_m"),
+        float(getattr(args, "stitch_fit_rmse_m", 45.0)),
+    )
+    _set_first_matching_field(
+        kw,
+        valid_fields,
+        ("post_smooth_stitched", "joint_smooth_stitched", "refit_stitched"),
+        bool(getattr(args, "post_smooth_stitched", False)),
+    )
+    _set_first_matching_field(
+        kw,
+        valid_fields,
+        ("min_track_duration_s", "min_duration_s"),
+        float(getattr(args, "min_track_duration_s", 4.0)),
+    )
+    _set_first_matching_field(
+        kw,
+        valid_fields,
+        ("min_track_hits", "min_hits"),
+        int(getattr(args, "min_track_hits", 4)),
+    )
+    _set_first_matching_field(
+        kw,
+        valid_fields,
+        ("friendly_serials",),
+        frozenset(friendly_serials),
+    )
+    if trk_cfg is not None:
+        _set_first_matching_field(
+            kw,
+            valid_fields,
+            ("class_conf_threshold",),
+            float(trk_cfg.class_conf_threshold),
+        )
+        _set_first_matching_field(
+            kw,
+            valid_fields,
+            ("id_conf_threshold",),
+            float(trk_cfg.id_conf_threshold),
+        )
+        _set_first_matching_field(
+            kw,
+            valid_fields,
+            ("max_export_cov_trace_m2",),
+            float(trk_cfg.max_export_cov_trace_m2),
+        )
+        _set_first_matching_field(
+            kw,
+            valid_fields,
+            ("clutter_suppress_threshold",),
+            float(trk_cfg.clutter_suppress_threshold),
+        )
+    return PostprocessConfig(**{k: v for k, v in kw.items() if k in valid_fields})
+
+
+def _compute_campaign_origin_prior(
+    episodes: Sequence[IngestedEpisode],
+) -> Optional[Tuple[float, float, float]]:
+    """Compute median (lat0_deg, lon0_deg, alt0_m) origin across training episodes for test-mode validation."""
+    lats: List[float] = []
+    lons: List[float] = []
+    alts: List[float] = []
+    for ep in episodes:
+        fr = getattr(ep, "frame", None)
+        if fr is None:
+            continue
+        lat0 = getattr(fr, "origin_lat_deg", getattr(fr, "lat0_deg", getattr(fr, "lat0", None)))
+        lon0 = getattr(fr, "origin_lon_deg", getattr(fr, "lon0_deg", getattr(fr, "lon0", None)))
+        alt0 = getattr(fr, "origin_alt_m", getattr(fr, "alt0_m", getattr(fr, "alt0", 0.0)))
+        if lat0 is not None and lon0 is not None and np.isfinite(float(lat0)) and np.isfinite(float(lon0)):
+            lats.append(float(lat0))
+            lons.append(float(lon0))
+            alts.append(float(alt0) if (alt0 is not None and np.isfinite(float(alt0))) else 0.0)
+    if not lats:
+        return None
+    return (
+        float(np.median(lats)),
+        float(np.median(lons)),
+        float(np.median(alts)),
+    )
+
+
+def _extract_origin_prior_from_artifact(
+    artifact: Optional[TrainedModelArtifact],
+) -> Optional[Tuple[float, float, float]]:
+    if artifact is None:
+        return None
+    for attr in ("train_origin_lla_prior", "origin_lla_prior", "campaign_origin_lla"):
+        val = getattr(artifact, attr, None)
+        if isinstance(val, (tuple, list)) and len(val) >= 2:
+            try:
+                lat0 = float(val[0])
+                lon0 = float(val[1])
+                alt0 = float(val[2]) if len(val) >= 3 and val[2] is not None else 0.0
+                if math.isfinite(lat0) and math.isfinite(lon0):
+                    return (lat0, lon0, alt0 if math.isfinite(alt0) else 0.0)
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def _attach_origin_prior_to_artifact(
+    artifact: TrainedModelArtifact,
+    origin_prior: Optional[Tuple[float, float, float]],
+) -> TrainedModelArtifact:
+    if origin_prior is None:
+        return artifact
+    if is_dataclass(artifact) and "train_origin_lla_prior" in getattr(artifact, "__dataclass_fields__", {}):
+        current = getattr(artifact, "train_origin_lla_prior", None)
+        if current is None:
+            try:
+                return replace(artifact, train_origin_lla_prior=origin_prior)
+            except Exception:
+                pass
+    return artifact
+
+
+def _invoke_prune_low_utility_outliers(
+    measurements: List[CanonicalMeasurement],
+    *,
+    pre_cfg: PreprocessConfig,
+    pre_report: Any,
+    frame: LocalNEUFrame,
+    friendly_serials: Set[str],
+) -> Tuple[List[CanonicalMeasurement], Any, Dict[str, Any]]:
+    """
+    Invoke Stage 2 Pass C (`prune_low_utility_outliers`) forwarding all `utility_*` thresholds
+    from `PreprocessConfig` and updating `pre_report.utility_pruning_stats`.
+    """
+    n_before = len(measurements)
+    pruned_meas, util_stats = prune_low_utility_outliers(
+        measurements,
+        frame=frame,
+        k_nn=pre_cfg.utility_k_nn,
+        v_ref_mps=pre_cfg.utility_v_ref_mps,
+        iso_min_dist_m=pre_cfg.utility_iso_min_dist_m,
+        iso_quantile=pre_cfg.utility_iso_quantile,
+        corridor_dt_s=pre_cfg.utility_corridor_dt_s,
+        corridor_vmax_mps=pre_cfg.utility_corridor_vmax_mps,
+        corridor_vu_max_mps=pre_cfg.utility_corridor_vu_max_mps,
+        corridor_d0_m=pre_cfg.utility_corridor_d0_m,
+        corridor_u0_m=pre_cfg.utility_corridor_u0_m,
+        min_corridor_neighbors=pre_cfg.utility_min_corridor_neighbors,
+        friendly_serials=friendly_serials,
+    )
+    if hasattr(pre_report, "utility_pruning_stats"):
+        pre_report.utility_pruning_stats = dict(util_stats)
+    if hasattr(pre_report, "output_events"):
+        pre_report.output_events = len(pruned_meas)
+    if hasattr(pre_report, "dropped_counts") and isinstance(pre_report.dropped_counts, dict):
+        dropped_low = int(util_stats.get("dropped_low_utility_outliers", 0))
+        if dropped_low > 0:
+            pre_report.dropped_counts["low_utility_outlier"] = (
+                int(pre_report.dropped_counts.get("low_utility_outlier", 0)) + dropped_low
+            )
+
+    n_after = len(pruned_meas)
+    summary: Dict[str, Any] = {
+        "enabled": True,
+        "input_measurements": int(n_before),
+        "retained_measurements": int(n_after),
+        "pruned_measurements": int(max(n_before - n_after, 0)),
+        "friendly_serials_count": int(len(friendly_serials)),
+        **dict(util_stats),
+    }
+    return pruned_meas, pre_report, summary
+
+
+def _invoke_postprocess_tracks(
+    fragments: Sequence[TrackFragment],
+    *,
+    post_cfg: PostprocessConfig,
+    trk_cfg: TrackerConfig,
+    cal_params: Dict[str, SensorCalibrationParams],
+    friendly_priors: Optional[FriendlyUASPriors],
+    friendly_serials: Set[str],
+    frame: LocalNEUFrame,
+    time_interpolation: bool,
+    grid_timestamps_ns: Optional[Sequence[int]],
+) -> Tuple[List[TrackFragment], Any]:
+    """
+    Invoke Stage 3.5 `postprocess_tracks(...)` matching its declared parameter signature and
+    returning `(consolidated_fragments, postprocess_report)`.
+    """
+    sig = inspect.signature(postprocess_tracks)
+    params = sig.parameters
+
+    candidate_kw: Dict[str, Any] = {
+        "config": post_cfg,
+        "cfg": post_cfg,
+        "post_cfg": post_cfg,
+        "postprocess_cfg": post_cfg,
+        "tracker_cfg": trk_cfg,
+        "cal_params": cal_params,
+        "friendly_priors": friendly_priors,
+        "friendly_serials": friendly_serials,
+        "frame": frame,
+        "time_interpolation": bool(time_interpolation),
+        "grid_timestamps_ns": list(grid_timestamps_ns) if grid_timestamps_ns is not None else None,
+    }
+    call_kw: Dict[str, Any] = {}
+    pos_names = [
+        p.name
+        for p in params.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    first_param = pos_names[0] if pos_names else ""
+    for k, v in candidate_kw.items():
+        if k in params and k != first_param:
+            call_kw[k] = v
+
+    res = postprocess_tracks(list(fragments), **call_kw)
+    if isinstance(res, tuple) and len(res) >= 2:
+        return list(res[0]), res[1]
+    if isinstance(res, list):
+        return res, None
+    surviving = getattr(res, "tracks", getattr(res, "fragments", getattr(res, "surviving_tracks", [])))
+    report = getattr(res, "report", res)
+    return list(surviving), report
+
+
+def _write_postprocess_sidecar(report: Any, out_post_path: Path, fallback_payload: Dict[str, Any]) -> None:
+    out_post_path.parent.mkdir(parents=True, exist_ok=True)
+    if report is not None and callable(write_postprocess_report):
+        try:
+            write_postprocess_report(report, out_post_path)
+            if out_post_path.is_file():
+                return
+        except TypeError:
+            try:
+                write_postprocess_report(out_post_path, report)
+                if out_post_path.is_file():
+                    return
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    payload = report if report is not None else fallback_payload
+    out_post_path.write_text(_json_dumps(payload), encoding="utf-8")
+
+
+def _fragments_to_native_emissions(
+    fragments: Sequence[Any],
+    trk_cfg: TrackerConfig,
+) -> List[Any]:
+    """Convert consolidated Stage 3.5 TrackFragments into sorted native-timestamp emissions."""
+    native_samples: List[Any] = []
+    for frag in fragments:
+        fn = getattr(frag, "to_native_emissions", None)
+        if not callable(fn):
+            continue
+        sig = inspect.signature(fn)
+        kw: Dict[str, Any] = {}
+        for k, v in (
+            ("class_conf_threshold", trk_cfg.class_conf_threshold),
+            ("id_conf_threshold", trk_cfg.id_conf_threshold),
+            ("max_export_cov_trace_m2", trk_cfg.max_export_cov_trace_m2),
+            ("clutter_suppress_threshold", trk_cfg.clutter_suppress_threshold),
+        ):
+            if k in sig.parameters:
+                kw[k] = v
+        emitted = fn(**kw)
+        if emitted:
+            native_samples.extend(emitted)
+    native_samples.sort(key=lambda s: int(getattr(s, "timestamp_ns", 0)))
+    return native_samples
+
+
+def _fragments_to_grid_samples_by_slot(
+    fragments: Sequence[Any],
+    slot_ts: Sequence[int],
+    trk_cfg: TrackerConfig,
+) -> Dict[int, List[Any]]:
+    """Convert consolidated Stage 3.5 TrackFragments onto 100 ms UTC grid slots."""
+    merged_by_slot: Dict[int, List[Any]] = {}
+    for frag in fragments:
+        fn = getattr(frag, "to_grid_samples_by_slot", None)
+        if not callable(fn):
+            continue
+        sig = inspect.signature(fn)
+        kw: Dict[str, Any] = {}
+        for k, v in (
+            ("class_conf_threshold", trk_cfg.class_conf_threshold),
+            ("id_conf_threshold", trk_cfg.id_conf_threshold),
+            ("max_export_cov_trace_m2", trk_cfg.max_export_cov_trace_m2),
+            ("clutter_suppress_threshold", trk_cfg.clutter_suppress_threshold),
+            ("max_coast_s", trk_cfg.max_coast_s),
+        ):
+            if k in sig.parameters:
+                kw[k] = v
+        frag_slots = fn(slot_ts, **kw)
+        if isinstance(frag_slots, Mapping):
+            for slot_idx, items in frag_slots.items():
+                if items:
+                    merged_by_slot.setdefault(int(slot_idx), []).extend(items)
+    return merged_by_slot
 
 
 def _materialize_template_for_episode(
@@ -456,13 +908,13 @@ def _load_friendly_priors_if_needed(
     """Retrieve FriendlyUASPriors parsed by ingest_episode or parse FriendDroneList members if present."""
     for attr_name in ("friendly_uas_priors", "friend_priors"):
         existing = getattr(episode, attr_name, None)
-        if existing is not None:
+        if existing is not None and not getattr(existing, "is_empty", False):
             return existing
 
     desc = getattr(episode, "descriptor", None)
     members = getattr(desc, "friend_drone_list_members", ()) if desc is not None else ()
     if not members:
-        return None
+        return getattr(episode, "friend_priors", None)
 
     import stage1.ingest as s1_ingest
 
@@ -473,10 +925,15 @@ def _load_friendly_priors_if_needed(
                 return loader(desc, _open_zf=shared_zf)
             except TypeError:
                 return loader(desc)
-    return None
+    return getattr(episode, "friend_priors", None)
 
 
-def _save_trained_artifact(artifact: TrainedModelArtifact, out_path: Path) -> None:
+def _save_trained_artifact(
+    artifact: TrainedModelArtifact,
+    out_path: Path,
+    *,
+    origin_lla_prior: Optional[Tuple[float, float, float]] = None,
+) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if hasattr(artifact, "to_json") and callable(artifact.to_json):
         try:
@@ -485,21 +942,59 @@ def _save_trained_artifact(artifact: TrainedModelArtifact, out_path: Path) -> No
             res = artifact.to_json()
         if isinstance(res, str) and not out_path.is_file():
             out_path.write_text(res, encoding="utf-8")
+        if origin_prior := (origin_lla_prior or _extract_origin_prior_from_artifact(artifact)):
+            try:
+                payload = json.loads(out_path.read_text(encoding="utf-8"))
+                if isinstance(payload, dict) and payload.get("train_origin_lla_prior") is None:
+                    payload["train_origin_lla_prior"] = list(origin_prior)
+                    out_path.write_text(_json_dumps(payload), encoding="utf-8")
+            except Exception:
+                pass
         return
-    out_path.write_text(_json_dumps(asdict(artifact)), encoding="utf-8")
+
+    payload = asdict(artifact) if is_dataclass(artifact) else dict(vars(artifact))
+    if origin_lla_prior is not None and payload.get("train_origin_lla_prior") is None:
+        payload["train_origin_lla_prior"] = list(origin_lla_prior)
+    out_path.write_text(_json_dumps(payload), encoding="utf-8")
 
 
-def _load_trained_artifact(model_path: Path) -> TrainedModelArtifact:
+def _load_trained_artifact(
+    model_path: Path,
+) -> Tuple[TrainedModelArtifact, Optional[Tuple[float, float, float]]]:
+    raw_text = model_path.read_text(encoding="utf-8")
+    raw_dict = json.loads(raw_text)
+
+    json_origin_prior: Optional[Tuple[float, float, float]] = None
+    if isinstance(raw_dict, dict):
+        for key in ("train_origin_lla_prior", "origin_lla_prior", "campaign_origin_lla"):
+            val = raw_dict.get(key)
+            if isinstance(val, (list, tuple)) and len(val) >= 2:
+                try:
+                    lat0 = float(val[0])
+                    lon0 = float(val[1])
+                    alt0 = float(val[2]) if len(val) >= 3 and val[2] is not None else 0.0
+                    if math.isfinite(lat0) and math.isfinite(lon0):
+                        json_origin_prior = (lat0, lon0, alt0 if math.isfinite(alt0) else 0.0)
+                        break
+                except (TypeError, ValueError):
+                    pass
+
     if hasattr(TrainedModelArtifact, "from_json") and callable(TrainedModelArtifact.from_json):
         try:
-            return TrainedModelArtifact.from_json(model_path)
+            art = TrainedModelArtifact.from_json(model_path)
         except (TypeError, OSError):
-            return TrainedModelArtifact.from_json(model_path.read_text(encoding="utf-8"))
-    raw = json.loads(model_path.read_text(encoding="utf-8"))
-    if hasattr(TrainedModelArtifact, "__dataclass_fields__"):
+            art = TrainedModelArtifact.from_json(raw_text)
+        eff_prior = _extract_origin_prior_from_artifact(art) or json_origin_prior
+        return art, eff_prior
+
+    if hasattr(TrainedModelArtifact, "__dataclass_fields__") and isinstance(raw_dict, dict):
         valid = set(TrainedModelArtifact.__dataclass_fields__.keys())
-        raw = {k: v for k, v in raw.items() if k in valid}
-    return TrainedModelArtifact(**raw)
+        filtered = {k: v for k, v in raw_dict.items() if k in valid}
+        art = TrainedModelArtifact(**filtered)
+    else:
+        art = TrainedModelArtifact(**raw_dict)
+    eff_prior = _extract_origin_prior_from_artifact(art) or json_origin_prior
+    return art, eff_prior
 
 
 def _write_dataframe_csv_and_md(df: pd.DataFrame, stem_path: Path) -> Tuple[Path, Path]:
@@ -652,7 +1147,7 @@ def _build_native_eval_samples(
 
 def _build_grid_eval_samples(
     slots: Sequence[s4_export.GridSlot],
-    samples_by_slot: Dict[int, List[SampledTrackState]],
+    samples_by_slot: Mapping[int, Sequence[Any]],
     frame: LocalNEUFrame,
     allowed_enums: Optional[Dict[int, Sequence[str]]] = None,
 ) -> List[Any]:
@@ -661,7 +1156,7 @@ def _build_grid_eval_samples(
         slot_samples = samples_by_slot.get(slot_idx, [])
         if not slot_samples:
             continue
-        for smp in s4_export._dedup_samples_by_uuid_keep_latest(slot_samples):
+        for smp in s4_export._dedup_samples_by_uuid_keep_latest(list(slot_samples)):
             ev_smp = _to_eval_track_sample(
                 smp,
                 int(slot.timestamp_ns),
@@ -693,6 +1188,37 @@ def _invoke_plot_pr(
         plot_pr_fn(sweep_df, out_dir, title_prefix)
 
 
+def _emit_pruning_summary(
+    pruning_records: Sequence[Dict[str, Any]],
+    out_root_dir: Path,
+) -> Path:
+    """Aggregate per-episode Stage 2 Pass A/B/C pruning counts and write `pruning_summary.json`."""
+    total_raw = sum(int(r.get("raw_input_measurements", 0)) for r in pruning_records)
+    total_after_pass_a = sum(int(r.get("after_pass_a_measurements", 0)) for r in pruning_records)
+    total_after_pass_c = sum(int(r.get("final_stage2_measurements", 0)) for r in pruning_records)
+    total_pass_c_pruned = sum(
+        int(r.get("utility_pruning", {}).get("pruned_measurements", 0))
+        for r in pruning_records
+        if isinstance(r.get("utility_pruning"), Mapping)
+    )
+
+    payload = {
+        "episodes_count": int(len(pruning_records)),
+        "totals": {
+            "raw_input_measurements": int(total_raw),
+            "after_pass_a_measurements": int(total_after_pass_a),
+            "pass_a_removed_measurements": int(max(total_raw - total_after_pass_a, 0)),
+            "pass_c_pruned_measurements": int(total_pass_c_pruned),
+            "final_stage2_measurements": int(total_after_pass_c),
+            "overall_removed_measurements": int(max(total_raw - total_after_pass_c, 0)),
+        },
+        "episodes": list(pruning_records),
+    }
+    out_path = out_root_dir / "pruning_summary.json"
+    out_path.write_text(_json_dumps(payload), encoding="utf-8")
+    return out_path
+
+
 def _run_episode_inference_and_eval(
     episode: IngestedEpisode,
     split_name: str,
@@ -705,13 +1231,14 @@ def _run_episode_inference_and_eval(
     conf_threshold: float,
     template_path: Optional[Path],
     friendly_priors: Optional[FriendlyUASPriors],
-) -> Tuple[Dict[str, Any], Any]:
+) -> Tuple[Dict[str, Any], Any, Dict[str, Any]]:
     """
-    Execute Stage 2 -> Stage 3 -> Stage 4 export, evaluation/sweeps (for train & val),
-    and trajectory/PR plots for one episode.
+    Execute Stage 2 (Pass A -> Calibrate -> Pass B -> Pass C) -> Stage 3 -> Stage 3.5 -> Stage 4
+    export, evaluation/sweeps (for train & val), and trajectory/PR plots for one episode.
     """
     out_xlsx_path.parent.mkdir(parents=True, exist_ok=True)
     raw_measurements = _clone_measurements(episode.measurements)
+    n_raw_input = len(raw_measurements)
     gt_tracks = episode.gt_tracks
     non_empty_gts = episode.non_empty_gt_tracks
     frame = episode.frame
@@ -723,12 +1250,22 @@ def _run_episode_inference_and_eval(
     if cal_params and eff_geoid_m is None and not args.disable_msl_harmonization:
         eff_geoid_m = _extract_inherited_geoid_undulation_same_scenario(cal_params, same_scenario_cal)
 
+    friendly_serials = _extract_friendly_serials(friendly_priors)
     pre_cfg = _build_preprocess_config(artifact, args, eff_geoid_m)
     cfg = _build_tracker_config(artifact, args, conf_threshold, is_labeled_split)
+    post_cfg = _build_postprocess_config(
+        artifact,
+        args,
+        trk_cfg=cfg,
+        friendly_serials=friendly_serials,
+    )
     floor_ratio = float(getattr(cfg, "calibrated_r_floor_ratio", 0.75))
 
+    # Stage 2 Pass A: domain gate, mirror-swap rescue, exact dedup, frozen-hold tagging, MSL harmonization
     measurements, pre_report = sanitize_and_harmonize(raw_measurements, frame, cfg=pre_cfg)
+    n_after_pass_a = len(measurements)
 
+    # Calibration transfer
     if cal_params:
         _validate_loaded_cal_msl_consistency(
             cal_params,
@@ -745,11 +1282,51 @@ def _run_episode_inference_and_eval(
             reported_r_floor_ratio=floor_ratio,
         )
 
+    # Stage 2 Pass B: static clutter voxel scoring & masking
     measurements, pre_report = score_and_mask_clutter(measurements, cfg=pre_cfg, report=pre_report)
+    n_after_pass_b = len(measurements)
+
+    # Stage 2 Pass C: low-utility outlier pruning (protecting FriendDroneList serials)
+    pass_c_enabled = bool(getattr(pre_cfg, "enable_utility_pruning", not args.disable_utility_pruning))
+    if pass_c_enabled and not args.disable_utility_pruning:
+        measurements, pre_report, pass_c_summary = _invoke_prune_low_utility_outliers(
+            measurements,
+            pre_cfg=pre_cfg,
+            pre_report=pre_report,
+            frame=frame,
+            friendly_serials=friendly_serials,
+        )
+    else:
+        pass_c_summary = {
+            "enabled": False,
+            "input_measurements": int(n_after_pass_b),
+            "retained_measurements": int(n_after_pass_b),
+            "pruned_measurements": 0,
+            "friendly_serials_count": int(len(friendly_serials)),
+        }
+
+    stage2_dict = pre_report.to_dict() if hasattr(pre_report, "to_dict") else {}
+    if isinstance(stage2_dict, dict) and "utility_pruning" not in stage2_dict:
+        stage2_dict["utility_pruning"] = pass_c_summary
     out_xlsx_path.with_suffix(".stage2.json").write_text(
-        _json_dumps(pre_report.to_dict()),
+        _json_dumps(stage2_dict),
         encoding="utf-8",
     )
+
+    pruning_record: Dict[str, Any] = {
+        "split": split_name,
+        "episode_id": episode.episode_id,
+        "scenario_id": episode.scenario_id,
+        "iteration_id": episode.iteration_id,
+        "domain_gate_enabled": bool(not args.disable_domain_gate),
+        "utility_pruning_enabled": bool(pass_c_enabled and not args.disable_utility_pruning),
+        "raw_input_measurements": int(n_raw_input),
+        "after_pass_a_measurements": int(n_after_pass_a),
+        "after_pass_b_measurements": int(n_after_pass_b),
+        "final_stage2_measurements": int(len(measurements)),
+        "utility_pruning": pass_c_summary,
+        "stage2_report": stage2_dict,
+    }
 
     try:
         tracker = MultiTargetTracker(cfg=cfg, cal_params=cal_params, friendly_priors=friendly_priors)
@@ -757,10 +1334,14 @@ def _run_episode_inference_and_eval(
         tracker = MultiTargetTracker(cfg=cfg, cal_params=cal_params)
 
     raw_scans = group_measurements_into_scans(measurements, scan_window_ns=cfg.scan_window_ns)
+    use_postprocess = not bool(args.disable_track_postprocess)
+    postprocess_sidecar_path = out_xlsx_path.with_suffix(".postprocess.json")
+    post_report_obj: Any = None
 
     print(
         f"\n=== [{episode.display_name} | split={display_split} | "
         f"interp={'100ms_grid' if args.time_interpolation else 'native_timestamps'} | "
+        f"stage3.5={'on' if use_postprocess else 'off'} | "
         f"tau_conf={conf_threshold:.2f}] ==="
     )
 
@@ -771,11 +1352,52 @@ def _run_episode_inference_and_eval(
         for _, scan_batch in scans:
             tracker.process_scan(scan_batch)
 
-        if not hasattr(tracker, "collect_native_scan_emissions"):
-            raise RuntimeError(
-                "stage3.tracker.MultiTargetTracker is missing v3.0 collect_native_scan_emissions()."
+        fragments = (
+            tracker.finish()
+            if hasattr(tracker, "finish")
+            else (tracker.export_track_fragments() if hasattr(tracker, "export_track_fragments") else [])
+        )
+
+        if use_postprocess:
+            consolidated_tracks, post_report_obj = _invoke_postprocess_tracks(
+                fragments,
+                post_cfg=post_cfg,
+                trk_cfg=cfg,
+                cal_params=cal_params,
+                friendly_priors=friendly_priors,
+                friendly_serials=friendly_serials,
+                frame=frame,
+                time_interpolation=False,
+                grid_timestamps_ns=None,
             )
-        native_samples = tracker.collect_native_scan_emissions()
+            _write_postprocess_sidecar(
+                post_report_obj,
+                postprocess_sidecar_path,
+                fallback_payload={
+                    "enabled": True,
+                    "episode_id": episode.episode_id,
+                    "input_fragments": len(fragments),
+                    "surviving_tracks": len(consolidated_tracks),
+                },
+            )
+            native_samples = _fragments_to_native_emissions(consolidated_tracks, cfg)
+        else:
+            _write_postprocess_sidecar(
+                None,
+                postprocess_sidecar_path,
+                fallback_payload={
+                    "enabled": False,
+                    "episode_id": episode.episode_id,
+                    "input_fragments": len(fragments),
+                    "surviving_tracks": sum(1 for f in fragments if getattr(f, "confirmed", True)),
+                },
+            )
+            if not hasattr(tracker, "collect_native_scan_emissions"):
+                raise RuntimeError(
+                    "stage3.tracker.MultiTargetTracker is missing v3.0 collect_native_scan_emissions()."
+                )
+            native_samples = tracker.collect_native_scan_emissions()
+
         write_native_fn = getattr(s4_export, "write_native_tracks_workbook", None)
         if not callable(write_native_fn):
             raise RuntimeError(
@@ -820,33 +1442,85 @@ def _run_episode_inference_and_eval(
                 )
             wb, slots = s4_export.build_synthetic_grid(t_start, t_end, step_ms=100)
 
-        boundary_ts = [slot.timestamp_ns for slot in slots]
+        slot_ts = [int(slot.timestamp_ns) for slot in slots]
+        boundary_ts = list(slot_ts)
         lag_bound_ns: Optional[int] = None
         if cfg.smoothing_mode == "fixed_lag" and slots:
             lag_bound_ns = slots[-1].timestamp_ns + int(round(cfg.smoothing_lag_s * 1e9))
             boundary_ts.append(cast(int, lag_bound_ns))
 
         scans = _partition_scans_homogeneous(raw_scans, boundary_timestamps_ns=boundary_ts)
-        samples_by_slot: Dict[int, List[SampledTrackState]] = {}
-        scan_idx = 0
-        n_scans = len(scans)
+        samples_by_slot: Dict[int, List[Any]] = {}
 
-        for slot_idx, slot in enumerate(slots):
-            while scan_idx < n_scans and scans[scan_idx][0] <= slot.timestamp_ns:
-                tracker.process_scan(scans[scan_idx][1])
-                scan_idx += 1
-            if cfg.smoothing_mode == "none":
-                active = tracker.sample_active_tracks(slot.timestamp_ns)
-                if active:
-                    samples_by_slot[slot_idx] = active
+        if use_postprocess:
+            for _, scan_batch in scans:
+                tracker.process_scan(scan_batch)
+            fragments = (
+                tracker.finish()
+                if hasattr(tracker, "finish")
+                else (tracker.export_track_fragments() if hasattr(tracker, "export_track_fragments") else [])
+            )
+            consolidated_tracks, post_report_obj = _invoke_postprocess_tracks(
+                fragments,
+                post_cfg=post_cfg,
+                trk_cfg=cfg,
+                cal_params=cal_params,
+                friendly_priors=friendly_priors,
+                friendly_serials=friendly_serials,
+                frame=frame,
+                time_interpolation=True,
+                grid_timestamps_ns=slot_ts,
+            )
+            _write_postprocess_sidecar(
+                post_report_obj,
+                postprocess_sidecar_path,
+                fallback_payload={
+                    "enabled": True,
+                    "episode_id": episode.episode_id,
+                    "input_fragments": len(fragments),
+                    "surviving_tracks": len(consolidated_tracks),
+                },
+            )
+            samples_by_slot = _fragments_to_grid_samples_by_slot(consolidated_tracks, slot_ts, cfg)
+        else:
+            scan_idx = 0
+            n_scans = len(scans)
+            for slot_idx, slot in enumerate(slots):
+                while scan_idx < n_scans and scans[scan_idx][0] <= slot.timestamp_ns:
+                    tracker.process_scan(scans[scan_idx][1])
+                    scan_idx += 1
+                if cfg.smoothing_mode == "none":
+                    active = tracker.sample_active_tracks(slot.timestamp_ns)
+                    if active:
+                        samples_by_slot[slot_idx] = list(active)
+                else:
+                    tracker.step_grid_tick(slot_idx, slot.timestamp_ns)
+
+            if cfg.smoothing_mode != "none":
+                while scan_idx < n_scans and (lag_bound_ns is None or scans[scan_idx][0] <= lag_bound_ns):
+                    tracker.process_scan(scans[scan_idx][1])
+                    scan_idx += 1
+                samples_by_slot = cast(Dict[int, List[Any]], tracker.finalize_smoothing())
             else:
-                tracker.step_grid_tick(slot_idx, slot.timestamp_ns)
+                while scan_idx < n_scans:
+                    tracker.process_scan(scans[scan_idx][1])
+                    scan_idx += 1
 
-        if cfg.smoothing_mode != "none":
-            while scan_idx < n_scans and (lag_bound_ns is None or scans[scan_idx][0] <= lag_bound_ns):
-                tracker.process_scan(scans[scan_idx][1])
-                scan_idx += 1
-            samples_by_slot = tracker.finalize_smoothing()
+            fragments = (
+                tracker.export_track_fragments()
+                if hasattr(tracker, "export_track_fragments")
+                else []
+            )
+            _write_postprocess_sidecar(
+                None,
+                postprocess_sidecar_path,
+                fallback_payload={
+                    "enabled": False,
+                    "episode_id": episode.episode_id,
+                    "input_fragments": len(fragments),
+                    "surviving_tracks": sum(1 for f in fragments if getattr(f, "confirmed", True)),
+                },
+            )
 
         allowed_enums = cast(
             Dict[int, Sequence[str]],
@@ -897,10 +1571,14 @@ def _run_episode_inference_and_eval(
         "scenario_id": episode.scenario_id,
         "iteration_id": episode.iteration_id,
         "interpolation_mode": "time_interpolated_100ms" if args.time_interpolation else "native_no_interpolation",
+        "track_postprocess_enabled": use_postprocess,
         "operating_conf_threshold": conf_threshold,
         "workbook_path": str(out_xlsx_path),
+        "postprocess_report_path": str(postprocess_sidecar_path),
         "export": export_stats,
     }
+    if post_report_obj is not None:
+        ep_record["postprocess"] = _sanitize_for_json(post_report_obj)
 
     ep_eval_obj: Any = None
     ep_plot_dir = out_root_dir / "plots" / split_name / episode.episode_id
@@ -1021,8 +1699,7 @@ def _run_episode_inference_and_eval(
             )
         ep_record["plots_dir"] = str(ep_plot_dir)
 
-    return ep_record, ep_eval_obj
-
+    return ep_record, ep_eval_obj, pruning_record
 
 
 def _extract_sweep_df(obj: Any, kind: str) -> Optional[pd.DataFrame]:
@@ -1154,20 +1831,45 @@ def _ingest_one_descriptor(
     mode_for_ingest: IngestionMode,
     shared_frame: Optional[LocalNEUFrame],
     shared_zf: Optional[zipfile.ZipFile],
+    *,
+    origin_lla_prior: Optional[Tuple[float, float, float]] = None,
+    swap_lat_lon: bool = False,
 ) -> IngestedEpisode:
-    try:
-        return ingest_episode(desc, mode=mode_for_ingest, frame=shared_frame, _open_zf=shared_zf)
-    except ValueError:
-        if str(mode_for_ingest) == "test":
-            return ingest_episode(
-                desc,
-                mode=cast(IngestionMode, "extrapolate"),
-                frame=shared_frame,
-                _open_zf=shared_zf,
-            )
-        raise
-    except TypeError:
-        return ingest_episode(desc, frame=shared_frame, _open_zf=shared_zf)
+    """
+    Invoke `ingest_episode(...)` forwarding v3.2 `origin_lla_prior` / `train_origin_lla_prior`
+    and `swap_lat_lon` / `force_swap_lat_lon` parameters when accepted by `stage1.ingest`.
+    """
+    sig = inspect.signature(ingest_episode)
+    params = sig.parameters
+
+    extra_kw: Dict[str, Any] = {}
+    if "_open_zf" in params:
+        extra_kw["_open_zf"] = shared_zf
+    if "frame" in params:
+        extra_kw["frame"] = shared_frame
+    if origin_lla_prior is not None:
+        for p_name in ("origin_lla_prior", "train_origin_lla_prior", "origin_prior_lla", "reference_origin_lla"):
+            if p_name in params:
+                extra_kw[p_name] = origin_lla_prior
+                break
+    if swap_lat_lon:
+        for s_name in ("swap_lat_lon", "force_swap_lat_lon"):
+            if s_name in params:
+                extra_kw[s_name] = True
+                break
+
+    if "mode" in params:
+        try:
+            return ingest_episode(desc, mode=mode_for_ingest, **extra_kw)
+        except ValueError:
+            if str(mode_for_ingest) == "test":
+                return ingest_episode(
+                    desc,
+                    mode=cast(IngestionMode, "extrapolate"),
+                    **extra_kw,
+                )
+            raise
+    return ingest_episode(desc, **extra_kw)
 
 
 def _ingest_active_descriptors(
@@ -1175,6 +1877,9 @@ def _ingest_active_descriptors(
     mode_for_ingest: IngestionMode,
     share_scenario_origin: bool,
     shared_zf: Optional[zipfile.ZipFile],
+    *,
+    origin_lla_prior: Optional[Tuple[float, float, float]] = None,
+    swap_lat_lon: bool = False,
 ) -> Dict[str, IngestedEpisode]:
     """
     Ingest each active descriptor AT MOST ONCE.
@@ -1187,12 +1892,58 @@ def _ingest_active_descriptors(
 
     for desc in ordered:
         shared_frame = scenario_frames.get(desc.scenario_id) if share_scenario_origin else None
-        ep = _ingest_one_descriptor(desc, mode_for_ingest, shared_frame, shared_zf)
+        ep = _ingest_one_descriptor(
+            desc,
+            mode_for_ingest,
+            shared_frame,
+            shared_zf,
+            origin_lla_prior=origin_lla_prior,
+            swap_lat_lon=swap_lat_lon,
+        )
         if share_scenario_origin and shared_frame is None:
             scenario_frames[desc.scenario_id] = ep.frame
         ingested_by_id[desc.episode_id] = ep
 
     return ingested_by_id
+
+
+def _invoke_train_model_on_episodes(
+    train_episodes: Sequence[IngestedEpisode],
+    pre_cfg_train: PreprocessConfig,
+    trk_cfg_train: TrackerConfig,
+    post_cfg_train: Optional[PostprocessConfig],
+    val_ep_ids: Sequence[str],
+    disable_track_postprocess: bool,
+) -> TrainedModelArtifact:
+    """
+    Invoke `train_model_on_episodes` forwarding `postprocess_cfg` (when Stage 3.5 postprocessing
+    is enabled and supported by `stage1.calibrate.train_model_on_episodes`) and `val_episode_ids`.
+    """
+    sig = inspect.signature(train_model_on_episodes)
+    params = sig.parameters
+
+    kw: Dict[str, Any] = {}
+    if "val_episode_ids" in params:
+        kw["val_episode_ids"] = list(val_ep_ids)
+    if post_cfg_train is not None and not disable_track_postprocess:
+        for p_name in ("postprocess_cfg", "post_cfg", "postprocess_config"):
+            if p_name in params:
+                kw[p_name] = post_cfg_train
+                break
+    if "enable_track_postprocess" in params:
+        kw["enable_track_postprocess"] = not disable_track_postprocess
+
+    artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
+    if (
+        "val_episode_ids" not in kw
+        and is_dataclass(artifact)
+        and "val_episode_ids" in getattr(artifact, "__dataclass_fields__", {})
+    ):
+        try:
+            artifact = replace(artifact, val_episode_ids=tuple(val_ep_ids))
+        except Exception:
+            pass
+    return artifact
 
 
 def _ignored_episode_ids(split_obj: DatasetSplit) -> List[str]:
@@ -1203,9 +1954,9 @@ def _ignored_episode_ids(split_obj: DatasetSplit) -> List[str]:
     return []
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Project Meridian v3.0 — Multi-Sensor C-UAS Fusion, Disjoint Train/Val/Test & Analytics"
+        description="Project Meridian v3.2 — Multi-Sensor C-UAS Fusion, Stage 2/3.5 Consolidation & Analytics"
     )
     parser.add_argument(
         "--input",
@@ -1249,19 +2000,29 @@ def main() -> None:
         default=None,
         help="Path to trained_model_params.json (loaded in --mode test; optional output override in train_val/train)",
     )
-    parser.add_argument(
-        "--no-time-interpolation",
-        action="store_false",
-        default=True,  # False
+
+    interp_group = parser.add_mutually_exclusive_group()
+    interp_group.add_argument(
+        "--time-interpolation",
+        dest="time_interpolation",
+        action="store_true",
+        default=False,
         help=(
-            "Default (off): emit target identification & tracking at native sensor timestamps without interpolation. "
-            "When passed: resample onto 100 ms UTC grid (using ResultTemplate/ or synthetic 100 ms grid)."
+            "Resample tracks onto 100 ms UTC grid (using ResultTemplate/ or synthetic 100 ms grid). "
+            "Default (off): emit target identification & tracking at native sensor timestamps."
         ),
     )
+    interp_group.add_argument(
+        "--no-time-interpolation",
+        dest="time_interpolation",
+        action="store_false",
+        help="Emit target identification & tracking at native sensor timestamps without 100 ms grid interpolation.",
+    )
+
     parser.add_argument(
         "--smoothing",
         choices=["none", "fixed_lag", "batch"],
-        default="batch",  # "none"
+        default="batch",
         help="Active when --time-interpolation is passed (none = causal grid prediction; fixed_lag/batch = IMM-URTS)",
     )
     parser.add_argument(
@@ -1310,7 +2071,103 @@ def main() -> None:
     parser.add_argument("--preserve-lost-cues", action="store_true", default=False)
     parser.add_argument("--drop-quarantined", action="store_true", default=False)
 
-    args = parser.parse_args()
+    # 15 new Project Meridian v3.2 Stage 2 & Stage 3.5 CLI flags
+    parser.add_argument(
+        "--disable-domain-gate",
+        action="store_true",
+        default=False,
+        help="Disable Stage 2 Pass A physical C-UAS operational envelope domain gate (enabled by default in CLI runs)",
+    )
+    parser.add_argument(
+        "--max-range-m",
+        type=float,
+        default=5000.0,
+        help="Maximum horizontal/3D operational C-UAS domain range in meters from scenario origin (default: 5000.0)",
+    )
+    parser.add_argument(
+        "--min-alt-m",
+        type=float,
+        default=-50.0,
+        help="Minimum WGS 84 altitude in meters for Stage 2 domain gate (default: -50.0)",
+    )
+    parser.add_argument(
+        "--max-alt-m",
+        type=float,
+        default=1000.0,
+        help="Maximum WGS 84 altitude in meters for Stage 2 domain gate (default: 1000.0)",
+    )
+    parser.add_argument(
+        "--max-speed-mps",
+        type=float,
+        default=60.0,
+        help="Maximum trusted target speed in m/s for Stage 2 domain gate (default: 60.0)",
+    )
+    parser.add_argument(
+        "--disable-utility-pruning",
+        action="store_true",
+        default=False,
+        help="Disable Stage 2 Pass C low-utility outlier pruning (enabled by default in CLI runs)",
+    )
+    parser.add_argument(
+        "--swap-lat-lon",
+        action="store_true",
+        default=False,
+        help="Force (lat, lon) mirror-swap rescue during ingestion and Stage 2 preprocessing",
+    )
+    parser.add_argument(
+        "--disable-track-postprocess",
+        action="store_true",
+        default=False,
+        help="Disable Stage 3.5 tracklet stitching, joint smoothing, and micro-tracklet pruning",
+    )
+    parser.add_argument(
+        "--stitch-max-gap-s",
+        type=float,
+        default=15.0,
+        help="Maximum temporal gap in seconds for Stage 3.5 tracklet stitching (default: 15.0)",
+    )
+    parser.add_argument(
+        "--stitch-max-overlap-s",
+        type=float,
+        default=1.5,
+        help="Maximum temporal overlap in seconds for Stage 3.5 tracklet stitching (default: 1.5)",
+    )
+    parser.add_argument(
+        "--stitch-max-dist-m",
+        type=float,
+        default=450.0,
+        help="Maximum kinematic gap distance in meters for Stage 3.5 tracklet stitching (default: 450.0)",
+    )
+    parser.add_argument(
+        "--stitch-fit-rmse-m",
+        type=float,
+        default=45.0,
+        help="Maximum constant-velocity bridge RMSE in meters for Stage 3.5 stitching (default: 45.0)",
+    )
+    parser.add_argument(
+        "--post-smooth-stitched",
+        action="store_true",
+        default=False,
+        help="Run joint 7D IMM-URTS raw-measurement re-smoothing across stitched Stage 3.5 tracklet chains",
+    )
+    parser.add_argument(
+        "--min-track-duration-s",
+        type=float,
+        default=4.0,
+        help="Minimum track duration in seconds to survive Stage 3.5 pruning (default: 4.0)",
+    )
+    parser.add_argument(
+        "--min-track-hits",
+        type=int,
+        default=4,
+        help="Minimum non-frozen track hits to survive Stage 3.5 pruning (default: 4)",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
 
     out_root_dir = Path(args.out_dir)
     out_root_dir.mkdir(parents=True, exist_ok=True)
@@ -1343,7 +2200,6 @@ def main() -> None:
         if not train_descs:
             raise ValueError(f"No labeled training episodes found in {args.input!r} for --mode {args.mode}.")
 
-        # Enforce disjointness contract explicitly
         train_keys = {(d.scenario_id, d.iteration_id) for d in train_descs}
         val_keys = {(d.scenario_id, d.iteration_id) for d in val_descs}
         if not train_keys.isdisjoint(val_keys):
@@ -1368,54 +2224,49 @@ def main() -> None:
                 mode_for_ingest=cast(IngestionMode, "train"),
                 share_scenario_origin=args.share_scenario_origin,
                 shared_zf=shared_zf,
+                swap_lat_lon=bool(args.swap_lat_lon),
             )
 
             train_episodes = [ingested_map[d.episode_id] for d in train_descs]
             val_episodes = [ingested_map[d.episode_id] for d in val_descs]
 
-            pre_cfg_train = PreprocessConfig(
-                apply_msl_to_wgs84=not args.disable_msl_harmonization,
-                geoid_undulation_m=args.geoid_undulation_m,
-                enable_static_clutter_map=not args.disable_static_clutter_map,
-                drop_lost_state=not args.preserve_lost_cues,
-                drop_quarantined=args.drop_quarantined,
-            )
+            pre_cfg_train = _build_preprocess_config(None, args, args.geoid_undulation_m)
             trk_cfg_train = TrackerConfig(
                 smoothing_mode="none",
                 smoothing_lag_s=args.lag_s,
                 smooth_attributes=not args.causal_attributes,
                 retroactive_confirm_export=args.retroactive_confirm,
             )
+            post_cfg_train = _build_postprocess_config(None, args, trk_cfg=trk_cfg_train)
 
             val_ep_ids = [d.episode_id for d in val_descs]
             print(f"[Train] Fitting TrainedModelArtifact across {len(train_episodes)} training episode(s) ...")
-            try:
-                artifact = train_model_on_episodes(
-                    train_episodes,
-                    pre_cfg_train,
-                    trk_cfg_train,
-                    val_episode_ids=val_ep_ids,
-                )
-            except TypeError:
-                artifact = train_model_on_episodes(
-                    train_episodes,
-                    pre_cfg_train,
-                    trk_cfg_train,
-                )
-                if is_dataclass(artifact) and "val_episode_ids" in getattr(artifact, "__dataclass_fields__", {}):
-                    try:
-                        artifact = replace(artifact, val_episode_ids=tuple(val_ep_ids))
-                    except Exception:
-                        pass
+            artifact = _invoke_train_model_on_episodes(
+                train_episodes=train_episodes,
+                pre_cfg_train=pre_cfg_train,
+                trk_cfg_train=trk_cfg_train,
+                post_cfg_train=post_cfg_train,
+                val_ep_ids=val_ep_ids,
+                disable_track_postprocess=bool(args.disable_track_postprocess),
+            )
+            campaign_origin_prior = (
+                _extract_origin_prior_from_artifact(artifact)
+                or _compute_campaign_origin_prior(train_episodes)
+            )
+            artifact = _attach_origin_prior_to_artifact(artifact, campaign_origin_prior)
 
             model_out_path = (
                 Path(args.model_params)
                 if args.model_params
                 else (out_root_dir / "trained_model_params.json")
             )
-            _save_trained_artifact(artifact, model_out_path)
+            _save_trained_artifact(artifact, model_out_path, origin_lla_prior=campaign_origin_prior)
             if model_out_path.resolve() != (out_root_dir / "trained_model_params.json").resolve():
-                _save_trained_artifact(artifact, out_root_dir / "trained_model_params.json")
+                _save_trained_artifact(
+                    artifact,
+                    out_root_dir / "trained_model_params.json",
+                    origin_lla_prior=campaign_origin_prior,
+                )
 
             learned_tau = float(getattr(artifact, "optimal_conf_threshold", 0.30))
             eff_tau = float(args.conf_threshold) if args.conf_threshold is not None else learned_tau
@@ -1426,6 +2277,7 @@ def main() -> None:
 
             split_evals: Dict[str, List[Any]] = {"train": [], "val": []}
             episode_records: List[Dict[str, Any]] = []
+            pruning_records: List[Dict[str, Any]] = []
 
             for split_label, desc_list, ep_list in (
                 ("train", train_descs, train_episodes),
@@ -1440,7 +2292,7 @@ def main() -> None:
                     )
                     priors = _load_friendly_priors_if_needed(ep, shared_zf)
                     out_xlsx = out_root_dir / desc.submission_filename
-                    rec, ev_obj = _run_episode_inference_and_eval(
+                    rec, ev_obj, prune_rec = _run_episode_inference_and_eval(
                         episode=ep,
                         split_name=split_label,
                         out_xlsx_path=out_xlsx,
@@ -1454,9 +2306,11 @@ def main() -> None:
                         friendly_priors=priors,
                     )
                     episode_records.append(rec)
+                    pruning_records.append(prune_rec)
                     if ev_obj is not None:
                         split_evals[split_label].append(ev_obj)
 
+            _emit_pruning_summary(pruning_records, out_root_dir)
             _emit_split_and_global_summaries(
                 split_evals,
                 episode_records,
@@ -1483,13 +2337,14 @@ def main() -> None:
                 f"--mode test requires a trained model artifact at {model_in_path}. "
                 f"Run --mode train_val first or pass --model-params <trained_model_params.json>."
             )
-        artifact = _load_trained_artifact(model_in_path)
+        artifact, train_origin_prior = _load_trained_artifact(model_in_path)
         learned_tau = float(getattr(artifact, "optimal_conf_threshold", 0.30))
         eff_tau = float(args.conf_threshold) if args.conf_threshold is not None else learned_tau
 
         print(
             f"[Test] Loaded {model_in_path} | test_episodes={[d.episode_id for d in test_descs]} | "
             f"ignored_labeled={_ignored_episode_ids(test_split)} | "
+            f"origin_prior={train_origin_prior} | "
             f"tau_conf={eff_tau:.2f}"
         )
 
@@ -1506,9 +2361,12 @@ def main() -> None:
                 mode_for_ingest=cast(IngestionMode, "test"),
                 share_scenario_origin=args.share_scenario_origin,
                 shared_zf=shared_zf,
+                origin_lla_prior=train_origin_prior,
+                swap_lat_lon=bool(args.swap_lat_lon),
             )
 
             test_records: List[Dict[str, Any]] = []
+            pruning_records: List[Dict[str, Any]] = []
             for desc in test_descs:
                 ep = ingested_map[desc.episode_id]
                 cal_for_ep, same_scen = _select_calibration_for_scenario(artifact, desc.scenario_id)
@@ -1519,7 +2377,7 @@ def main() -> None:
                 )
                 priors = _load_friendly_priors_if_needed(ep, shared_zf)
                 out_xlsx = out_root_dir / desc.submission_filename
-                rec, _ = _run_episode_inference_and_eval(
+                rec, _, prune_rec = _run_episode_inference_and_eval(
                     episode=ep,
                     split_name="test",
                     out_xlsx_path=out_xlsx,
@@ -1533,7 +2391,9 @@ def main() -> None:
                     friendly_priors=priors,
                 )
                 test_records.append(rec)
+                pruning_records.append(prune_rec)
 
+            _emit_pruning_summary(pruning_records, out_root_dir)
             (out_root_dir / "test_episodes_summary.json").write_text(
                 _json_dumps({"episodes": test_records}),
                 encoding="utf-8",

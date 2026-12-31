@@ -1,4 +1,4 @@
-"""Stage 3: 7D 3-Mode IMM-UKF, heterogeneous-R JPDA tracker, and Bayesian attribute fusion."""
+"""Stage 3 & 3.5: 7D 3-Mode IMM-UKF, heterogeneous-R JPDA tracker, Bayesian attribute fusion, and tracklet consolidation."""
 
 from .attributes import (
     CLASSIFICATION_ENUM,
@@ -12,6 +12,7 @@ from .attributes import (
     UAV_MODEL_ENUM,
     AttributeFusionState,
     TrackAttributesSnapshot,
+    normalize_friendly_serial,
 )
 from .imm_ukf import (
     ANGULAR_INDICES,
@@ -26,8 +27,16 @@ from .imm_ukf import (
     run_imm_urts_smoother,
     safe_cholesky,
 )
+from .postprocess import (
+    PostprocessConfig,
+    PostprocessReport,
+    TrackFragment,
+    postprocess_tracks,
+    write_postprocess_report,
+)
 from .tracker import (
     DEFAULT_R_DIAG,
+    KAPPA_FROZEN_HOLD_R,
     MultiTargetTracker,
     NativeTrackSample,
     SampledTrackState,
@@ -46,12 +55,15 @@ __all__ = [
     "IDENTITY_ENUM",
     "IMMConfig",
     "IMMUKF",
+    "KAPPA_FROZEN_HOLD_R",
     "MODALITY_CLASS_WEIGHT",
     "MODE_NAMES",
     "ModeMeasurementStats",
     "MultiTargetTracker",
     "NativeTrackSample",
     "PROTOCOL_ENUM",
+    "PostprocessConfig",
+    "PostprocessReport",
     "PredictionTransition",
     "RAW_CLASS_LIKELIHOOD",
     "SERIAL_NUMBER_ENUM",
@@ -60,10 +72,14 @@ __all__ = [
     "SmoothingCheckpoint",
     "Track",
     "TrackAttributesSnapshot",
+    "TrackFragment",
     "TrackerConfig",
     "UAV_MODEL_ENUM",
     "ensure_spd",
     "group_measurements_into_scans",
+    "normalize_friendly_serial",
+    "postprocess_tracks",
     "run_imm_urts_smoother",
     "safe_cholesky",
+    "write_postprocess_report",
 ]

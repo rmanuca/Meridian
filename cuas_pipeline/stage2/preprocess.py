@@ -5,10 +5,14 @@ from collections import Counter, defaultdict
 import copy
 from dataclasses import asdict, dataclass, field
 import json
+import math
 import re
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 import warnings
+
 import numpy as np
+from scipy.spatial import cKDTree
+from scipy.stats import chi2
 
 from stage1.geo import LocalNEUFrame
 from stage1.models import CanonicalMeasurement, MeasurementType
@@ -49,8 +53,6 @@ _GEOID_UNDULATION_CACHE: Dict[Tuple[float, float], Tuple[float, str]] = {}
 _GEOID_WARNED_ORIGINS: Set[Tuple[float, float]] = set()
 
 # Base prior P(clutter | primary SAPIENT classification label)
-# Note: All UAS/air/unknown priors are <= 0.30 and all non-UAS/clutter priors are >= 0.50,
-# sitting strictly on opposite sides of _NEUTRAL_CLUTTER_PRIOR = 0.45.
 _NEUTRAL_CLUTTER_PRIOR: float = 0.45
 
 BASE_CLUTTER_PRIOR_BY_LABEL: Dict[str, float] = {
@@ -84,7 +86,6 @@ UAS_POSITIVE_LABELS = frozenset({
 
 CYBER_UTM_TRUSTED_LABELS = UAS_POSITIVE_LABELS | frozenset({"air vehicle", "unknown"})
 
-# Primary labels forbidden from initiating new tentative tracks on their own
 NO_INIT_LABELS = {
     "land vehicle",
     "sea vessel",
@@ -94,8 +95,14 @@ NO_INIT_LABELS = {
     "manned rotary wing",
 }
 
-# Explicit precedence order for token-normalized regex label matching
-# ("manned *" precedes generic wing rules and specific UAS subtypes precede generic "uav"/"uas")
+# v3.2 Empirical Sensor-Quirks & Identification Priority Registries
+UNTRUSTED_VELOCITY_SENSORS: FrozenSet[str] = frozenset({"VKYY"})
+ALLOW_NULL_POSE_SENSORS: FrozenSet[str] = frozenset({"VKYY", "QTVS"})
+ALT0_DOWNCAST_SENSORS: FrozenSet[str] = frozenset({"MMJJ", "IKJX", "STUG"})
+PRIORITY_ID_SENSORS: FrozenSet[str] = frozenset({
+    "CEQX", "STUG", "ILYS", "IKJX", "MMJJ", "VKYY", "QTVS", "LJJX",
+})
+
 _LABEL_MATCH_RULES: List[Tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bmanned\s+fixed\s+wing\b"), "manned fixed wing"),
     (re.compile(r"\bmanned\s+rotary\s+wing\b"), "manned rotary wing"),
@@ -130,6 +137,13 @@ _RADAR_SPATIAL_MEAS_TYPES = (
     MeasurementType.POS_2D,
 )
 
+_CARTESIAN_POS_MEAS_TYPES = (
+    MeasurementType.POS_3D,
+    MeasurementType.POS_3D_VEL_3D,
+    MeasurementType.POS_3D_VEL_2D,
+    MeasurementType.POS_2D,
+)
+
 
 @dataclass
 class PreprocessConfig:
@@ -137,7 +151,7 @@ class PreprocessConfig:
     max_geofence_radius_m: float = 15_000.0
     min_alt_rel_origin_m: float = -150.0
     max_alt_rel_origin_m: float = 3_000.0
-    uncalibrated_alt_margin_m: float = 200.0  # Extra altitude margin prior to static bias calibration
+    uncalibrated_alt_margin_m: float = 200.0
     min_range_m: float = 2.0
     max_range_m: float = 15_000.0
     max_speed_mps: float = 120.0
@@ -147,9 +161,34 @@ class PreprocessConfig:
 
     # Geoid / MSL -> WGS 84 ellipsoidal altitude harmonization
     apply_msl_to_wgs84: bool = True
-    geoid_undulation_m: Optional[float] = None  # If None, tries strict pyproj EGM96/EGM2008 grids
+    geoid_undulation_m: Optional[float] = None
 
-    # Static clutter map (identifies recurring stationary radar false alarms; batch lookahead)
+    # v3.2 Per-file mirror-swap consensus & sensor-quirks normalization
+    enable_per_file_mirror_swap: bool = True
+    force_swap_lat_lon: bool = False
+    downgrade_placeholder_const_range: bool = True
+    const_range_max_placeholder_m: float = 1.01
+    const_range_min_group_size: int = 5
+    const_range_std_tol_m: float = 1e-3
+    downcast_alt0_cyber_rf: bool = True
+    alt0_abs_tol_m: float = 0.05
+
+    # v3.2 Origin-invariant C-UAS physical domain gate (alt_m, horiz_dist_m, trusted speed)
+    enable_domain_gate: bool = False
+    domain_max_range_m: float = 5_000.0
+    domain_min_alt_m: float = -50.0
+    domain_max_alt_m: float = 1_000.0
+    domain_max_speed_mps: float = 60.0
+
+    # v3.2 Rich-attribute exact deduplication & consecutive frozen-hold R-inflation
+    enable_exact_dedup: bool = True
+    exact_dedup_pos_decimals: int = 2
+    exact_dedup_time_decimals: int = 3
+    enable_frozen_hold_tagging: bool = True
+    frozen_hold_eps_m: float = 0.05
+    frozen_hold_r_inflation: float = 9.0
+
+    # Static clutter map (Pass B: episode-isolated 3D stationary radar voxels)
     enable_static_clutter_map: bool = True
     clutter_cell_size_m: float = 15.0
     clutter_alt_cell_size_m: float = 25.0
@@ -166,6 +205,19 @@ class PreprocessConfig:
     block_home_initiation: bool = True
     block_bird_initiation: bool = True
 
+    # v3.2 Pass C: Dual-criterion utility-aware outlier pruning
+    enable_utility_pruning: bool = False
+    utility_k_nn: int = 10
+    utility_v_ref_mps: float = 12.0
+    utility_iso_min_dist_m: float = 250.0
+    utility_iso_quantile: float = 0.98
+    utility_corridor_dt_s: float = 5.0
+    utility_corridor_vmax_mps: float = 45.0
+    utility_corridor_vu_max_mps: float = 15.0
+    utility_corridor_d0_m: float = 65.0
+    utility_corridor_u0_m: float = 60.0
+    utility_min_corridor_neighbors: int = 2
+
 
 @dataclass
 class PreprocessReport:
@@ -180,6 +232,13 @@ class PreprocessReport:
     static_clutter_flagged_events: int = 0
     home_flagged_events: int = 0
     blocked_init_events: int = 0
+    per_file_swap_repaired_events: int = 0
+    const_range_downgraded_events: int = 0
+    alt0_downcast_pos2d_events: int = 0
+    exact_duplicates_removed: int = 0
+    frozen_holds_tagged: int = 0
+    domain_gate_stats: Dict[str, int] = field(default_factory=dict)
+    utility_pruning_stats: Dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -215,14 +274,639 @@ def _sort_measurements_episode_chronological(events: List[CanonicalMeasurement])
         events.sort(key=lambda ev: ev.timestamp_ns)
 
 
+def normalize_friendly_serial(val: Any) -> str:
+    """Trim leading/trailing whitespace, quotes, and float .0 artifacts from FriendDroneList serials."""
+    if val is None or isinstance(val, bool):
+        return ""
+    s = str(val).strip().strip("'\"").strip()
+    if not s or s.lower() in ("nan", "none", "null"):
+        return ""
+    # Strip trailing Excel float '.0' on numeric or alphanumeric serials (e.g. '1748FEV2HL7824051124.0')
+    if re.search(r"[A-Za-z0-9]{4,}\.0+$", s):
+        s = re.sub(r"\.0+$", "", s).strip()
+    return s
+
+
+def _stage2_normalize_friendly_serial(val: Any) -> Optional[str]:
+    """
+    Stage 2 -> Stage 3 bridge helper returning uppercase normalized serial (or None for
+    empty, <4-char, or placeholder tokens such as 'Unknown' / 'Not Applicable').
+    """
+    s = normalize_friendly_serial(val)
+    if not s or len(s) < 4 or s.lower() in {
+        "unknown",
+        "not applicable",
+        "n/a",
+        "na",
+        "none",
+        "null",
+        "nan",
+        "-",
+    }:
+        return None
+    return s.upper()
+
+
+def normalize_friend_drone_rows(rows_or_df: Any) -> List[Dict[str, str]]:
+    """
+    Normalize FriendDroneList Excel/dict records by stripping header and cell whitespace
+    (handling e.g. 'Serial Number ' and '1748FEV2HL7824051124 ' in Scenario 2 Friendly(Blue)UAS.xlsx).
+    """
+    if rows_or_df is None:
+        return []
+    records: Iterable[Dict[Any, Any]]
+    if hasattr(rows_or_df, "to_dict"):
+        records = rows_or_df.to_dict(orient="records")
+    else:
+        records = rows_or_df
+
+    normalized: List[Dict[str, str]] = []
+    for rec in records:
+        clean_rec: Dict[str, str] = {}
+        serial_val = ""
+        model_val = ""
+        proto_val = ""
+        band_val = ""
+        for k_raw, v_raw in rec.items():
+            if k_raw is None or v_raw is None:
+                continue
+            v_str = str(v_raw).strip()
+            if not v_str or v_str.lower() == "nan":
+                continue
+            k_norm = re.sub(r"\s+", " ", str(k_raw).strip().lower())
+            clean_rec[str(k_raw).strip()] = v_str
+            if "serial" in k_norm:
+                serial_val = normalize_friendly_serial(v_str)
+            elif any(tok in k_norm for tok in ("model", "manufacturer", "drone", "uav", "type")):
+                model_val = v_str
+            elif "protocol" in k_norm or "link" in k_norm:
+                proto_val = v_str
+            elif "freq" in k_norm or "band" in k_norm:
+                band_val = v_str
+        if serial_val:
+            clean_rec["serial_number"] = serial_val
+        if model_val:
+            clean_rec["uav_model"] = model_val
+        if proto_val:
+            clean_rec["protocol"] = proto_val
+        if band_val:
+            clean_rec["signal_frequency_band"] = band_val
+        if clean_rec:
+            normalized.append(clean_rec)
+    return normalized
+
+
+def trust_reported_velocity(meas: CanonicalMeasurement) -> bool:
+    """
+    Return False for sensors with verified bogus velocity fields (such as Charlie_VKYY
+    reporting speed = 0.0 m/s across moving targets from 52 m to 1,822 m).
+    """
+    if meas.metadata and meas.metadata.get("trust_reported_velocity") is False:
+        return False
+    sid = meas.sensor_id.strip().upper() if meas.sensor_id else ""
+    cid = meas.canonical_sensor_id.strip().upper() if meas.canonical_sensor_id else ""
+    return (sid not in UNTRUSTED_VELOCITY_SENSORS) and (cid not in UNTRUSTED_VELOCITY_SENSORS)
+
+
+def _is_null_island_lla(lla: np.ndarray) -> bool:
+    if lla.size < 2 or not np.all(np.isfinite(lla[:2])):
+        return False
+    return abs(float(lla[0])) < 1e-4 and abs(float(lla[1])) < 1e-4
+
+
+def _handle_null_sensor_pose_on_absolute_target(meas: CanonicalMeasurement) -> None:
+    """
+    Preserve valid target LLA/NEU rows on sensors that report (0, 0, 0) sensor_location
+    (Charlie_VKYY in S2/I1 & S3/I2, Echo_QTVS in S3/I3) by clearing Null-Island sensor_neu
+    to NaN on non-sensor-relative modalities.
+    """
+    if meas.meas_type not in _CARTESIAN_POS_MEAS_TYPES:
+        return
+    cid = meas.canonical_sensor_id.strip().upper() if meas.canonical_sensor_id else ""
+    sid = meas.sensor_id.strip().upper() if meas.sensor_id else ""
+    is_null_lla = _is_null_island_lla(meas.sensor_lla)
+    is_far_corrupted_neu = (
+        meas.sensor_neu.size == 3
+        and np.all(np.isfinite(meas.sensor_neu))
+        and (
+            float(np.hypot(meas.sensor_neu[0], meas.sensor_neu[1])) > 500_000.0
+            or abs(float(meas.sensor_neu[2])) > 50_000.0
+        )
+    )
+    if is_null_lla or ((cid in ALLOW_NULL_POSE_SENSORS or sid in ALLOW_NULL_POSE_SENSORS) and is_far_corrupted_neu):
+        meas.sensor_lla = np.full(3, np.nan, dtype=np.float64)
+        meas.sensor_neu = np.full(3, np.nan, dtype=np.float64)
+        if "null_sensor_pose_ignored" not in meas.preprocess_flags:
+            meas.preprocess_flags.append("null_sensor_pose_ignored")
+
+
+def resolve_measurement_alt_m(
+    meas: CanonicalMeasurement,
+    frame: Optional[LocalNEUFrame] = None,
+) -> Optional[float]:
+    """
+    Compute origin-invariant WGS 84 ellipsoidal target altitude alt_m (meters).
+    Caches result in meas.metadata['alt_m'].
+    """
+    if meas.metadata and "alt_m" in meas.metadata and meas.metadata["alt_m"] is not None:
+        try:
+            val = float(meas.metadata["alt_m"])
+            if np.isfinite(val):
+                return val
+        except (TypeError, ValueError):
+            pass
+
+    mt = meas.meas_type
+    alt_m: Optional[float] = None
+    if mt in (MeasurementType.POS_3D, MeasurementType.POS_3D_VEL_3D, MeasurementType.POS_3D_VEL_2D):
+        if meas.z.size >= 3 and np.all(np.isfinite(meas.z[:3])):
+            if frame is not None:
+                lla = np.asarray(
+                    frame.neu_to_lla(np.array([float(meas.z[0]), float(meas.z[1]), float(meas.z[2])], dtype=np.float64)),
+                    dtype=np.float64,
+                ).ravel()
+                alt_m = float(lla[2])
+            else:
+                alt_m = float(meas.z[2])
+    elif mt == MeasurementType.SPHERICAL_3D:
+        if (
+            meas.z.size >= 3
+            and np.all(np.isfinite(meas.z[:3]))
+            and meas.sensor_neu.size == 3
+            and np.all(np.isfinite(meas.sensor_neu))
+        ):
+            rng, az, el = float(meas.z[0]), float(meas.z[1]), float(meas.z[2])
+            r_h = rng * math.cos(el)
+            pn = float(meas.sensor_neu[0]) + r_h * math.cos(az)
+            pe = float(meas.sensor_neu[1]) + r_h * math.sin(az)
+            pu = float(meas.sensor_neu[2]) + rng * math.sin(el)
+            if frame is not None:
+                lla = np.asarray(frame.neu_to_lla(np.array([pn, pe, pu], dtype=np.float64)), dtype=np.float64).ravel()
+                alt_m = float(lla[2])
+            elif meas.sensor_lla.size == 3 and np.isfinite(meas.sensor_lla[2]):
+                alt_m = float(meas.sensor_lla[2]) + rng * math.sin(el)
+            else:
+                alt_m = pu
+
+    if alt_m is not None and np.isfinite(alt_m):
+        if meas.metadata is None:
+            meas.metadata = {}
+        meas.metadata["alt_m"] = float(alt_m)
+        return float(alt_m)
+    return None
+
+
+def _is_cyber_or_rf_for_alt0(meas: CanonicalMeasurement) -> bool:
+    cid = meas.canonical_sensor_id.strip().upper() if meas.canonical_sensor_id else ""
+    sid = meas.sensor_id.strip().upper() if meas.sensor_id else ""
+    if cid in ALT0_DOWNCAST_SENSORS or sid in ALT0_DOWNCAST_SENSORS:
+        return True
+    mod = meas.modality.upper() if meas.modality else ""
+    return ("RADAR" not in mod) and any(tok in mod for tok in ("CYBER", "PASSIVE-RF", "JAMMER", "UTM"))
+
+
+def _maybe_downcast_alt0_cyber_rf_in_place(
+    meas: CanonicalMeasurement,
+    frame: Optional[LocalNEUFrame],
+    alt0_abs_tol_m: float = 0.05,
+) -> bool:
+    """
+    Downcast 2D-effective Cyber/RF detections with location_z == 0.0 (MMJJ, IKJX, partial STUG)
+    to MeasurementType.POS_2D so scarce horizontal fixes and metadata survive lower-altitude
+    filtering without pulling 3D track heights toward 0 m ellipsoidal height.
+    """
+    if meas.meas_type not in (
+        MeasurementType.POS_3D,
+        MeasurementType.POS_3D_VEL_3D,
+        MeasurementType.POS_3D_VEL_2D,
+    ):
+        return False
+    if not _is_cyber_or_rf_for_alt0(meas):
+        return False
+    if _has_flag_prefix(meas.preprocess_flags, "msl_to_wgs84"):
+        return False
+
+    raw_alt = None
+    if meas.metadata and "raw_alt_m" in meas.metadata:
+        try:
+            raw_alt = float(meas.metadata["raw_alt_m"])
+        except (TypeError, ValueError):
+            raw_alt = None
+    alt_m = raw_alt if (raw_alt is not None and np.isfinite(raw_alt)) else resolve_measurement_alt_m(meas, frame)
+    if alt_m is None or abs(alt_m) > alt0_abs_tol_m:
+        return False
+
+    if meas.metadata is None:
+        meas.metadata = {}
+    meas.metadata["alt0_sentinel_downcast"] = True
+    meas.metadata["orig_meas_type"] = meas.meas_type.value
+    if meas.meas_type in (MeasurementType.POS_3D_VEL_3D, MeasurementType.POS_3D_VEL_2D) and meas.z.size >= 5:
+        meas.metadata["preserved_vel_ne_mps"] = [float(meas.z[3]), float(meas.z[4])]
+
+    meas.meas_type = MeasurementType.POS_2D
+    meas.z = meas.z[:2].copy()
+    if meas.R is not None:
+        meas.R = meas.R[:2, :2].copy() if (meas.R.ndim == 2 and meas.R.shape[0] >= 2 and meas.R.shape[1] >= 2) else None
+    if meas.reported_stds is not None:
+        meas.reported_stds = meas.reported_stds[:2].copy() if meas.reported_stds.size >= 2 else None
+    if "alt0_cyber_rf_downcast_pos2d" not in meas.preprocess_flags:
+        meas.preprocess_flags.append("alt0_cyber_rf_downcast_pos2d")
+    return True
+
+
+def rescue_mirror_swap_by_file(
+    measurements: Sequence[CanonicalMeasurement],
+    frame: Optional[LocalNEUFrame],
+    *,
+    force_swap: bool = False,
+) -> int:
+    """
+    Per-file mirror-swap consensus repair (v3.2):
+    Evaluates (lat, lon) <-> (lon, lat) discrepancy per (episode, file/sensor_channel).
+    Whenever file-median distance satisfies med_d_orig > 1.0 deg and med_d_swap < 1.0 deg
+    (or force_swap=True), swaps the ENTIRE file atomically so far-field tracks (1.0-2.7 deg
+    from origin) stay unified with local detections in the same file.
+    Mutates cloned measurements in place and returns count of swapped target/pose events.
+    """
+    if frame is None or not measurements:
+        return 0
+
+    lat0 = float(frame.origin_lat_deg)
+    lon0 = float(frame.origin_lon_deg)
+    groups: Dict[Tuple[Optional[int], Optional[int], str], List[CanonicalMeasurement]] = defaultdict(list)
+    for m in measurements:
+        src_file = str(m.metadata.get("source_file", "")).strip() if m.metadata else ""
+        key_str = src_file or f"{(m.team or '').strip().upper()}_{(m.canonical_sensor_id or m.sensor_id or '').strip().upper()}_{m.meas_type.value}"
+        groups[(m.scenario_id, m.iteration_id, key_str)].append(m)
+
+    swapped_events = 0
+    for _, grp in groups.items():
+        # 1. Sensor poses per file
+        pose_indices: List[int] = []
+        s_lats: List[float] = []
+        s_lons: List[float] = []
+        for idx, m in enumerate(grp):
+            if m.sensor_lla.size == 3 and np.all(np.isfinite(m.sensor_lla)) and not _is_null_island_lla(m.sensor_lla):
+                pose_indices.append(idx)
+                s_lats.append(float(m.sensor_lla[0]))
+                s_lons.append(float(m.sensor_lla[1]))
+        if pose_indices:
+            s_la_arr = np.asarray(s_lats, dtype=np.float64)
+            s_lo_arr = np.asarray(s_lons, dtype=np.float64)
+            med_la, med_lo = float(np.median(s_la_arr)), float(np.median(s_lo_arr))
+            med_d_orig = math.hypot(med_la - lat0, med_lo - lon0)
+            med_d_swap = math.hypot(med_lo - lat0, med_la - lon0)
+            whole_pose_swap = force_swap or (med_d_orig > 1.0 and med_d_swap < 1.0)
+            for k_p, idx in enumerate(pose_indices):
+                m = grp[idx]
+                la_p, lo_p, al_p = float(m.sensor_lla[0]), float(m.sensor_lla[1]), float(m.sensor_lla[2])
+                if not (abs(lo_p) <= 90.0 and abs(la_p) <= 180.0):
+                    continue
+                d_orig = math.hypot(la_p - lat0, lo_p - lon0)
+                d_swap = math.hypot(lo_p - lat0, la_p - lon0)
+                if whole_pose_swap or (d_orig > 1.0 and d_swap < 5.0 and d_swap < 0.25 * d_orig):
+                    m.sensor_lla = np.array([lo_p, la_p, al_p], dtype=np.float64)
+                    m.sensor_neu = np.asarray(frame.lla_to_neu(lo_p, la_p, al_p), dtype=np.float64).ravel()
+                    if "per_file_sensor_mirror_swap_repaired" not in m.preprocess_flags:
+                        m.preprocess_flags.append("per_file_sensor_mirror_swap_repaired")
+
+        # 2. Target LLA/Cartesian coordinates per file
+        tgt_records: List[Tuple[int, float, float, float]] = []
+        for idx, m in enumerate(grp):
+            if m.meas_type not in _CARTESIAN_POS_MEAS_TYPES or m.z.size < 2 or not np.all(np.isfinite(m.z[:2])):
+                continue
+            if m.metadata and "raw_lat_deg" in m.metadata and "raw_lon_deg" in m.metadata:
+                la_t = float(m.metadata["raw_lat_deg"])
+                lo_t = float(m.metadata["raw_lon_deg"])
+                al_t = float(m.metadata.get("raw_alt_m", frame.origin_alt_m))
+            else:
+                u_tmp = float(m.z[2]) if (m.meas_type != MeasurementType.POS_2D and m.z.size >= 3 and np.isfinite(m.z[2])) else 0.0
+                lla_ing = np.asarray(
+                    frame.neu_to_lla(np.array([float(m.z[0]), float(m.z[1]), u_tmp], dtype=np.float64)),
+                    dtype=np.float64,
+                ).ravel()
+                la_t, lo_t, al_t = float(lla_ing[0]), float(lla_ing[1]), float(lla_ing[2])
+            if np.isfinite(la_t) and np.isfinite(lo_t):
+                tgt_records.append((idx, la_t, lo_t, al_t))
+
+        if not tgt_records:
+            continue
+        la_arr = np.asarray([r[1] for r in tgt_records], dtype=np.float64)
+        lo_arr = np.asarray([r[2] for r in tgt_records], dtype=np.float64)
+        med_t_la = float(np.median(la_arr))
+        med_t_lo = float(np.median(lo_arr))
+        med_d_orig = math.hypot(med_t_la - lat0, med_t_lo - lon0)
+        med_d_swap = math.hypot(med_t_lo - lat0, med_t_la - lon0)
+        whole_file_swap = force_swap or (med_d_orig > 1.0 and med_d_swap < 1.0)
+
+        for idx, la_t, lo_t, al_t in tgt_records:
+            if not (abs(lo_t) <= 90.0 and abs(la_t) <= 180.0):
+                continue
+            d_orig = math.hypot(la_t - lat0, lo_t - lon0)
+            d_swap = math.hypot(lo_t - lat0, la_t - lon0)
+            if whole_file_swap or (d_orig > 1.0 and d_swap < 5.0 and d_swap < 0.25 * d_orig):
+                m = grp[idx]
+                fixed_neu = np.asarray(frame.lla_to_neu(lo_t, la_t, al_t), dtype=np.float64).ravel()
+                m.z[0] = fixed_neu[0]
+                m.z[1] = fixed_neu[1]
+                if m.meas_type != MeasurementType.POS_2D and m.z.size >= 3:
+                    m.z[2] = fixed_neu[2]
+                if m.metadata is None:
+                    m.metadata = {}
+                m.metadata["alt_m"] = float(al_t)
+                if "raw_lat_deg" in m.metadata and "raw_lon_deg" in m.metadata:
+                    m.metadata["raw_lat_deg"], m.metadata["raw_lon_deg"] = lo_t, la_t
+                flag = "per_file_mirror_swap_repaired" if whole_file_swap else "swapped_target_lat_lon_repaired"
+                if flag not in m.preprocess_flags:
+                    m.preprocess_flags.append(flag)
+                swapped_events += 1
+
+    return swapped_events
+
+
+def _downgrade_placeholder_const_range_cameras_in_place(
+    measurements: Sequence[CanonicalMeasurement],
+    cfg: PreprocessConfig,
+) -> int:
+    """
+    Detect placeholder constant-range camera/polar streams (e.g. Alpha_NJQL @ 1.00 m,
+    Delta_FGIX / Charlie_FGIX @ 200.00 m) via max(r) <= 1.01 m or (N >= 5 and std(r) < 1e-3 m).
+    Strips bogus range and downgrades to angle-only MeasurementType.BEARING_1D while preserving
+    azimuth, elevation (in metadata['elevation_rad']), and SAPIENT taxonomy.
+    """
+    groups: Dict[Tuple[Optional[int], Optional[int], str], List[CanonicalMeasurement]] = defaultdict(list)
+    for m in measurements:
+        if m.meas_type in (MeasurementType.SPHERICAL_3D, MeasurementType.POLAR_2D) and m.z.size >= 2:
+            if np.isfinite(m.z[0]) and np.isfinite(m.z[1]):
+                src = str(m.metadata.get("source_file", "")).strip() if m.metadata else ""
+                k_str = src or f"{(m.team or '').strip().upper()}_{(m.canonical_sensor_id or m.sensor_id or '').strip().upper()}"
+                groups[(m.scenario_id, m.iteration_id, k_str)].append(m)
+
+    downgraded = 0
+    for _, grp in groups.items():
+        rngs = np.asarray([float(m.z[0]) for m in grp], dtype=np.float64)
+        is_placeholder = (
+            float(np.max(rngs)) <= cfg.const_range_max_placeholder_m
+            or (rngs.size >= cfg.const_range_min_group_size and float(np.std(rngs)) < cfg.const_range_std_tol_m)
+        )
+        if not is_placeholder:
+            continue
+
+        for m in grp:
+            orig_mt = m.meas_type
+            az_rad = float(m.z[1])
+            if m.metadata is None:
+                m.metadata = {}
+            m.metadata["placeholder_range_m"] = float(m.z[0])
+            m.metadata["downgraded_from"] = orig_mt.value
+            if orig_mt == MeasurementType.SPHERICAL_3D and m.z.size >= 3 and np.isfinite(m.z[2]):
+                m.metadata["elevation_rad"] = float(m.z[2])
+            if m.R is not None and m.R.ndim == 2 and m.R.shape[0] >= 2 and m.R.shape[1] >= 2:
+                az_var = float(m.R[1, 1])
+                m.R = np.array([[az_var]], dtype=np.float64) if (np.isfinite(az_var) and az_var > 0.0) else None
+            else:
+                m.R = None
+            if m.reported_stds is not None and m.reported_stds.size >= 2:
+                az_std = float(m.reported_stds[1])
+                m.reported_stds = np.array([az_std], dtype=np.float64) if (np.isfinite(az_std) and az_std > 0.0) else None
+            else:
+                m.reported_stds = None
+
+            m.meas_type = MeasurementType.BEARING_1D
+            m.z = np.array([az_rad], dtype=np.float64)
+            m.can_initiate = False
+            if "placeholder_const_range_downgraded" not in m.preprocess_flags:
+                m.preprocess_flags.append("placeholder_const_range_downgraded")
+            downgraded += 1
+
+    return downgraded
+
+
+def _measurement_attribute_richness(meas: CanonicalMeasurement) -> Tuple[int, float]:
+    """Score attribute completeness so exact deduplication retains the richest row."""
+    score = 0
+    lbl, cls_conf = _extract_primary_classification(meas.raw_classification, meas.metadata)
+    if lbl not in ("unknown", "other", ""):
+        score += 4
+    if meas.raw_classification and str(meas.raw_classification).strip():
+        score += 2
+    if meas.metadata:
+        for k in ("serialNumber", "serial_number", "uavModel", "uav_model", "protocol", "frequencyBand", "centerFrequency", "objectInfo", "trackInfo"):
+            v = meas.metadata.get(k)
+            if v is not None and str(v).strip() and str(v).strip().lower() not in ("unknown", "nan", "none"):
+                score += 2
+    det_c = _normalize_confidence(meas.detection_confidence)
+    conf_tiebreak = float(det_c if det_c is not None else (cls_conf if cls_conf is not None else 0.0))
+    return score, conf_tiebreak
+
+
+def deduplicate_exact_measurements(
+    measurements: Sequence[CanonicalMeasurement],
+    *,
+    pos_decimals: int = 2,
+    time_decimals: int = 3,
+) -> Tuple[List[CanonicalMeasurement], int]:
+    """
+    Remove exact/near-exact repeat detections (default 0.01 m, 1 ms) per sensor channel,
+    retaining the single row with the richest SAPIENT attributes / highest confidence.
+    Eliminates 18.73%-21.45% NYTF packet duplicate bursts without losing metadata.
+    """
+    if not measurements:
+        return [], 0
+
+    t0_by_ep: Dict[EpisodeKey, int] = {}
+    for m in measurements:
+        ep = (m.scenario_id, m.iteration_id)
+        if ep not in t0_by_ep or m.timestamp_ns < t0_by_ep[ep]:
+            t0_by_ep[ep] = m.timestamp_ns
+
+    best_by_key: Dict[Tuple[Any, ...], Tuple[int, Tuple[int, float], CanonicalMeasurement]] = {}
+    passthrough: List[Tuple[int, CanonicalMeasurement]] = []
+    n_dups = 0
+
+    for idx, m in enumerate(measurements):
+        if m.meas_type == MeasurementType.METADATA_ONLY or m.z.size == 0 or not np.all(np.isfinite(m.z)):
+            passthrough.append((idx, m))
+            continue
+        ep = (m.scenario_id, m.iteration_id)
+        t_rel_r = round((m.timestamp_ns - t0_by_ep[ep]) * 1e-9, time_decimals)
+        s_key = f"{(m.team or '').strip().upper()}_{(m.canonical_sensor_id or m.sensor_id or '').strip().upper()}"
+        z0 = round(float(m.z[0]), pos_decimals)
+        z1 = round(float(m.z[1]), pos_decimals) if m.z.size >= 2 else 0.0
+        z2 = round(float(m.z[2]), pos_decimals) if (m.meas_type != MeasurementType.POS_2D and m.z.size >= 3) else 0.0
+        key = (ep[0], ep[1], s_key, m.meas_type.value, z0, z1, z2, t_rel_r)
+
+        rich = _measurement_attribute_richness(m)
+        prev = best_by_key.get(key)
+        if prev is None:
+            best_by_key[key] = (idx, rich, m)
+        else:
+            n_dups += 1
+            if rich > prev[1]:
+                best_by_key[key] = (prev[0], rich, m)
+
+    merged: List[Tuple[int, CanonicalMeasurement]] = passthrough + [
+        (entry[0], entry[2]) for entry in best_by_key.values()
+    ]
+    merged.sort(key=lambda item: item[0])
+    return [item[1] for item in merged], n_dups
+
+
+def apply_domain_gate(
+    measurements: Sequence[CanonicalMeasurement],
+    *,
+    frame: Optional[LocalNEUFrame] = None,
+    max_range_m: Optional[float] = 5_000.0,
+    min_alt_m: Optional[float] = -50.0,
+    max_alt_m: Optional[float] = 1_000.0,
+    max_speed_mps: Optional[float] = 60.0,
+    downcast_alt0_cyber_rf: bool = True,
+    alt0_abs_tol_m: float = 0.05,
+) -> Tuple[List[CanonicalMeasurement], Dict[str, int]]:
+    """
+    Origin-invariant C-UAS physical domain gate (v3.2):
+    Drops commercial airliners, >5 km background radar scatter, and subterranean multipath
+    using horizontal range, absolute WGS 84 altitude alt_m (invariant to episode h0), and
+    trusted velocity (skipping Charlie_VKYY 0.0 m/s), while rescuing alt_m == 0.0 Cyber/RF
+    anchors by downcasting them vertically to MeasurementType.POS_2D.
+    """
+    stats: Dict[str, int] = {
+        "dropped_range": 0,
+        "dropped_alt_low": 0,
+        "dropped_alt_high": 0,
+        "dropped_speed": 0,
+        "downcast_alt0_pos2d": 0,
+        "dropped_any": 0,
+    }
+    if not measurements:
+        return [], stats
+
+    kept: List[CanonicalMeasurement] = []
+    for orig in measurements:
+        m = _clone_measurement(orig)
+        _handle_null_sensor_pose_on_absolute_target(m)
+        if downcast_alt0_cyber_rf and _maybe_downcast_alt0_cyber_rf_in_place(m, frame, alt0_abs_tol_m=alt0_abs_tol_m):
+            stats["downcast_alt0_pos2d"] += 1
+
+        mt = m.meas_type
+        if mt in (MeasurementType.METADATA_ONLY, MeasurementType.BEARING_1D) or m.z.size == 0:
+            kept.append(m)
+            continue
+
+        drop = False
+        horiz_dist: Optional[float] = None
+        if mt in _CARTESIAN_POS_MEAS_TYPES and m.z.size >= 2 and np.all(np.isfinite(m.z[:2])):
+            horiz_dist = float(np.hypot(m.z[0], m.z[1]))
+        elif mt in (MeasurementType.SPHERICAL_3D, MeasurementType.POLAR_2D) and m.z.size >= 2:
+            if m.sensor_neu.size == 3 and np.all(np.isfinite(m.sensor_neu)):
+                rng, az = float(m.z[0]), float(m.z[1])
+                el = float(m.z[2]) if (mt == MeasurementType.SPHERICAL_3D and m.z.size >= 3) else 0.0
+                r_h = rng * math.cos(el)
+                pn = float(meas_n := m.sensor_neu[0] + r_h * math.cos(az))
+                pe = float(m.sensor_neu[1] + r_h * math.sin(az))
+                horiz_dist = math.hypot(pn, pe)
+
+        if max_range_m is not None and max_range_m > 0.0 and horiz_dist is not None and horiz_dist > max_range_m:
+            stats["dropped_range"] += 1
+            drop = True
+
+        if mt != MeasurementType.POS_2D and mt != MeasurementType.POLAR_2D:
+            alt_m = resolve_measurement_alt_m(m, frame)
+            if alt_m is not None:
+                if min_alt_m is not None and alt_m < min_alt_m:
+                    stats["dropped_alt_low"] += 1
+                    drop = True
+                if max_alt_m is not None and max_alt_m > 0.0 and alt_m > max_alt_m:
+                    stats["dropped_alt_high"] += 1
+                    drop = True
+
+        if max_speed_mps is not None and max_speed_mps > 0.0 and trust_reported_velocity(m):
+            spd = _measured_speed(m)
+            if spd is not None and np.isfinite(spd) and spd > max_speed_mps:
+                stats["dropped_speed"] += 1
+                drop = True
+
+        if drop:
+            stats["dropped_any"] += 1
+        else:
+            kept.append(m)
+
+    return kept, stats
+
+
+def tag_frozen_holds(
+    measurements: Sequence[CanonicalMeasurement],
+    *,
+    eps_m: float = 0.05,
+    r_inflation: float = 9.0,
+    require_object_id: bool = True,
+) -> Tuple[List[CanonicalMeasurement], int]:
+    """
+    Tag consecutive held/frozen positions (within eps_m = 0.05 m in 3D/2D NEU) per
+    (episode, sensor_key, raw_object_id) as is_frozen_hold = True and inflate R by
+    r_inflation (default 9.0) instead of deleting them, preserving hovering UXYJ/STUG/ILYS
+    GT recall and track liveness without over-tightening track covariance P.
+    """
+    if not measurements or eps_m <= 0.0:
+        return [_clone_measurement(m) for m in measurements], 0
+
+    cloned = [_clone_measurement(m) for m in measurements]
+    indexed_groups: Dict[Tuple[Optional[int], Optional[int], str, str], List[int]] = defaultdict(list)
+
+    for idx, m in enumerate(cloned):
+        if m.meas_type not in _CARTESIAN_POS_MEAS_TYPES or m.z.size < 2 or not np.all(np.isfinite(m.z[:2])):
+            continue
+        oid = str(getattr(m, "raw_object_id", "") or "").strip()
+        if not oid or oid.upper() in ("NA", "NONE", "NAN"):
+            if require_object_id:
+                continue
+            oid = "__NO_OID__"
+        s_key = f"{(m.team or '').strip().upper()}_{(m.canonical_sensor_id or m.sensor_id or '').strip().upper()}"
+        indexed_groups[(m.scenario_id, m.iteration_id, s_key, oid)].append(idx)
+
+    eps2 = eps_m * eps_m
+    std_scale = math.sqrt(max(r_inflation, 1.0))
+    n_tagged = 0
+
+    for _, idxs in indexed_groups.items():
+        if len(idxs) < 2:
+            continue
+        idxs.sort(key=lambda i: cloned[i].timestamp_ns)
+        first = cloned[idxs[0]]
+        last_n = float(first.z[0])
+        last_e = float(first.z[1])
+        last_u = float(first.z[2]) if (first.meas_type != MeasurementType.POS_2D and first.z.size >= 3) else 0.0
+
+        for i in idxs[1:]:
+            m = cloned[i]
+            cur_n = float(m.z[0])
+            cur_e = float(m.z[1])
+            cur_u = float(m.z[2]) if (m.meas_type != MeasurementType.POS_2D and m.z.size >= 3) else 0.0
+            dist2 = (cur_n - last_n) ** 2 + (cur_e - last_e) ** 2 + (cur_u - last_u) ** 2
+            if dist2 <= eps2:
+                already_flagged = "is_frozen_hold" in m.preprocess_flags
+                if not already_flagged:
+                    m.preprocess_flags.append("is_frozen_hold")
+                    if m.R is not None and r_inflation > 1.0:
+                        m.R = m.R * float(r_inflation)
+                    if m.reported_stds is not None and r_inflation > 1.0:
+                        m.reported_stds = m.reported_stds * std_scale
+                if m.metadata is None:
+                    m.metadata = {}
+                m.metadata["is_frozen_hold"] = True
+                m.metadata["r_inflation_factor"] = float(r_inflation)
+                m.metadata["skip_attribute_repeat_update"] = True
+                m.can_initiate = False
+                n_tagged += 1
+            else:
+                last_n, last_e, last_u = cur_n, cur_e, cur_u
+
+    return cloned, n_tagged
+
+
 def _resolve_geoid_undulation(frame: LocalNEUFrame, cfg: PreprocessConfig) -> Tuple[float, str]:
     """
     Determine geoid undulation N = h_WGS84 - H_MSL at scenario origin.
-    1. Uses explicit cfg.geoid_undulation_m when provided.
-    2. Queries local pyproj EGM96/EGM2008 vertical grids with allow_ballpark=False.
-    3. If local grids are missing and PROJ_NETWORK != 'OFF', temporarily enables pyproj
-       CDN grid streaming (caching the tile locally in PROJ's user data directory).
-    4. Caches results per origin and emits at most one offline warning per unique origin.
     """
     if cfg.geoid_undulation_m is not None:
         return float(cfg.geoid_undulation_m), "manual_config"
@@ -238,7 +922,6 @@ def _resolve_geoid_undulation(frame: LocalNEUFrame, cfg: PreprocessConfig) -> Tu
         from pyproj import Transformer
         import pyproj.network as proj_net
 
-        # Pass 1: Local installed PROJ grids (offline fast path)
         for vertical_crs, tag in (("EPSG:4326+5773", "pyproj_egm96"), ("EPSG:4326+3855", "pyproj_egm2008")):
             try:
                 tr = Transformer.from_crs(
@@ -255,7 +938,6 @@ def _resolve_geoid_undulation(frame: LocalNEUFrame, cfg: PreprocessConfig) -> Tu
             except Exception:
                 continue
 
-        # Pass 2: Stream & cache local PROJ CDN GeoTIFF chunk if PROJ_NETWORK is not disabled
         env_net = os.environ.get("PROJ_NETWORK", "").strip().upper()
         if env_net != "OFF":
             prev_net_state = bool(proj_net.is_network_enabled())
@@ -303,17 +985,11 @@ def _resolve_geoid_undulation(frame: LocalNEUFrame, cfg: PreprocessConfig) -> Tu
 
 
 def _resolve_geoid_undulation_m(frame: LocalNEUFrame, cfg: PreprocessConfig) -> float:
-    """Backward-compatible float wrapper around _resolve_geoid_undulation."""
     val, _ = _resolve_geoid_undulation(frame, cfg)
     return val
 
 
 def _is_msl_datum(datum: Optional[str]) -> bool:
-    """
-    Detect orthometric / geoid (MSL) altitude datums, including standard SAPIENT
-    LOCATION_DATUM_WGS84_G (geoid), EGM_96 / EGM-2008, Mean Sea Level, and EPSG:5773.
-    Memoized over distinct datum strings to eliminate per-event regex compilation.
-    """
     if not datum:
         return False
     cached = _MSL_DATUM_CACHE.get(datum)
@@ -347,7 +1023,6 @@ def _match_canonical_label(text: str) -> str:
 
 
 def _normalize_confidence(raw_conf: Any) -> Optional[float]:
-    """Normalize SAPIENT confidence in (0, 1] or (0, 100], treating 0.0 protobuf defaults as unset."""
     if raw_conf is None:
         return None
     try:
@@ -368,10 +1043,6 @@ def _collect_classification_candidates(
     parent_conf: float = 1.0,
     depth: int = 0,
 ) -> List[Tuple[int, float, str]]:
-    """
-    Recursively extract (specificity_depth, effective_confidence, canonical_label) tuples
-    from parsed SAPIENT classification dicts/lists (including nested subClass trees).
-    """
     out: List[Tuple[int, float, str]] = []
     if isinstance(node, list):
         for elem in node:
@@ -429,11 +1100,6 @@ def _extract_primary_classification(
     raw_cls: Optional[str],
     metadata: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, Optional[float]]:
-    """
-    Extract the primary (highest-confidence, most-specific) canonical SAPIENT label and
-    optional class confidence in [0, 1] from scalar strings, JSON/Python serialized structures,
-    nested SAPIENT subClass trees, or fallback objectInfo/trackInfo metadata.
-    """
     cls_str = str(raw_cls).strip() if (raw_cls is not None and str(raw_cls).strip()) else ""
     obj_str = ""
     trk_str = ""
@@ -508,17 +1174,13 @@ def _apply_msl_harmonization_in_place(
     frame: LocalNEUFrame,
     undulation_m: float,
 ) -> Tuple[bool, bool]:
-    """
-    Shift target and/or sensor orthometric (MSL) altitudes to WGS 84 ellipsoidal height once.
-    Returns (target_adjusted, sensor_adjusted).
-    """
     target_adj = False
     sensor_adj = False
     if abs(undulation_m) <= 1e-3:
         return target_adj, sensor_adj
 
     if _is_msl_datum(meas.sensor_datum) and not _has_flag_prefix(meas.preprocess_flags, "sensor_msl_to_wgs84"):
-        if meas.sensor_lla.size == 3 and np.all(np.isfinite(meas.sensor_lla)):
+        if meas.sensor_lla.size == 3 and np.all(np.isfinite(meas.sensor_lla)) and not _is_null_island_lla(meas.sensor_lla):
             meas.sensor_lla[2] += undulation_m
             meas.sensor_neu = frame.lla_to_neu(
                 float(meas.sensor_lla[0]),
@@ -551,11 +1213,6 @@ def _compute_episode_ground_ref_u_m(
     events: List[CanonicalMeasurement],
     frame: LocalNEUFrame,
 ) -> Dict[EpisodeKey, float]:
-    """
-    Estimate downward ground-reference vertical offset per episode in scenario-origin NEU.
-    Protects near-ground targets when GT-free extrapolation episodes derive an elevated
-    Tier-3 airborne origin altitude from target coordinates lacking explicit sensor_location_z.
-    """
     by_ep: Dict[EpisodeKey, List[CanonicalMeasurement]] = defaultdict(list)
     for m in events:
         by_ep[(m.scenario_id, m.iteration_id)].append(m)
@@ -568,8 +1225,9 @@ def _compute_episode_ground_ref_u_m(
             if (
                 m.sensor_lla.size == 3
                 and np.isfinite(m.sensor_lla[2])
+                and not _is_null_island_lla(m.sensor_lla)
                 and m.sensor_neu.size == 3
-                and np.isfinite(m.sensor_neu[2])
+                and np.all(np.isfinite(m.sensor_neu))
                 and abs(float(m.sensor_neu[2])) <= 10_000.0
             ):
                 finite_u.append(float(m.sensor_neu[2]))
@@ -586,7 +1244,6 @@ def _compute_episode_ground_ref_u_m(
 
 
 def _sanitize_noise_fields(meas: CanonicalMeasurement) -> None:
-    """Validate and sanitize both full covariance R and partial reported_stds with diagonal/Cholesky fast-paths."""
     dim = meas.z.size
     if meas.R is not None:
         R_mat = meas.R
@@ -637,17 +1294,11 @@ def _try_repair_swapped_lat_lon_in_place(
     frame: Optional[LocalNEUFrame],
     max_radius_m: float,
 ) -> bool:
-    """
-    Detect and repair SAPIENT detections or sensor poses where (latitude, longitude) were
-    swapped in (location_x, location_y) or (sensor_location_x, sensor_location_y).
-    Only repairs when unswapping lands strictly within max_radius_m of the episode origin.
-    """
     if frame is None:
         return False
 
     repaired = False
-
-    if meas.sensor_lla.size == 3 and np.all(np.isfinite(meas.sensor_lla)):
+    if meas.sensor_lla.size == 3 and np.all(np.isfinite(meas.sensor_lla)) and not _is_null_island_lla(meas.sensor_lla):
         if meas.sensor_neu.size == 3 and np.all(np.isfinite(meas.sensor_neu)):
             if float(np.hypot(meas.sensor_neu[0], meas.sensor_neu[1])) > max_radius_m * 2.0:
                 s_lat, s_lon, s_alt = float(meas.sensor_lla[0]), float(meas.sensor_lla[1]), float(meas.sensor_lla[2])
@@ -660,12 +1311,7 @@ def _try_repair_swapped_lat_lon_in_place(
                         repaired = True
 
     mt = meas.meas_type
-    if mt in (
-        MeasurementType.POS_3D,
-        MeasurementType.POS_3D_VEL_3D,
-        MeasurementType.POS_3D_VEL_2D,
-        MeasurementType.POS_2D,
-    ):
+    if mt in _CARTESIAN_POS_MEAS_TYPES and not _has_flag_prefix(meas.preprocess_flags, "per_file_mirror_swap"):
         r_horiz = float(np.hypot(meas.z[0], meas.z[1]))
         if r_horiz > max_radius_m:
             u_tmp = float(meas.z[2]) if (mt != MeasurementType.POS_2D and meas.z.size >= 3) else 0.0
@@ -693,7 +1339,6 @@ def _check_physical_sanity(
     ground_ref_u_m: float = 0.0,
     frame: Optional[LocalNEUFrame] = None,
 ) -> Optional[str]:
-    """Return drop reason string if measurement violates physical sanity bounds, else None."""
     is_lost = bool(meas.state and meas.state.strip().lower() == "lost")
     if is_lost:
         if cfg.drop_lost_state:
@@ -716,6 +1361,7 @@ def _check_physical_sanity(
     if not np.all(np.isfinite(meas.z)):
         return "non_finite_values"
 
+    _handle_null_sensor_pose_on_absolute_target(meas)
     _try_repair_swapped_lat_lon_in_place(meas, frame, cfg.max_geofence_radius_m)
 
     mt = meas.meas_type
@@ -734,7 +1380,7 @@ def _check_physical_sanity(
         ):
             return "corrupted_sensor_pose"
     elif meas.sensor_neu.size == 3 and np.all(np.isfinite(meas.sensor_neu)):
-        if abs(float(meas.sensor_neu[2])) > 50_000.0:
+        if abs(float(meas.sensor_neu[2])) > 50_000.0 or float(np.hypot(meas.sensor_neu[0], meas.sensor_neu[1])) > 500_000.0:
             meas.sensor_neu = np.full(3, np.nan, dtype=np.float64)
             meas.preprocess_flags.append("corrupted_sensor_pose_cleared")
 
@@ -742,12 +1388,7 @@ def _check_physical_sanity(
     min_alt = min(0.0, float(ground_ref_u_m)) + cfg.min_alt_rel_origin_m - alt_margin
     max_alt = cfg.max_alt_rel_origin_m + alt_margin
 
-    if mt in (
-        MeasurementType.POS_3D,
-        MeasurementType.POS_3D_VEL_3D,
-        MeasurementType.POS_3D_VEL_2D,
-        MeasurementType.POS_2D,
-    ):
+    if mt in _CARTESIAN_POS_MEAS_TYPES:
         r_horiz = float(np.hypot(meas.z[0], meas.z[1]))
         if r_horiz > cfg.max_geofence_radius_m:
             return "outside_geofence"
@@ -755,12 +1396,13 @@ def _check_physical_sanity(
             alt_u = float(meas.z[2])
             if alt_u < min_alt or alt_u > max_alt:
                 return "extreme_altitude"
-        if mt == MeasurementType.POS_3D_VEL_3D:
-            if float(np.linalg.norm(meas.z[3:6])) > cfg.max_speed_mps:
-                return "extreme_velocity"
-        elif mt == MeasurementType.POS_3D_VEL_2D:
-            if float(np.hypot(meas.z[3], meas.z[4])) > cfg.max_speed_mps:
-                return "extreme_velocity"
+        if trust_reported_velocity(meas):
+            if mt == MeasurementType.POS_3D_VEL_3D:
+                if float(np.linalg.norm(meas.z[3:6])) > cfg.max_speed_mps:
+                    return "extreme_velocity"
+            elif mt == MeasurementType.POS_3D_VEL_2D:
+                if float(np.hypot(meas.z[3], meas.z[4])) > cfg.max_speed_mps:
+                    return "extreme_velocity"
 
     elif mt in (MeasurementType.SPHERICAL_3D, MeasurementType.POLAR_2D):
         rng = float(meas.z[0])
@@ -788,28 +1430,23 @@ def _check_physical_sanity(
             ):
                 return "outside_geofence"
 
+    resolve_measurement_alt_m(meas, frame)
     _sanitize_noise_fields(meas)
     return None
 
 
 def _is_primary_cyber_or_utm(meas: CanonicalMeasurement) -> bool:
-    """
-    Identify cooperative UTM or dedicated Cyber protocol sensors without misfiring on
-    compound Passive-RF/Jammer tags such as 'PASSIVE-RF--JAMMER--CYBER' (Delta_MMJJ).
-    """
     if meas.canonical_sensor_id.upper() in {"CEQX", "STUG", "VKYY", "QTVS"}:
         return True
     parts = [p.strip() for p in meas.modality.upper().split("--") if p.strip()]
     if not parts:
         return False
-    primary = parts[0]
-    return primary in {"CYBER", "UTM"}
+    return parts[0] in {"CYBER", "UTM"}
 
 
 def _project_for_whitelist(
     meas: CanonicalMeasurement,
 ) -> Optional[Tuple[float, float, Optional[float]]]:
-    """Project Cartesian, Spherical, or Polar measurements to (n_m, e_m, optional_u_m) for cell whitelisting."""
     mt = meas.meas_type
     if mt in (MeasurementType.POS_3D, MeasurementType.POS_3D_VEL_3D, MeasurementType.POS_3D_VEL_2D):
         return float(meas.z[0]), float(meas.z[1]), float(meas.z[2])
@@ -836,11 +1473,50 @@ def _project_for_whitelist(
 
 
 def _measured_speed(meas: CanonicalMeasurement) -> Optional[float]:
+    if not trust_reported_velocity(meas):
+        return None
     if meas.meas_type == MeasurementType.POS_3D_VEL_3D:
         return float(np.linalg.norm(meas.z[3:6]))
     if meas.meas_type == MeasurementType.POS_3D_VEL_2D:
         return float(np.hypot(meas.z[3], meas.z[4]))
     return None
+
+
+def _estimate_finite_diff_speeds(events: Sequence[CanonicalMeasurement]) -> Dict[int, float]:
+    """
+    Estimate finite-difference 3D/2D speed along (episode, sensor_key, raw_object_id) streams
+    for measurements lacking trusted explicit velocity (e.g. Charlie_VKYY or POS_3D radars).
+    Returns mapping id(meas) -> speed_mps.
+    """
+    chains: Dict[Tuple[Optional[int], Optional[int], str, str], List[CanonicalMeasurement]] = defaultdict(list)
+    for m in events:
+        if _measured_speed(m) is not None or m.meas_type not in _CARTESIAN_POS_MEAS_TYPES or m.z.size < 2:
+            continue
+        oid = str(getattr(m, "raw_object_id", "") or "").strip()
+        if not oid or oid.upper() in ("NA", "NONE", "NAN"):
+            continue
+        s_key = f"{(m.team or '').strip().upper()}_{(m.canonical_sensor_id or m.sensor_id or '').strip().upper()}"
+        chains[(m.scenario_id, m.iteration_id, s_key, oid)].append(m)
+
+    fd_speeds: Dict[int, float] = {}
+    for _, seq in chains.items():
+        if len(seq) < 2:
+            continue
+        seq.sort(key=lambda ev: ev.timestamp_ns)
+        for i in range(len(seq)):
+            prev_m = seq[i - 1] if i > 0 else seq[i]
+            next_m = seq[i + 1] if i + 1 < len(seq) else seq[i]
+            dt_s = (next_m.timestamp_ns - prev_m.timestamp_ns) * 1e-9
+            if dt_s <= 1e-3:
+                continue
+            dn = float(next_m.z[0]) - float(prev_m.z[0])
+            de = float(next_m.z[1]) - float(prev_m.z[1])
+            du = 0.0
+            if prev_m.meas_type != MeasurementType.POS_2D and next_m.meas_type != MeasurementType.POS_2D:
+                if prev_m.z.size >= 3 and next_m.z.size >= 3:
+                    du = float(next_m.z[2]) - float(prev_m.z[2])
+            fd_speeds[id(seq[i])] = math.sqrt(dn * dn + de * de + du * du) / dt_s
+    return fd_speeds
 
 
 def _radar_voxel(
@@ -855,10 +1531,6 @@ def _radar_voxel(
 
 
 def _is_high_conf_uas_cluster_item(item: Sequence[Any], min_conf: float) -> bool:
-    """
-    Check whether a radar cluster item carries a high-confidence UAS taxonomic label.
-    Supports both 7-tuples (with optional cls_conf) and legacy 6-tuples.
-    """
     lbl = item[5]
     if lbl not in UAS_POSITIVE_LABELS:
         return False
@@ -867,11 +1539,6 @@ def _is_high_conf_uas_cluster_item(item: Sequence[Any], min_conf: float) -> bool
 
 
 def _has_uas_taxonomy_exemption(items: Sequence[Sequence[Any]], cfg: PreprocessConfig) -> bool:
-    """
-    Return True when high-confidence UAS taxonomy dominates a slow/hovering radar cluster
-    (applies uniformly across non-Doppler and Doppler radars so hovering multi-rotors and
-    ground UAS transmitters are not misclassified as static clutter).
-    """
     if not items:
         return False
     fixed_frac = sum(1 for it in items if it[5] in ("fixed object", "land vehicle")) / len(items)
@@ -911,15 +1578,11 @@ def _evaluate_radar_cluster_is_static_clutter(
 def _build_static_clutter_voxels(
     events: List[CanonicalMeasurement],
     cfg: PreprocessConfig,
+    fd_speeds: Optional[Dict[int, float]] = None,
 ) -> Set[RadarVoxelKey]:
-    """
-    Identify recurring stationary 3D radar clutter voxels (scen_id, iter_id, ix, iy, iz)
-    isolated per episode in scenario-origin NEU. Cross-modality whitelisting requires either
-    a trusted primary Cyber/UTM feed or positive UAS/air-vehicle taxonomy so non-radar
-    'bird'/'other'/'unknown' noise cannot unmask persistent static radar clutter cells.
-    """
     cell_size = cfg.clutter_cell_size_m
     alt_size = cfg.clutter_alt_cell_size_m
+    fd_map = fd_speeds if fd_speeds is not None else _estimate_finite_diff_speeds(events)
 
     radar_bins: Dict[RadarVoxelKey, List[RadarClusterItem]] = defaultdict(list)
     whitelist_3d_counts: Counter[Tuple[Optional[int], Optional[int], int, int, int]] = Counter()
@@ -959,7 +1622,12 @@ def _build_static_clutter_voxels(
             continue
 
         if "RADAR" in mod and m.meas_type in _RADAR_SPATIAL_MEAS_TYPES:
+            if not trust_reported_velocity(m) and id(m) not in fd_map:
+                # Untrusted zero-speed sensor (Charlie_VKYY) without FD chain support cannot seed static clutter
+                continue
             spd = _measured_speed(m)
+            if spd is None:
+                spd = fd_map.get(id(m))
             if spd is not None and spd > cfg.clutter_max_speed_mps:
                 continue
             vox = _radar_voxel(m, cell_size, alt_size)
@@ -1011,10 +1679,6 @@ def _score_clutter_and_initiation(
     in_static_clutter_cell: bool,
     cfg: PreprocessConfig,
 ) -> Tuple[float, bool]:
-    """
-    Compute per-detection P(clutter) in [0.01, 0.99] and track-initiation eligibility.
-    Uses memoized _extract_primary_classification and avoids list reallocation when no Pass B flags exist.
-    """
     if meas.preprocess_flags and any(f in _PASS_B_MANAGED_FLAGS for f in meas.preprocess_flags):
         meas.preprocess_flags = [f for f in meas.preprocess_flags if f not in _PASS_B_MANAGED_FLAGS]
 
@@ -1041,6 +1705,10 @@ def _score_clutter_and_initiation(
     if in_static_clutter_cell:
         base_p = 0.85 + 0.15 * base_p
         meas.preprocess_flags.append("static_clutter_cell")
+        if meas.metadata is None:
+            meas.metadata = {}
+        # Birth-only block so hovering FPV tracks near clutter voxels remain unblinded
+        meas.metadata["static_clutter_birth_block_only"] = True
 
     is_home = primary_lbl == "home"
     if is_home:
@@ -1053,6 +1721,8 @@ def _score_clutter_and_initiation(
         meas.meas_type == MeasurementType.METADATA_ONLY
         or meas.z.size == 0
         or "state_lost_cue" in meas.preprocess_flags
+        or "placeholder_const_range_downgraded" in meas.preprocess_flags
+        or "is_frozen_hold" in meas.preprocess_flags
     ):
         can_init = False
     if meas.is_quarantined:
@@ -1070,14 +1740,285 @@ def _score_clutter_and_initiation(
     return clutter_p, can_init
 
 
+def _has_identification_utility(
+    meas: CanonicalMeasurement,
+    friendly_serial_set: FrozenSet[str],
+) -> bool:
+    """
+    Identification Utility U_id(z_l) in {0, 1}:
+    True if z_l originates from a priority cooperative/Cyber/RF identification channel,
+    carries non-trivial SAPIENT taxonomy/protocol/serial/frequency band, or matches FriendDroneList.
+    """
+    cid = (meas.canonical_sensor_id or "").strip().upper()
+    sid = (meas.sensor_id or "").strip().upper()
+    if cid in PRIORITY_ID_SENSORS or sid in PRIORITY_ID_SENSORS or _is_primary_cyber_or_utm(meas):
+        return True
+    mod = (meas.modality or "").upper()
+    if "RADAR" not in mod and any(k in mod for k in ("CYBER", "UTM", "PASSIVE-RF")):
+        return True
+
+    primary_lbl, _ = _extract_primary_classification(meas.raw_classification, meas.metadata)
+    if primary_lbl in UAS_POSITIVE_LABELS or primary_lbl == "air vehicle":
+        return True
+
+    if meas.metadata:
+        for key in ("serialNumber", "serial_number", "uavSerial", "serial"):
+            sv = normalize_friendly_serial(meas.metadata.get(key))
+            if sv and sv.lower() not in ("unknown", "not applicable", "none", "nan"):
+                return True
+            if sv and sv in friendly_serial_set:
+                return True
+        for key in ("uavModel", "uav_model", "protocol", "frequencyBand", "signal_frequency_band", "centerFrequency"):
+            val = meas.metadata.get(key)
+            if val is not None and str(val).strip().lower() not in ("", "unknown", "not applicable", "none", "nan"):
+                return True
+    return False
+
+
+def _gates_active_track_states(
+    pos_neu: Tuple[float, float, Optional[float]],
+    meas: CanonicalMeasurement,
+    active_track_states: Optional[Sequence[Any]],
+) -> bool:
+    """Check whether measurement gates onto any provided active/tentative track state (chi2_{m,0.99})."""
+    if not active_track_states:
+        return False
+    pn, pe, pu = pos_neu
+    use_3d = pu is not None
+    gate_thr = float(chi2.ppf(0.99, df=3 if use_3d else 2))
+
+    meas_var_ne = 25.0 ** 2
+    meas_var_u = 35.0 ** 2
+    if meas.R is not None and meas.R.ndim == 2 and meas.R.shape[0] >= 2:
+        meas_var_ne = max(float(0.5 * (meas.R[0, 0] + meas.R[1, 1])), 4.0)
+        if use_3d and meas.R.shape[0] >= 3:
+            meas_var_u = max(float(meas.R[2, 2]), 4.0)
+
+    for trk in active_track_states:
+        t_pos: Optional[np.ndarray] = None
+        t_cov: Optional[np.ndarray] = None
+        if isinstance(trk, dict):
+            raw_p = trk.get("pos_neu", trk.get("x"))
+            if raw_p is not None:
+                t_pos = np.asarray(raw_p, dtype=np.float64).ravel()[:3]
+            if "cov_pos" in trk or "P" in trk:
+                raw_c = trk.get("cov_pos", trk.get("P"))
+                if raw_c is not None:
+                    t_cov = np.asarray(raw_c, dtype=np.float64)[:3, :3]
+        elif hasattr(trk, "x_post"):
+            t_pos = np.asarray(getattr(trk, "x_post"), dtype=np.float64).ravel()[:3]
+            if hasattr(trk, "cov_pos_neu"):
+                t_cov = np.asarray(getattr(trk, "cov_pos_neu"), dtype=np.float64)[:3, :3]
+        elif hasattr(trk, "pos_neu"):
+            t_pos = np.asarray(getattr(trk, "pos_neu"), dtype=np.float64).ravel()[:3]
+        elif isinstance(trk, np.ndarray) and trk.size >= 3:
+            t_pos = np.asarray(trk, dtype=np.float64).ravel()[:3]
+
+        if t_pos is None or t_pos.size < 2 or not np.all(np.isfinite(t_pos[:2])):
+            continue
+        dn = pn - float(t_pos[0])
+        de = pe - float(t_pos[1])
+        if use_3d and t_pos.size >= 3 and np.isfinite(t_pos[2]):
+            du = float(pu) - float(t_pos[2])
+            if t_cov is not None and t_cov.shape == (3, 3) and np.all(np.isfinite(t_cov)):
+                S = t_cov + np.diag([meas_var_ne, meas_var_ne, meas_var_u])
+                diff = np.array([dn, de, du], dtype=np.float64)
+                try:
+                    d2 = float(diff @ np.linalg.solve(S, diff))
+                except np.linalg.LinAlgError:
+                    d2 = (dn * dn + de * de) / meas_var_ne + (du * du) / meas_var_u
+            else:
+                d2 = (dn * dn + de * de) / (meas_var_ne + 400.0) + (du * du) / (meas_var_u + 400.0)
+        else:
+            d2 = (dn * dn + de * de) / (meas_var_ne + 400.0)
+        if d2 <= gate_thr:
+            return True
+    return False
+
+
+def prune_low_utility_outliers(
+    measurements: Sequence[CanonicalMeasurement],
+    active_track_states: Optional[Sequence[Any]] = None,
+    *,
+    frame: Optional[LocalNEUFrame] = None,
+    k_nn: int = 10,
+    v_ref_mps: float = 12.0,
+    iso_min_dist_m: float = 250.0,
+    iso_quantile: float = 0.98,
+    corridor_dt_s: float = 5.0,
+    corridor_vmax_mps: float = 45.0,
+    corridor_vu_max_mps: float = 15.0,
+    corridor_d0_m: float = 65.0,
+    corridor_u0_m: float = 60.0,
+    min_corridor_neighbors: int = 2,
+    friendly_serials: Optional[Iterable[str]] = None,
+) -> Tuple[List[CanonicalMeasurement], Dict[str, int]]:
+    """
+    Stage 2 Pass C — Dual-Criterion Utility-Aware Outlier Pruning (v3.2):
+    Drops detection z_l iff:
+        K_drop(z_l) = H(z_l) OR (O(z_l) AND NOT U_id(z_l) AND NOT U_trk(z_l))
+    Eliminates hard physical/duplicate violations and isolated uninformative outliers while
+    strictly protecting sparse Cyber/UTM/RF identification anchors, SAPIENT/FriendDroneList
+    metadata rows, causal motion-corridor neighbors, and is_frozen_hold liveness rows.
+    """
+    stats: Dict[str, int] = {
+        "input_events": len(measurements),
+        "output_events": 0,
+        "dropped_hard_invalid": 0,
+        "flagged_statistical_outliers": 0,
+        "protected_by_id_utility": 0,
+        "protected_by_trk_utility": 0,
+        "dropped_low_utility_outliers": 0,
+    }
+    if not measurements:
+        return [], stats
+
+    friendly_set: FrozenSet[str] = frozenset(
+        normalize_friendly_serial(s) for s in (friendly_serials or ()) if normalize_friendly_serial(s)
+    )
+
+    # 1. Hard validity & attribute-preserving exact deduplication H(z_l)
+    valid_pool: List[CanonicalMeasurement] = []
+    for orig in measurements:
+        m = _clone_measurement(orig)
+        if m.timestamp_ns < 0:
+            stats["dropped_hard_invalid"] += 1
+            continue
+        if m.meas_type != MeasurementType.METADATA_ONLY:
+            if m.z.size == 0 or not np.all(np.isfinite(m.z)):
+                stats["dropped_hard_invalid"] += 1
+                continue
+            if m.meas_type in (MeasurementType.SPHERICAL_3D, MeasurementType.POLAR_2D) and float(m.z[0]) <= 0.0:
+                stats["dropped_hard_invalid"] += 1
+                continue
+        valid_pool.append(m)
+
+    deduped, n_exact_dups = deduplicate_exact_measurements(valid_pool)
+    stats["dropped_hard_invalid"] += n_exact_dups
+
+    # Group per episode for isolated 4D k-NN & motion-corridor checks
+    by_ep: Dict[EpisodeKey, List[int]] = defaultdict(list)
+    for idx, m in enumerate(deduped):
+        by_ep[(m.scenario_id, m.iteration_id)].append(idx)
+
+    drop_flags = np.zeros(len(deduped), dtype=bool)
+
+    for _, ep_indices in by_ep.items():
+        # Project spatial events to (n, e, optional u, t_s)
+        spatial_sub: List[int] = []
+        proj_n: List[float] = []
+        proj_e: List[float] = []
+        proj_u: List[float] = []
+        has_u: List[bool] = []
+        proj_t: List[float] = []
+
+        t0_ns = min(deduped[i].timestamp_ns for i in ep_indices)
+        for i in ep_indices:
+            p = _project_for_whitelist(deduped[i])
+            if p is None:
+                continue
+            spatial_sub.append(i)
+            proj_n.append(p[0])
+            proj_e.append(p[1])
+            proj_u.append(float(p[2]) if p[2] is not None else 0.0)
+            has_u.append(p[2] is not None)
+            proj_t.append((deduped[i].timestamp_ns - t0_ns) * 1e-9)
+
+        n_sp = len(spatial_sub)
+        if n_sp == 0:
+            continue
+
+        arr_n = np.asarray(proj_n, dtype=np.float64)
+        arr_e = np.asarray(proj_e, dtype=np.float64)
+        arr_u = np.asarray(proj_u, dtype=np.float64)
+        arr_has_u = np.asarray(has_u, dtype=bool)
+        arr_t = np.asarray(proj_t, dtype=np.float64)
+
+        # 2. Statistical Outlier Indicator O(z_l) via 4D space-time k-NN + static_clutter_cell
+        is_stat_outlier = np.zeros(n_sp, dtype=bool)
+        if n_sp >= 4:
+            k_eff = max(1, min(k_nn, n_sp - 1))
+            pts_4d = np.column_stack([arr_n, arr_e, arr_u, v_ref_mps * arr_t])
+            tree_4d = cKDTree(pts_4d)
+            dists, _ = tree_4d.query(pts_4d, k=k_eff + 1)
+            knn_mean = np.mean(dists[:, 1:], axis=1) if k_eff > 1 else dists[:, 1]
+            q_val = float(np.quantile(knn_mean, np.clip(iso_quantile, 0.50, 0.999))) if n_sp >= 25 else iso_min_dist_m
+            tau_iso = max(float(iso_min_dist_m), q_val)
+            is_stat_outlier |= knn_mean > tau_iso
+
+        for loc_j, glob_i in enumerate(spatial_sub):
+            if "static_clutter_cell" in deduped[glob_i].preprocess_flags:
+                is_stat_outlier[loc_j] = True
+
+        # Sort by time for fast O(N log N) motion-corridor neighbor lookup
+        t_order = np.argsort(arr_t, kind="mergesort")
+        t_sorted = arr_t[t_order]
+        n_sorted = arr_n[t_order]
+        e_sorted = arr_e[t_order]
+        u_sorted = arr_u[t_order]
+        hu_sorted = arr_has_u[t_order]
+
+        for loc_j in range(n_sp):
+            if not is_stat_outlier[loc_j]:
+                continue
+            stats["flagged_statistical_outliers"] += 1
+            glob_i = spatial_sub[loc_j]
+            m = deduped[glob_i]
+
+            # Check Identification Utility U_id(z_l)
+            u_id = _has_identification_utility(m, friendly_set)
+            if u_id:
+                stats["protected_by_id_utility"] += 1
+                continue
+
+            # Check Tracking & Liveness Utility U_trk(z_l)
+            is_frozen = ("is_frozen_hold" in m.preprocess_flags) or bool(m.metadata and m.metadata.get("is_frozen_hold"))
+            pos_tuple = (arr_n[loc_j], arr_e[loc_j], arr_u[loc_j] if arr_has_u[loc_j] else None)
+            gates_active = _gates_active_track_states(pos_tuple, m, active_track_states)
+
+            u_trk = is_frozen or gates_active
+            if not u_trk and "static_clutter_cell" not in m.preprocess_flags:
+                t_c = arr_t[loc_j]
+                lo_idx = int(np.searchsorted(t_sorted, t_c - corridor_dt_s, side="left"))
+                hi_idx = int(np.searchsorted(t_sorted, t_c + corridor_dt_s, side="right"))
+                if hi_idx - lo_idx > min_corridor_neighbors:
+                    dt_win = np.abs(t_sorted[lo_idx:hi_idx] - t_c)
+                    dn_win = n_sorted[lo_idx:hi_idx] - arr_n[loc_j]
+                    de_win = e_sorted[lo_idx:hi_idx] - arr_e[loc_j]
+                    dh_win = np.hypot(dn_win, de_win)
+                    ok_h = dh_win <= (corridor_vmax_mps * dt_win + corridor_d0_m)
+                    if arr_has_u[loc_j]:
+                        du_win = np.abs(u_sorted[lo_idx:hi_idx] - arr_u[loc_j])
+                        ok_u = (~hu_sorted[lo_idx:hi_idx]) | (du_win <= (corridor_vu_max_mps * dt_win + corridor_u0_m))
+                    else:
+                        ok_u = np.ones_like(ok_h, dtype=bool)
+                    not_self = t_order[lo_idx:hi_idx] != loc_j
+                    n_nbrs = int(np.sum(ok_h & ok_u & not_self))
+                    if n_nbrs >= min_corridor_neighbors:
+                        u_trk = True
+
+            if u_trk:
+                stats["protected_by_trk_utility"] += 1
+            else:
+                drop_flags[glob_i] = True
+                stats["dropped_low_utility_outliers"] += 1
+
+    kept = [m for idx, m in enumerate(deduped) if not drop_flags[idx]]
+    _sort_measurements_episode_chronological(kept)
+    stats["output_events"] = len(kept)
+    return kept, stats
+
+
 def sanitize_and_harmonize(
     measurements: List[CanonicalMeasurement],
     frame: LocalNEUFrame,
     cfg: Optional[PreprocessConfig] = None,
 ) -> Tuple[List[CanonicalMeasurement], PreprocessReport]:
     """
-    Stage 2 Pass A (non-mutating): MSL-to-WGS 84 ellipsoidal datum harmonization
-    (both target and sensor altitudes), swapped-(lat, lon) repair, and physical sanity filtering.
+    Stage 2 Pass A (non-mutating): MSL-to-WGS 84 ellipsoidal datum harmonization,
+    per-file mirror-swap consensus repair, constant-range camera downgrade, alt=0 Cyber/RF
+    POS_2D downcast, optional C-UAS domain gate, rich-attribute exact dedup, frozen-hold
+    R-inflation tagging, and physical sanity filtering.
     """
     cfg = cfg or PreprocessConfig()
     report = PreprocessReport(input_events=len(measurements))
@@ -1103,12 +2044,33 @@ def sanitize_and_harmonize(
     cloned_with_adj: List[Tuple[CanonicalMeasurement, bool, bool]] = []
     for orig in measurements:
         m = _clone_measurement(orig)
+        _handle_null_sensor_pose_on_absolute_target(m)
         t_adj, s_adj = False, False
         if cfg.apply_msl_to_wgs84 and abs(undulation_m) > 1e-3:
             t_adj, s_adj = _apply_msl_harmonization_in_place(m, frame, undulation_m)
         cloned_with_adj.append((m, t_adj, s_adj))
 
-    ground_refs = _compute_episode_ground_ref_u_m([item[0] for item in cloned_with_adj], frame)
+    cloned_events = [item[0] for item in cloned_with_adj]
+
+    if cfg.enable_per_file_mirror_swap or cfg.force_swap_lat_lon:
+        report.per_file_swap_repaired_events = rescue_mirror_swap_by_file(
+            cloned_events,
+            frame,
+            force_swap=cfg.force_swap_lat_lon,
+        )
+
+    if cfg.downgrade_placeholder_const_range:
+        report.const_range_downgraded_events = _downgrade_placeholder_const_range_cameras_in_place(
+            cloned_events,
+            cfg,
+        )
+
+    if cfg.downcast_alt0_cyber_rf:
+        for m in cloned_events:
+            if _maybe_downcast_alt0_cyber_rf_in_place(m, frame, alt0_abs_tol_m=cfg.alt0_abs_tol_m):
+                report.alt0_downcast_pos2d_events += 1
+
+    ground_refs = _compute_episode_ground_ref_u_m(cloned_events, frame)
 
     sanitized: List[CanonicalMeasurement] = []
     for m, t_adj, s_adj in cloned_with_adj:
@@ -1124,6 +2086,39 @@ def sanitize_and_harmonize(
             report.sensor_msl_adjusted_events += 1
 
         sanitized.append(m)
+
+    if cfg.enable_domain_gate:
+        sanitized, dg_stats = apply_domain_gate(
+            sanitized,
+            frame=frame,
+            max_range_m=cfg.domain_max_range_m,
+            min_alt_m=cfg.domain_min_alt_m,
+            max_alt_m=cfg.domain_max_alt_m,
+            max_speed_mps=cfg.domain_max_speed_mps,
+            downcast_alt0_cyber_rf=cfg.downcast_alt0_cyber_rf,
+            alt0_abs_tol_m=cfg.alt0_abs_tol_m,
+        )
+        report.domain_gate_stats = dg_stats
+        if dg_stats["dropped_any"] > 0:
+            dropped["domain_gate"] += dg_stats["dropped_any"]
+
+    if cfg.enable_exact_dedup:
+        sanitized, n_dups = deduplicate_exact_measurements(
+            sanitized,
+            pos_decimals=cfg.exact_dedup_pos_decimals,
+            time_decimals=cfg.exact_dedup_time_decimals,
+        )
+        report.exact_duplicates_removed = n_dups
+        if n_dups > 0:
+            dropped["exact_duplicate"] += n_dups
+
+    if cfg.enable_frozen_hold_tagging:
+        sanitized, n_frz = tag_frozen_holds(
+            sanitized,
+            eps_m=cfg.frozen_hold_eps_m,
+            r_inflation=cfg.frozen_hold_r_inflation,
+        )
+        report.frozen_holds_tagged = n_frz
 
     _sort_measurements_episode_chronological(sanitized)
     report.output_events = len(sanitized)
@@ -1143,9 +2138,10 @@ def score_and_mask_clutter(
     cfg = cfg or PreprocessConfig()
     rep = report or PreprocessReport(input_events=len(measurements), output_events=len(measurements))
 
+    fd_speeds = _estimate_finite_diff_speeds(measurements)
     clutter_voxels: Set[RadarVoxelKey] = set()
     if cfg.enable_static_clutter_map:
-        clutter_voxels = _build_static_clutter_voxels(measurements, cfg)
+        clutter_voxels = _build_static_clutter_voxels(measurements, cfg, fd_speeds=fd_speeds)
         rep.static_clutter_cells = len(clutter_voxels)
 
     cell_size = cfg.clutter_cell_size_m
@@ -1158,11 +2154,14 @@ def score_and_mask_clutter(
     for m in measurements:
         in_clutter = False
         if clutter_voxels and "RADAR" in m.modality.upper() and m.meas_type in _RADAR_SPATIAL_MEAS_TYPES:
-            vox = _radar_voxel(m, cell_size, alt_size)
-            if vox in clutter_voxels:
-                spd = _measured_speed(m)
-                if spd is None or spd <= cfg.clutter_max_speed_mps:
-                    in_clutter = True
+            if trust_reported_velocity(m) or id(m) in fd_speeds:
+                vox = _radar_voxel(m, cell_size, alt_size)
+                if vox in clutter_voxels:
+                    spd = _measured_speed(m)
+                    if spd is None:
+                        spd = fd_speeds.get(id(m))
+                    if spd is None or spd <= cfg.clutter_max_speed_mps:
+                        in_clutter = True
 
         clutter_p, can_init = _score_clutter_and_initiation(m, in_clutter, cfg)
         m.clutter_prior = clutter_p
@@ -1184,8 +2183,35 @@ def preprocess_measurements(
     measurements: List[CanonicalMeasurement],
     frame: LocalNEUFrame,
     cfg: Optional[PreprocessConfig] = None,
+    *,
+    active_track_states: Optional[Sequence[Any]] = None,
+    friendly_serials: Optional[Iterable[str]] = None,
 ) -> Tuple[List[CanonicalMeasurement], PreprocessReport]:
-    """Combined Stage 2 convenience wrapper (Pass A + Pass B)."""
+    """Combined Stage 2 convenience wrapper (Pass A + Pass B + optional Pass C utility pruning)."""
     cfg = cfg or PreprocessConfig()
     sanitized, report = sanitize_and_harmonize(measurements, frame, cfg=cfg)
-    return score_and_mask_clutter(sanitized, cfg=cfg, report=report)
+    scored, report = score_and_mask_clutter(sanitized, cfg=cfg, report=report)
+    if cfg.enable_utility_pruning:
+        scored, util_stats = prune_low_utility_outliers(
+            scored,
+            active_track_states=active_track_states,
+            frame=frame,
+            k_nn=cfg.utility_k_nn,
+            v_ref_mps=cfg.utility_v_ref_mps,
+            iso_min_dist_m=cfg.utility_iso_min_dist_m,
+            iso_quantile=cfg.utility_iso_quantile,
+            corridor_dt_s=cfg.utility_corridor_dt_s,
+            corridor_vmax_mps=cfg.utility_corridor_vmax_mps,
+            corridor_vu_max_mps=cfg.utility_corridor_vu_max_mps,
+            corridor_d0_m=cfg.utility_corridor_d0_m,
+            corridor_u0_m=cfg.utility_corridor_u0_m,
+            min_corridor_neighbors=cfg.utility_min_corridor_neighbors,
+            friendly_serials=friendly_serials,
+        )
+        report.utility_pruning_stats = util_stats
+        report.output_events = len(scored)
+        if util_stats["dropped_low_utility_outliers"] > 0:
+            report.dropped_counts["low_utility_outlier"] = (
+                report.dropped_counts.get("low_utility_outlier", 0) + util_stats["dropped_low_utility_outliers"]
+            )
+    return scored, report
