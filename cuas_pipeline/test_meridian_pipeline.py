@@ -2474,14 +2474,15 @@ class TestStage4EvaluateNewFunctionalities(unittest.TestCase):
                 )
             )
 
-        # Sensor 2 updates UAV 2 at staggered t + 0.39 s across k=0..9 EXCEPT k=8:
-        # - Hits 6 of the 7 kept_k2 GT epochs (k=0,1,2,3,7,9 -> 6 TP, 1 FN at k=8)
-        # - Emits 3 detections inside the 4.0 s GNSS dropout corridor (k=4,5,6 -> 3 exempted, 0 FP)
+        # Sensor 2 updates UAV 2 at staggered timestamps across k=0..9 EXCEPT k=8:
+        # - At k=3, offset is -0.11 s (2.89 s < 3.00 s) so k=3 stays outside the (3.00 s, 7.00 s) dropout interval.
+        # - At k=4, 5, 6 (4.39 s, 5.39 s, 6.39 s), strictly 3 detections fall inside the 4.0 s GNSS dropout corridor.
         for k in range(10):
             if k == 8:
                 continue
-            ts_ns = self.t0_ns + k * 1_000_000_000 + 390_000_000
-            t_sec = float(k) + 0.39
+            offset_ns = -110_000_000 if k == 3 else 390_000_000
+            ts_ns = self.t0_ns + k * 1_000_000_000 + offset_ns
+            t_sec = float(k) + (offset_ns * 1e-9)
             native_emissions.append(
                 _DummyNativeEmission(
                     ts_ns,
@@ -2970,14 +2971,14 @@ class TestPipelineHelpersAndSecondaryV3Domain(unittest.TestCase):
 
 
 def _resolve_eda_module_and_script() -> Tuple[Any, Path]:
-    """Locate eda/explore_spacetime_outliers.py or root explore_spacetime_outliers.py."""
-    cand_pkg = _ROOT / "eda" / "explore_spacetime_outliers.py"
+    """Locate explore_spacetime_outliers.py in the project top folder (with test_meridian_pipeline.py)."""
     cand_root = _ROOT / "explore_spacetime_outliers.py"
-    if cand_pkg.is_file():
-        return importlib.import_module("eda.explore_spacetime_outliers"), cand_pkg
     if cand_root.is_file():
         return importlib.import_module("explore_spacetime_outliers"), cand_root
-    raise FileNotFoundError("Could not find explore_spacetime_outliers.py in eda/ or project root")
+    cand_pkg = _ROOT / "eda" / "explore_spacetime_outliers.py"
+    if cand_pkg.is_file():
+        return importlib.import_module("eda.explore_spacetime_outliers"), cand_pkg
+    raise FileNotFoundError(f"Could not find explore_spacetime_outliers.py in {_ROOT}")
 
 
 # =============================================================================
@@ -3718,37 +3719,64 @@ class TestExploreSpacetimeOutliersEDA(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             zp = tmp / "Testing_datasets.zip"
-            out_dir = tmp / "eda_out"
             self._build_synthetic_eda_zip(zp)
 
-            proc = subprocess.run(
-                [
-                    sys.executable, str(script_path),
-                    "--input", str(zp),
-                    "--scenario", "3",
-                    "--iteration", "1",
-                    "--out-dir", str(out_dir),
-                    "--n-steps", "12",
-                    "--k-nn", "8",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            scenario = 3
+            iteration = 1
+            for exclude_clutter in (False, True):
+                suffix = "dyn" if exclude_clutter else "raw"
+                lb = "s%di%d_%s" % (scenario, iteration, suffix)
+                expected_out_dir = tmp / ("eda_%s" % lb)
 
-            expected_files = [
-                "sensor_inventory_s3i1_dyn.csv",
-                "clustering_curve_s3i1_dyn.csv",
-                "eda_summary_s3i1_dyn.csv",
-                "clustering_vs_removed_outliers_s3i1_dyn.png",
-                "spacetime_3d_and_projections_s3i1_dyn.png",
-                "sensor_timeline_and_outliers_s3i1_dyn.png",
-                "outlier_score_distribution_s3i1_dyn.png",
-            ]
-            for fn in expected_files:
-                fp = out_dir / fn
-                self.assertTrue(fp.is_file() and fp.stat().st_size > 150, msg=f"Missing or empty EDA output: {fp}")
+                cmd = [
+                    sys.executable,
+                    str(script_path),
+                    "--input",
+                    str(zp),
+                    "--scenario",
+                    str(scenario),
+                    "--iteration",
+                    str(iteration),
+                    "--n-steps",
+                    "12",
+                    "--k-nn",
+                    "8",
+                ]
+                if exclude_clutter:
+                    cmd.append("--exclude-clutter-voxels")
+
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(tmp),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+                )
+                self.assertTrue(
+                    expected_out_dir.is_dir(),
+                    msg=f"Expected default EDA output folder not created: {expected_out_dir}",
+                )
+
+                expected_files = [
+                    f"sensor_inventory_{lb}.csv",
+                    f"clustering_curve_{lb}.csv",
+                    f"eda_summary_{lb}.csv",
+                    f"clustering_vs_removed_outliers_{lb}.png",
+                    f"spacetime_3d_and_projections_{lb}.png",
+                    f"sensor_timeline_and_outliers_{lb}.png",
+                    f"outlier_score_distribution_{lb}.png",
+                ]
+                for fn in expected_files:
+                    fp = expected_out_dir / fn
+                    self.assertTrue(
+                        fp.is_file() and fp.stat().st_size > 150,
+                        msg=f"Missing or empty EDA output: {fp}",
+                    )
 
 
 if __name__ == "__main__":
