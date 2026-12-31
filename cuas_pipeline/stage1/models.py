@@ -63,6 +63,38 @@ def _coerce_origin_lla_prior(raw: Any) -> Optional[Tuple[float, float, float]]:
     return (lat_f, lon_f, alt_f)
 
 
+def _to_json_compatible(obj: Any) -> Any:
+    """Recursively convert frozenset/set, NumPy scalars/arrays, Enums, Paths, and non-finite floats for JSON."""
+    if obj is None or isinstance(obj, (str, bool)):
+        return obj
+    if isinstance(obj, (np.bool_,)):
+        return bool(obj)
+    if isinstance(obj, (int, np.integer)):
+        return int(obj)
+    if isinstance(obj, (float, np.floating)):
+        fval = float(obj)
+        return fval if math.isfinite(fval) else None
+    if isinstance(obj, Enum):
+        return _to_json_compatible(obj.value)
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, np.ndarray):
+        return _to_json_compatible(obj.tolist())
+    if isinstance(obj, Mapping):
+        return {str(k): _to_json_compatible(v) for k, v in obj.items()}
+    if isinstance(obj, (set, frozenset)):
+        items = [_to_json_compatible(v) for v in obj]
+        try:
+            return sorted(items)
+        except TypeError:
+            return items
+    if isinstance(obj, (list, tuple)):
+        return [_to_json_compatible(v) for v in obj]
+    if hasattr(obj, "__dataclass_fields__") and not isinstance(obj, type):
+        return _to_json_compatible(asdict(obj))
+    return obj
+
+
 class MeasurementType(str, Enum):
     POS_3D = "pos_3d"
     POS_3D_VEL_3D = "pos_3d_vel_3d"
@@ -439,19 +471,23 @@ class TrainedModelArtifact:
             "version": self.version,
             "train_episode_ids": list(self.train_episode_ids),
             "val_episode_ids": list(self.val_episode_ids),
-            "global_cal_params": {k: asdict(v) for k, v in self.global_cal_params.items()},
+            "global_cal_params": {
+                k: _to_json_compatible(asdict(v)) for k, v in self.global_cal_params.items()
+            },
             "per_scenario_cal_params": {
-                str(scen): {k: asdict(v) for k, v in cal_map.items()}
+                str(scen): {k: _to_json_compatible(asdict(v)) for k, v in cal_map.items()}
                 for scen, cal_map in self.per_scenario_cal_params.items()
             },
             "optimal_conf_threshold": round(float(self.optimal_conf_threshold), 4),
             "threshold_grid": [round(float(t), 4) for t in self.threshold_grid],
-            "train_f1_by_threshold": {str(k): round(float(v), 5) for k, v in self.train_f1_by_threshold.items()},
+            "train_f1_by_threshold": {
+                str(k): round(float(v), 5) for k, v in self.train_f1_by_threshold.items()
+            },
             "empirical_clutter_rate": round(float(self.empirical_clutter_rate), 5),
-            "preprocess_config": dict(self.preprocess_config),
-            "tracker_config": dict(self.tracker_config),
-            "imm_config": dict(self.imm_config),
-            "postprocess_config": dict(self.postprocess_config),
+            "preprocess_config": _to_json_compatible(dict(self.preprocess_config)),
+            "tracker_config": _to_json_compatible(dict(self.tracker_config)),
+            "imm_config": _to_json_compatible(dict(self.imm_config)),
+            "postprocess_config": _to_json_compatible(dict(self.postprocess_config)),
             "train_origin_lla_prior": (
                 [
                     round(float(self.train_origin_lla_prior[0]), 8),

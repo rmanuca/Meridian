@@ -2384,8 +2384,8 @@ class TestStage4EvaluateNewFunctionalities(unittest.TestCase):
     def test_native_staggered_scans_epoch_window_gnss_gap_exemption_and_grid_autodetect(self) -> None:
         """
         Verifies Math Spec §4.1 native timestamp evaluation:
-          1. Asynchronous single-sensor scans updating UAV 1 at t+0.12 s and UAV 2 at t+0.39 s
-             incur zero cross-target false negatives.
+          1. Asynchronous single-sensor scans updating UAV 1 and UAV 2 at staggered timestamps
+             within [0.0 s, 9.0 s] incur zero cross-target false negatives or out-of-window FPs.
           2. Omitting UAV 1's update near t = 5.0 s and UAV 2's update near t = 8.0 s
              (nearest updates > 0.55 s away) yields exact FN = 2 (TP = 15 across 17 GT epochs).
           3. Emitting UAV 2 updates inside a 4.0 s (> 2.0 s) Dronetag GNSS dropout corridor exempts
@@ -2457,12 +2457,14 @@ class TestStage4EvaluateNewFunctionalities(unittest.TestCase):
         )
 
         native_emissions: List[_DummyNativeEmission] = []
-        # Sensor 1 updates UAV 1 at staggered t + 0.12 s across k=0..9 EXCEPT k=5 (1 missed epoch -> 9 TP, 1 FN)
+        # Sensor 1 updates UAV 1 at staggered timestamps within [0.0 s, 9.0 s] across k=0..9 EXCEPT k=5
+        # (k=9 uses -0.12 s = 8.88 s so it stays inside gt1's [0.0 s, 9.0 s] window -> 9 TP, 1 FN, 0 FP)
         for k in range(10):
             if k == 5:
                 continue
-            ts_ns = self.t0_ns + k * 1_000_000_000 + 120_000_000
-            t_sec = float(k) + 0.12
+            offset1_ns = -120_000_000 if k == 9 else 120_000_000
+            ts_ns = self.t0_ns + k * 1_000_000_000 + offset1_ns
+            t_sec = float(k) + (offset1_ns * 1e-9)
             native_emissions.append(
                 _DummyNativeEmission(
                     ts_ns,
@@ -2474,15 +2476,21 @@ class TestStage4EvaluateNewFunctionalities(unittest.TestCase):
                 )
             )
 
-        # Sensor 2 updates UAV 2 at staggered timestamps across k=0..9 EXCEPT k=8:
-        # - At k=3, offset is -0.11 s (2.89 s < 3.00 s) so k=3 stays outside the (3.00 s, 7.00 s) dropout interval.
-        # - At k=4, 5, 6 (4.39 s, 5.39 s, 6.39 s), strictly 3 detections fall inside the 4.0 s GNSS dropout corridor.
+        # Sensor 2 updates UAV 2 at staggered timestamps within [0.0 s, 9.0 s] across k=0..9 EXCEPT k=8:
+        # - k=3 uses -0.11 s (2.89 s < 3.00 s) so it stays outside the (3.00 s, 7.00 s) dropout interval.
+        # - k=4, 5, 6 (4.39 s, 5.39 s, 6.39 s) fall strictly inside the 4.0 s GNSS dropout corridor (3 exempted).
+        # - k=9 uses -0.21 s (8.79 s <= 9.00 s, |8.79 - 8.00| = 0.79 s > 0.55 s) so k=8 stays missed and k=9 stays in-bounds.
         for k in range(10):
             if k == 8:
                 continue
-            offset_ns = -110_000_000 if k == 3 else 390_000_000
-            ts_ns = self.t0_ns + k * 1_000_000_000 + offset_ns
-            t_sec = float(k) + (offset_ns * 1e-9)
+            if k == 3:
+                offset2_ns = -110_000_000
+            elif k == 9:
+                offset2_ns = -210_000_000
+            else:
+                offset2_ns = 390_000_000
+            ts_ns = self.t0_ns + k * 1_000_000_000 + offset2_ns
+            t_sec = float(k) + (offset2_ns * 1e-9)
             native_emissions.append(
                 _DummyNativeEmission(
                     ts_ns,
