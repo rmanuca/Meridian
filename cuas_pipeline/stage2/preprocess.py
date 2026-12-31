@@ -704,12 +704,14 @@ def deduplicate_exact_measurements(
     measurements: Sequence[CanonicalMeasurement],
     *,
     pos_decimals: int = 2,
+    angle_decimals: int = 4,
     time_decimals: int = 3,
 ) -> Tuple[List[CanonicalMeasurement], int]:
     """
-    Remove exact/near-exact repeat detections (default 0.01 m, 1 ms) per sensor channel,
-    retaining the single row with the richest SAPIENT attributes / highest confidence.
-    Eliminates 18.73%-21.45% NYTF packet duplicate bursts without losing metadata.
+    Remove exact/near-exact repeat detections (default 0.01 m, 0.0001 rad = 0.0057 deg, 1 ms)
+    per sensor channel, retaining the single row with the richest SAPIENT attributes / highest
+    confidence. Uses finer angular rounding on BEARING_1D / POLAR_2D / SPHERICAL_3D so distinct
+    camera/RF bearings within 0.57 deg (0.01 rad) are not collapsed.
     """
     if not measurements:
         return [], 0
@@ -731,10 +733,24 @@ def deduplicate_exact_measurements(
         ep = (m.scenario_id, m.iteration_id)
         t_rel_r = round((m.timestamp_ns - t0_by_ep[ep]) * 1e-9, time_decimals)
         s_key = f"{(m.team or '').strip().upper()}_{(m.canonical_sensor_id or m.sensor_id or '').strip().upper()}"
-        z0 = round(float(m.z[0]), pos_decimals)
-        z1 = round(float(m.z[1]), pos_decimals) if m.z.size >= 2 else 0.0
-        z2 = round(float(m.z[2]), pos_decimals) if (m.meas_type != MeasurementType.POS_2D and m.z.size >= 3) else 0.0
-        key = (ep[0], ep[1], s_key, m.meas_type.value, z0, z1, z2, t_rel_r)
+        mt = m.meas_type
+        if mt == MeasurementType.BEARING_1D:
+            z0 = round(float(m.z[0]), angle_decimals)
+            z1 = 0.0
+            z2 = 0.0
+        elif mt == MeasurementType.POLAR_2D:
+            z0 = round(float(m.z[0]), pos_decimals)
+            z1 = round(float(m.z[1]), angle_decimals) if m.z.size >= 2 else 0.0
+            z2 = 0.0
+        elif mt == MeasurementType.SPHERICAL_3D:
+            z0 = round(float(m.z[0]), pos_decimals)
+            z1 = round(float(m.z[1]), angle_decimals) if m.z.size >= 2 else 0.0
+            z2 = round(float(m.z[2]), angle_decimals) if m.z.size >= 3 else 0.0
+        else:
+            z0 = round(float(m.z[0]), pos_decimals)
+            z1 = round(float(m.z[1]), pos_decimals) if m.z.size >= 2 else 0.0
+            z2 = round(float(m.z[2]), pos_decimals) if (mt != MeasurementType.POS_2D and m.z.size >= 3) else 0.0
+        key = (ep[0], ep[1], s_key, mt.value, z0, z1, z2, t_rel_r)
 
         rich = _measurement_attribute_richness(m)
         prev = best_by_key.get(key)
