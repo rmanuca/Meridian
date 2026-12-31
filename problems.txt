@@ -1,5 +1,4 @@
-C:\Users\rmanu\Python\Meridian\.venv\Scripts\python.exe "C:/Program Files/JetBrains/PyCharm 2025.1.1.1/plugins/python-ce/helpers/pycharm/_jb_unittest_runner.py" --path C:\Users\rmanu\Python\Meridian\cuas_pipeline\test_meridian_pipeline.py
-Testing started at 12:36 ...
+Testing started at 12:53 ...
 Launching unittests with arguments python -m unittest C:\Users\rmanu\Python\Meridian\cuas_pipeline\test_meridian_pipeline.py --quiet in C:\Users\rmanu\Python\Meridian\cuas_pipeline
 
 
@@ -9,13 +8,13 @@ STDOUT:
 
 STDERR:
 Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2122, in train_model_on_episodes
-    prune_res = prune_fn(
-        meas_pass_b,
-    ...<4 lines>...
-        report=pre_report,
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2176, in train_model_on_episodes
+    post_res = postprocess_tracks_fn(
+        raw_fragments,
+    ...<3 lines>...
+        time_interpolation=False,
     )
-TypeError: prune_low_utility_outliers() got an unexpected keyword argument 'cfg'
+TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
 
 During handling of the above exception, another exception occurred:
 
@@ -31,13 +30,13 @@ Traceback (most recent call last):
     )
   File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 1936, in _invoke_train_model_on_episodes
     artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2131, in train_model_on_episodes
-    prune_res = prune_fn(
-        meas_pass_b,
-    ...<2 lines>...
-        report=pre_report,
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2184, in train_model_on_episodes
+    post_res = postprocess_tracks_fn(
+        raw_fragments,
+        cfg=eff_post_cfg,
+        time_interpolation=False,
     )
-TypeError: prune_low_utility_outliers() got an unexpected keyword argument 'cfg'
+TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
 
 0 != 1
 
@@ -55,13 +54,13 @@ AssertionError: 1 != 0 : STDOUT:
 
 STDERR:
 Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2122, in train_model_on_episodes
-    prune_res = prune_fn(
-        meas_pass_b,
-    ...<4 lines>...
-        report=pre_report,
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2176, in train_model_on_episodes
+    post_res = postprocess_tracks_fn(
+        raw_fragments,
+    ...<3 lines>...
+        time_interpolation=False,
     )
-TypeError: prune_low_utility_outliers() got an unexpected keyword argument 'cfg'
+TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
 
 During handling of the above exception, another exception occurred:
 
@@ -77,24 +76,24 @@ Traceback (most recent call last):
     )
   File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 1936, in _invoke_train_model_on_episodes
     artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2131, in train_model_on_episodes
-    prune_res = prune_fn(
-        meas_pass_b,
-    ...<2 lines>...
-        report=pre_report,
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2184, in train_model_on_episodes
+    post_res = postprocess_tracks_fn(
+        raw_fragments,
+        cfg=eff_post_cfg,
+        time_interpolation=False,
     )
-TypeError: prune_low_utility_outliers() got an unexpected keyword argument 'cfg'
+TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
 
 
 
 Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2122, in train_model_on_episodes
-    prune_res = prune_fn(
-        meas_pass_b,
-    ...<4 lines>...
-        report=pre_report,
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2176, in train_model_on_episodes
+    post_res = postprocess_tracks_fn(
+        raw_fragments,
+    ...<3 lines>...
+        time_interpolation=False,
     )
-TypeError: prune_low_utility_outliers() got an unexpected keyword argument 'cfg'
+TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
 
 During handling of the above exception, another exception occurred:
 
@@ -110,13 +109,13 @@ Traceback (most recent call last):
     )
   File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 1936, in _invoke_train_model_on_episodes
     artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2131, in train_model_on_episodes
-    prune_res = prune_fn(
-        meas_pass_b,
-    ...<2 lines>...
-        report=pre_report,
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2184, in train_model_on_episodes
+    post_res = postprocess_tracks_fn(
+        raw_fragments,
+        cfg=eff_post_cfg,
+        time_interpolation=False,
     )
-TypeError: prune_low_utility_outliers() got an unexpected keyword argument 'cfg'
+TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
 
 0 != 1
 
@@ -129,13 +128,13 @@ Traceback (most recent call last):
     self.assertEqual(proc_fit.returncode, 0, msg=proc_fit.stderr)
     ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 AssertionError: 1 != 0 : Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2122, in train_model_on_episodes
-    prune_res = prune_fn(
-        meas_pass_b,
-    ...<4 lines>...
-        report=pre_report,
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2176, in train_model_on_episodes
+    post_res = postprocess_tracks_fn(
+        raw_fragments,
+    ...<3 lines>...
+        time_interpolation=False,
     )
-TypeError: prune_low_utility_outliers() got an unexpected keyword argument 'cfg'
+TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
 
 During handling of the above exception, another exception occurred:
 
@@ -151,14 +150,22 @@ Traceback (most recent call last):
     )
   File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 1936, in _invoke_train_model_on_episodes
     artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2131, in train_model_on_episodes
-    prune_res = prune_fn(
-        meas_pass_b,
-    ...<2 lines>...
-        report=pre_report,
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2184, in train_model_on_episodes
+    post_res = postprocess_tracks_fn(
+        raw_fragments,
+        cfg=eff_post_cfg,
+        time_interpolation=False,
     )
-TypeError: prune_low_utility_outliers() got an unexpected keyword argument 'cfg'
+TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
 
+
+
+Failure
+Traceback (most recent call last):
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\test_meridian_pipeline.py", line 3751, in test_eda_cli_end_to_end_csv_and_180dpi_png_artifacts
+    self.assertTrue(fp.is_file() and fp.stat().st_size > 150, msg=f"Missing or empty EDA output: {fp}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not true : Missing or empty EDA output: C:\Users\rmanu\AppData\Local\Temp\tmp4_g2odis\eda_out\sensor_inventory_s3i1_dyn.csv
 
 [SKIP] Alpha_NJQL_CAMERA_240916_1055_1122.csv — placeholder constant range (1.00 m).
 [SKIP] Delta_ORFH_PASSIVE-RF_240916_1055_1123.csv — angle-only (rangeBearing_azimuth, no range column); sensor pose recorded.
@@ -170,13 +177,13 @@ STDOUT:
 
 STDERR:
 Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2122, in train_model_on_episodes
-    prune_res = prune_fn(
-        meas_pass_b,
-    ...<4 lines>...
-        report=pre_report,
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2176, in train_model_on_episodes
+    post_res = postprocess_tracks_fn(
+        raw_fragments,
+    ...<3 lines>...
+        time_interpolation=False,
     )
-TypeError: prune_low_utility_outliers() got an unexpected keyword argument 'cfg'
+TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
 
 During handling of the above exception, another exception occurred:
 
@@ -192,13 +199,13 @@ Traceback (most recent call last):
     )
   File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 1936, in _invoke_train_model_on_episodes
     artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2131, in train_model_on_episodes
-    prune_res = prune_fn(
-        meas_pass_b,
-    ...<2 lines>...
-        report=pre_report,
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2184, in train_model_on_episodes
+    post_res = postprocess_tracks_fn(
+        raw_fragments,
+        cfg=eff_post_cfg,
+        time_interpolation=False,
     )
-TypeError: prune_low_utility_outliers() got an unexpected keyword argument 'cfg'
+TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
 
 0 != 1
 
@@ -216,13 +223,13 @@ AssertionError: 1 != 0 : STDOUT:
 
 STDERR:
 Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2122, in train_model_on_episodes
-    prune_res = prune_fn(
-        meas_pass_b,
-    ...<4 lines>...
-        report=pre_report,
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2176, in train_model_on_episodes
+    post_res = postprocess_tracks_fn(
+        raw_fragments,
+    ...<3 lines>...
+        time_interpolation=False,
     )
-TypeError: prune_low_utility_outliers() got an unexpected keyword argument 'cfg'
+TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
 
 During handling of the above exception, another exception occurred:
 
@@ -238,13 +245,13 @@ Traceback (most recent call last):
     )
   File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 1936, in _invoke_train_model_on_episodes
     artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2131, in train_model_on_episodes
-    prune_res = prune_fn(
-        meas_pass_b,
-    ...<2 lines>...
-        report=pre_report,
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2184, in train_model_on_episodes
+    post_res = postprocess_tracks_fn(
+        raw_fragments,
+        cfg=eff_post_cfg,
+        time_interpolation=False,
     )
-TypeError: prune_low_utility_outliers() got an unexpected keyword argument 'cfg'
+TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
 
 
 
@@ -254,13 +261,13 @@ STDOUT:
 
 STDERR:
 Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2122, in train_model_on_episodes
-    prune_res = prune_fn(
-        meas_pass_b,
-    ...<4 lines>...
-        report=pre_report,
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2176, in train_model_on_episodes
+    post_res = postprocess_tracks_fn(
+        raw_fragments,
+    ...<3 lines>...
+        time_interpolation=False,
     )
-TypeError: prune_low_utility_outliers() got an unexpected keyword argument 'cfg'
+TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
 
 During handling of the above exception, another exception occurred:
 
@@ -276,13 +283,13 @@ Traceback (most recent call last):
     )
   File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 1936, in _invoke_train_model_on_episodes
     artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2131, in train_model_on_episodes
-    prune_res = prune_fn(
-        meas_pass_b,
-    ...<2 lines>...
-        report=pre_report,
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2184, in train_model_on_episodes
+    post_res = postprocess_tracks_fn(
+        raw_fragments,
+        cfg=eff_post_cfg,
+        time_interpolation=False,
     )
-TypeError: prune_low_utility_outliers() got an unexpected keyword argument 'cfg'
+TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
 
 0 != 1
 
@@ -300,13 +307,13 @@ AssertionError: 1 != 0 : STDOUT:
 
 STDERR:
 Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2122, in train_model_on_episodes
-    prune_res = prune_fn(
-        meas_pass_b,
-    ...<4 lines>...
-        report=pre_report,
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2176, in train_model_on_episodes
+    post_res = postprocess_tracks_fn(
+        raw_fragments,
+    ...<3 lines>...
+        time_interpolation=False,
     )
-TypeError: prune_low_utility_outliers() got an unexpected keyword argument 'cfg'
+TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
 
 During handling of the above exception, another exception occurred:
 
@@ -322,209 +329,37 @@ Traceback (most recent call last):
     )
   File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 1936, in _invoke_train_model_on_episodes
     artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2131, in train_model_on_episodes
-    prune_res = prune_fn(
-        meas_pass_b,
-    ...<2 lines>...
-        report=pre_report,
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2184, in train_model_on_episodes
+    post_res = postprocess_tracks_fn(
+        raw_fragments,
+        cfg=eff_post_cfg,
+        time_interpolation=False,
     )
-TypeError: prune_low_utility_outliers() got an unexpected keyword argument 'cfg'
+TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
 
 
 
-Error
-Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\test_meridian_pipeline.py", line 3494, in test_joint_imm_urts_raw_measurement_refit_reduces_gap_boundary_rmse
-    stitched, rep = postprocess_tracks([frag_a, frag_b], config=PostprocessConfig(post_smooth_stitched=True))
-                    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\postprocess.py", line 1303, in postprocess_tracks
-    _reconstruct_and_validate_chain(
-    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
-        c_frags,
-        ^^^^^^^^
-    ...<6 lines>...
-        grid_timestamps_ns=grid_timestamps_ns,
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    )
-    ^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\postprocess.py", line 1085, in _reconstruct_and_validate_chain
-    xs_nat, Ps_nat = smoother.fit_and_smooth(
-                     ~~~~~~~~~~~~~~~~~~~~~~~^
-        meas_union,
-        ^^^^^^^^^^^
-    ...<3 lines>...
-        do_rts_smooth=cfg.post_smooth_stitched,
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    )
-    ^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\postprocess.py", line 724, in fit_and_smooth
-    mode_x[j], mode_P[j], log_liks[j] = self._ukf_update_single_mode(mode_x[j], mode_P[j], m_obs, R_obs)
-                                        ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\postprocess.py", line 638, in _ukf_update_single_mode
-    S_inv_innov = np.linalg.cho_solve((L_S, True), innov)
-                  ^^^^^^^^^^^^^^^^^^^
-AttributeError: module 'numpy.linalg' has no attribute 'cho_solve'
 
+3 != 4
 
-Error
-Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\test_meridian_pipeline.py", line 3546, in test_native_vs_100ms_grid_interpolation_contract_parity
-    nat_tracks, _ = postprocess_tracks([fa, fb], time_interpolation=False)
-                    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\postprocess.py", line 1303, in postprocess_tracks
-    _reconstruct_and_validate_chain(
-    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
-        c_frags,
-        ^^^^^^^^
-    ...<6 lines>...
-        grid_timestamps_ns=grid_timestamps_ns,
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    )
-    ^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\postprocess.py", line 1085, in _reconstruct_and_validate_chain
-    xs_nat, Ps_nat = smoother.fit_and_smooth(
-                     ~~~~~~~~~~~~~~~~~~~~~~~^
-        meas_union,
-        ^^^^^^^^^^^
-    ...<3 lines>...
-        do_rts_smooth=cfg.post_smooth_stitched,
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    )
-    ^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\postprocess.py", line 724, in fit_and_smooth
-    mode_x[j], mode_P[j], log_liks[j] = self._ukf_update_single_mode(mode_x[j], mode_P[j], m_obs, R_obs)
-                                        ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\postprocess.py", line 638, in _ukf_update_single_mode
-    S_inv_innov = np.linalg.cho_solve((L_S, True), innov)
-                  ^^^^^^^^^^^^^^^^^^^
-AttributeError: module 'numpy.linalg' has no attribute 'cho_solve'
-
-
-Error
-Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\test_meridian_pipeline.py", line 3443, in test_reject_conflicting_serial_iff_and_failed_explanation_fit
-    out_s, rep_s = postprocess_tracks([fa_s, fb_s])
-                   ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\postprocess.py", line 1303, in postprocess_tracks
-    _reconstruct_and_validate_chain(
-    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
-        c_frags,
-        ^^^^^^^^
-    ...<6 lines>...
-        grid_timestamps_ns=grid_timestamps_ns,
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    )
-    ^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\postprocess.py", line 1068, in _reconstruct_and_validate_chain
-    xs, Ps = smoother.fit_and_smooth(
-             ~~~~~~~~~~~~~~~~~~~~~~~^
-        meas_u, f.states_7d[0], P0,
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^
-        eval_timestamps_ns=eval_ts,
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^
-        do_rts_smooth=cfg.post_smooth_stitched,
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    )
-    ^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\postprocess.py", line 724, in fit_and_smooth
-    mode_x[j], mode_P[j], log_liks[j] = self._ukf_update_single_mode(mode_x[j], mode_P[j], m_obs, R_obs)
-                                        ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\postprocess.py", line 638, in _ukf_update_single_mode
-    S_inv_innov = np.linalg.cho_solve((L_S, True), innov)
-                  ^^^^^^^^^^^^^^^^^^^
-AttributeError: module 'numpy.linalg' has no attribute 'cho_solve'
-
-
-Error
-Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\test_meridian_pipeline.py", line 3529, in test_short_track_pruning_with_cooperative_utm_and_friendlist_exemption
-    surviving, rep = postprocess_tracks([f_short_clutter, f_short_coop, f_valid_uav], config=cfg)
-                     ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\postprocess.py", line 1303, in postprocess_tracks
-    _reconstruct_and_validate_chain(
-    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
-        c_frags,
-        ^^^^^^^^
-    ...<6 lines>...
-        grid_timestamps_ns=grid_timestamps_ns,
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    )
-    ^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\postprocess.py", line 1068, in _reconstruct_and_validate_chain
-    xs, Ps = smoother.fit_and_smooth(
-             ~~~~~~~~~~~~~~~~~~~~~~~^
-        meas_u, f.states_7d[0], P0,
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^
-        eval_timestamps_ns=eval_ts,
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^
-        do_rts_smooth=cfg.post_smooth_stitched,
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    )
-    ^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\postprocess.py", line 724, in fit_and_smooth
-    mode_x[j], mode_P[j], log_liks[j] = self._ukf_update_single_mode(mode_x[j], mode_P[j], m_obs, R_obs)
-                                        ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\postprocess.py", line 638, in _ukf_update_single_mode
-    S_inv_innov = np.linalg.cho_solve((L_S, True), innov)
-                  ^^^^^^^^^^^^^^^^^^^
-AttributeError: module 'numpy.linalg' has no attribute 'cho_solve'
-
-
-Error
-Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\test_meridian_pipeline.py", line 3418, in test_stitch_two_fragments_across_10s_dropout_native_timestamps
-    out, rep = postprocess_tracks([frag_b, frag_a], config=PostprocessConfig(), time_interpolation=False)
-               ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\postprocess.py", line 1303, in postprocess_tracks
-    _reconstruct_and_validate_chain(
-    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
-        c_frags,
-        ^^^^^^^^
-    ...<6 lines>...
-        grid_timestamps_ns=grid_timestamps_ns,
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    )
-    ^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\postprocess.py", line 1085, in _reconstruct_and_validate_chain
-    xs_nat, Ps_nat = smoother.fit_and_smooth(
-                     ~~~~~~~~~~~~~~~~~~~~~~~^
-        meas_union,
-        ^^^^^^^^^^^
-    ...<3 lines>...
-        do_rts_smooth=cfg.post_smooth_stitched,
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    )
-    ^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\postprocess.py", line 724, in fit_and_smooth
-    mode_x[j], mode_P[j], log_liks[j] = self._ukf_update_single_mode(mode_x[j], mode_P[j], m_obs, R_obs)
-                                        ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\postprocess.py", line 638, in _ukf_update_single_mode
-    S_inv_innov = np.linalg.cho_solve((L_S, True), innov)
-                  ^^^^^^^^^^^^^^^^^^^
-AttributeError: module 'numpy.linalg' has no attribute 'cho_solve'
-
-
-
-2 != 6
-
-Expected :6
-Actual   :2
+Expected :4
+Actual   :3
 <Click to see difference>
 
 Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\test_meridian_pipeline.py", line 2509, in test_native_staggered_scans_epoch_window_gnss_gap_exemption_and_grid_autodetect
-    self.assertEqual(rep_auto["clear_mot"]["FN_missed"], 2)
-    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-AssertionError: 6 != 2
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\test_meridian_pipeline.py", line 2511, in test_native_staggered_scans_epoch_window_gnss_gap_exemption_and_grid_autodetect
+    self.assertEqual(rep_auto["meta"]["telemetry_gap_exempted_detections"], 3)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 4 != 3
 
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpm7vc09tm\empty_pr\precision_recall_curve.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpm7vc09tm\empty_pr\threshold_extensions_spatial_angular.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpm7vc09tm\plots_test\scenario_2_iteration_1\trajectories_gt_vs_identified.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpm7vc09tm\plots_test\scenario_2_iteration_1\diagnostics_error_nees.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpm7vc09tm\plots_tv\scenario_1_iteration_1\trajectories_gt_vs_identified.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpm7vc09tm\plots_tv\scenario_1_iteration_1\diagnostics_error_nees.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpwlu8sxu3\pr_plots\precision_recall_curve.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpwlu8sxu3\pr_plots\threshold_extensions_spatial_angular.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmpnl7cx5du\empty_pr\precision_recall_curve.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmpnl7cx5du\empty_pr\threshold_extensions_spatial_angular.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmpnl7cx5du\plots_test\scenario_2_iteration_1\trajectories_gt_vs_identified.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmpnl7cx5du\plots_test\scenario_2_iteration_1\diagnostics_error_nees.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmpnl7cx5du\plots_tv\scenario_1_iteration_1\trajectories_gt_vs_identified.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmpnl7cx5du\plots_tv\scenario_1_iteration_1\diagnostics_error_nees.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmp6_nq4ar5\pr_plots\precision_recall_curve.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmp6_nq4ar5\pr_plots\threshold_extensions_spatial_angular.png
 
 STDOUT:
 [Split] mode=train_val | train=['scenario_1_iteration_1', 'scenario_3_iteration_1', 'scenario_3_iteration_2'] | val=['scenario_3_iteration_3'] | ignored_unlabeled=[]
@@ -532,13 +367,13 @@ STDOUT:
 
 STDERR:
 Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2122, in train_model_on_episodes
-    prune_res = prune_fn(
-        meas_pass_b,
-    ...<4 lines>...
-        report=pre_report,
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2176, in train_model_on_episodes
+    post_res = postprocess_tracks_fn(
+        raw_fragments,
+    ...<3 lines>...
+        time_interpolation=False,
     )
-TypeError: prune_low_utility_outliers() got an unexpected keyword argument 'cfg'
+TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
 
 During handling of the above exception, another exception occurred:
 
@@ -554,13 +389,13 @@ Traceback (most recent call last):
     )
   File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 1936, in _invoke_train_model_on_episodes
     artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2131, in train_model_on_episodes
-    prune_res = prune_fn(
-        meas_pass_b,
-    ...<2 lines>...
-        report=pre_report,
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2184, in train_model_on_episodes
+    post_res = postprocess_tracks_fn(
+        raw_fragments,
+        cfg=eff_post_cfg,
+        time_interpolation=False,
     )
-TypeError: prune_low_utility_outliers() got an unexpected keyword argument 'cfg'
+TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
 
 0 != 1
 
@@ -578,13 +413,13 @@ AssertionError: 1 != 0 : STDOUT:
 
 STDERR:
 Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2122, in train_model_on_episodes
-    prune_res = prune_fn(
-        meas_pass_b,
-    ...<4 lines>...
-        report=pre_report,
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2176, in train_model_on_episodes
+    post_res = postprocess_tracks_fn(
+        raw_fragments,
+    ...<3 lines>...
+        time_interpolation=False,
     )
-TypeError: prune_low_utility_outliers() got an unexpected keyword argument 'cfg'
+TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
 
 During handling of the above exception, another exception occurred:
 
@@ -600,28 +435,21 @@ Traceback (most recent call last):
     )
   File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\run_pipeline.py", line 1936, in _invoke_train_model_on_episodes
     artifact = train_model_on_episodes(list(train_episodes), pre_cfg_train, trk_cfg_train, **kw)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2131, in train_model_on_episodes
-    prune_res = prune_fn(
-        meas_pass_b,
-    ...<2 lines>...
-        report=pre_report,
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage1\calibrate.py", line 2184, in train_model_on_episodes
+    post_res = postprocess_tracks_fn(
+        raw_fragments,
+        cfg=eff_post_cfg,
+        time_interpolation=False,
     )
-TypeError: prune_low_utility_outliers() got an unexpected keyword argument 'cfg'
+TypeError: postprocess_tracks() got an unexpected keyword argument 'cfg'
 
 
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpgc9mwua5\plots_labeled\trajectories_gt_vs_identified.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpgc9mwua5\plots_labeled\diagnostics_error_nees.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpgc9mwua5\plots_unlabeled_empty\trajectories_gt_vs_identified.png
-Saved: C:\Users\rmanu\AppData\Local\Temp\tmpgc9mwua5\plots_unlabeled_empty\diagnostics_error_nees.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmpltjwn2cs\plots_labeled\trajectories_gt_vs_identified.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmpltjwn2cs\plots_labeled\diagnostics_error_nees.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmpltjwn2cs\plots_unlabeled_empty\trajectories_gt_vs_identified.png
+Saved: C:\Users\rmanu\AppData\Local\Temp\tmpltjwn2cs\plots_unlabeled_empty\diagnostics_error_nees.png
 
 
-Ran 49 tests in 128.139s
+Ran 49 tests in 28.017s
 
-FAILED (failures=7, errors=5)
-
-Failure
-Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\test_meridian_pipeline.py", line 3334, in test_pass_c_utility_aware_pruning_and_frozen_hold_r_inflation
-    self.assertGreaterEqual(p_stats["protected_by_id_utility"], 1)
-    ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-AssertionError: 0 not greater than or equal to 1
+FAILED (failures=7)
