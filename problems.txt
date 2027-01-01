@@ -20,3 +20,13 @@ for eid in ('scenario_3_iteration_1', 'scenario_2_iteration_2'):
     print('  speed quantiles (5,25,50,75,95):', np.round(np.quantile(spds, [0.05,0.25,0.5,0.75,0.95]), 1))
     print('  std_n quantiles:', np.round(np.quantile(r_stds, [0.05,0.5,0.95]), 2) if r_stds.size else 'None')
 "
+=== scenario_3_iteration_1: kept EGOI=43197 ===
+  top raw_classification: [("[{'type': 'Air Vehicle', 'confidence': 1, 'subClass': [{'type': 'UAV Fixed Wing', 'confidence': 1, 'level': 1}]}]", 399), ("[{'type': 'Air Vehicle', 'subClass': [{'type': 'Manned Rotary Wing', 'confidence': 0.9, 'level': 1}]}]", 234), ("[{'type': 'Air Vehicle', 'confidence': 0.961069822, 'subClass': [{'type': 'UAV Fixed Wing', 'confidence': 0.961069822, 'level': 1}]}]", 77), ("[{'type': 'Air Vehicle', 'subClass': [{'type': 'Manned Fixed Wing', 'confidence': 0.9, 'level': 1}]}]", 57), ("[{'type': 'Air Vehicle', 'confidence': 0.99999994, 'subClass': [{'type': 'UAV Fixed Wing', 'confidence': 0.99999994, 'level': 1}]}]", 44), ("[{'type': 'Air Vehicle', 'confidence': 0.469927877, 'subClass': [{'type': 'UAV Fixed Wing', 'confidence': 0.469927877, 'level': 1}]}]", 35)]
+  u_m quantiles (5,25,50,75,95): [-24.6  11.6  56.1 157.1 355.7]
+  speed quantiles (5,25,50,75,95): [ 3.9  8.8 11.8 15.3 20.7]
+  std_n quantiles: [137.81 137.81 137.81]
+=== scenario_2_iteration_2: kept EGOI=12201 ===
+  top raw_classification: [("[{'type': 'Air Vehicle', 'confidence': 0.999998629, 'subClass': [{'type': 'UAV Fixed Wing', 'confidence': 0.999998629, 'level': 1}]}]", 12), ("[{'type': 'Air Vehicle', 'subClass': [{'type': 'Manned Rotary Wing', 'confidence': 0.9, 'level': 1}]}]", 11), ("[{'type': 'Air Vehicle', 'confidence': 0.999999583, 'subClass': [{'type': 'UAV Fixed Wing', 'confidence': 0.999999583, 'level': 1}]}]", 10), ("[{'type': 'Air Vehicle', 'confidence': 0.999998689, 'subClass': [{'type': 'UAV Fixed Wing', 'confidence': 0.999998689, 'level': 1}]}]", 5), ("[{'type': 'Unknown', 'confidence': 0.000119850578, 'subClass': [{'type': 'Unknown', 'confidence': 0.000119850578, 'level': 1}]}]", 5), ("[{'type': 'Air Vehicle', 'confidence': 0.999999166, 'subClass': [{'type': 'UAV Fixed Wing', 'confidence': 0.999999166, 'level': 1}]}]", 5)]
+  u_m quantiles (5,25,50,75,95): [-70.3 -33.1   1.5  48.7 222.4]
+  speed quantiles (5,25,50,75,95): [ 7.  10.1 12.8 15.5 20.6]
+  std_n quantiles: [116.23 116.23 116.23]
