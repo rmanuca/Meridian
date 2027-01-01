@@ -3,24 +3,32 @@
 Project Meridian v3.2 — Fast Detectable Space-Time Coverage Proxy, Air-Split Detection,
 Take-Off / Landing Point Acquisition, and Topological Stage 3.5 Track Pruning Explorer.
 
-Optimized for full multi-episode campaigns:
-  - Auto-loads existing `trained_model_params.json` (or `--model-params`) to skip redundant training.
-  - Optional `--candidates-dir` loads tracks directly from `run_pipeline.py`'s `<episode>.candidates.csv`
-    sidecars so all 6 episodes complete in ~15-30 seconds without re-running Stage 3 JPDA.
-  - Vectorized O(1) temporal/spatial pre-gating for O(M^2) air-split & air-merge checks.
-  - Vectorized 2D coverage grid + Matplotlib `LineCollection` batching (sub-second rendering on 2,500+ tracks).
+Key capabilities & v3.2 fixes:
+  - Type-safe signatures aligned with `SIGNATURES.md` (`calibrate_sensors_against_gt` 2-tuple
+    unpacking, unified `SensorCalibrationParams.from_dict` coercion, `Optional[str]`-safe serial
+    normalization, and negative-timestamp-safe local regression velocity estimation).
+  - Auto-loads `trained_model_params.json` and prefers post-Stage-3.5 `output_both` tracks (or runs
+    Stage 3 + Stage 3.5 `postprocess_tracks` in-process when `--fresh-stage3` is passed), enriching
+    CSV-loaded tracks with localized `sensor_keys` and `has_3d_alt_hit` via a 4D `cKDTree`.
+  - Valley-aware `GroundSurfaceModel` (combining stationary sensor poses, SAPIENT `home` cues, and
+    spatial lower-envelope 3D terrain cells) + strict airborne climb/descent excursion checks to
+    prevent horizontal road traffic or covariance-inflated `sigma_u` tracks from self-exempting as
+    `TAKEOFF` / `LANDING`.
+  - Carrier-qualified `AIR_SPLIT` / `AIR_MERGE` detection with covariance capping and progressive
+    divergence checks, plus directional radial-flux checks on `COVERAGE_ENTRY` / `COVERAGE_EXIT`.
 """
 from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
+import dataclasses
 from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
 import sys
 import time
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union, cast
 import zipfile
 
 import matplotlib
@@ -29,6 +37,7 @@ from matplotlib.collections import LineCollection
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from scipy.spatial import cKDTree
 
 _ROOT = Path(__file__).resolve().parent
 if str(_ROOT) not in sys.path:
@@ -36,19 +45,37 @@ if str(_ROOT) not in sys.path:
 
 try:
     from stage1.calibrate import (
+        SensorCalibrationParams,
         apply_calibration_to_measurements,
         calibrate_sensors_against_gt,
         pool_calibration_dicts,
     )
     from stage1.geo import LocalNEUFrame
-    from stage1.ingest import discover_episodes, ingest_episode, split_labeled_episodes
-    from stage1.models import CanonicalMeasurement, MeasurementType
+    from stage1.ingest import (
+        discover_episodes,
+        ingest_episode,
+        load_friend_drone_priors,
+        split_labeled_episodes,
+    )
+    from stage1.models import (
+        CanonicalMeasurement,
+        FriendlyUASPriors,
+        GroundTruthTrack,
+        IngestedEpisode,
+        IngestionMode,
+        MeasurementType,
+    )
     from stage2.preprocess import (
         PreprocessConfig,
         normalize_friendly_serial,
         prune_low_utility_outliers,
         sanitize_and_harmonize,
         score_and_mask_clutter,
+    )
+    from stage3.postprocess import (
+        PostprocessConfig,
+        TrackFragment,
+        postprocess_tracks,
     )
     from stage3.tracker import (
         MultiTargetTracker,
@@ -58,50 +85,191 @@ try:
     )
     _PIPELINE_OK = True
 except Exception:
+    SensorCalibrationParams = Any  # type: ignore[misc,assignment]
+    LocalNEUFrame = Any  # type: ignore[misc,assignment]
+    CanonicalMeasurement = Any  # type: ignore[misc,assignment]
+    FriendlyUASPriors = Any  # type: ignore[misc,assignment]
+    GroundTruthTrack = Any  # type: ignore[misc,assignment]
+    IngestedEpisode = Any  # type: ignore[misc,assignment]
+    IngestionMode = Any  # type: ignore[misc,assignment]
+    MeasurementType = Any  # type: ignore[misc,assignment]
+    PostprocessConfig = Any  # type: ignore[misc,assignment]
+    TrackFragment = Any  # type: ignore[misc,assignment]
     _PIPELINE_OK = False
 
 
 _PHYSICAL_SKIN_MODALITIES = ("RADAR", "CAMERA", "EO", "IR", "OPTICAL", "ACOUSTIC", "LIDAR")
+_PROTOCOL_ONLY_MODALITY_PREFIXES = ("CYBER", "PASSIVE-RF", "PASSIVE_RF", "UTM")
+_PROTOCOL_ONLY_SENSOR_IDS = frozenset({
+    "CEQX", "STUG", "VKYY", "QTVS", "ILYS", "MMJJ", "ORFH", "SMFS", "IKJX", "OEPS", "GTYT", "LJJX",
+})
+_UNSET_SERIAL_TOKENS = frozenset({
+    "", "unknown", "not applicable", "n/a", "na", "none", "null", "nan", "-",
+})
+
+DetectionRow = Union[
+    Tuple[str, str, float, np.ndarray, np.ndarray],
+    Tuple[str, str, float, np.ndarray, np.ndarray, bool],
+]
+
+
+def _clean_serial(raw_val: Any) -> str:
+    """Type-safe serial normalizer tolerant of both `str` and `Optional[str]` upstream helpers."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return ""
+    norm_val: Optional[str]
+    if _PIPELINE_OK:
+        norm_val = normalize_friendly_serial(raw_val)
+    else:
+        norm_val = str(raw_val)
+    s = (norm_val or "").strip().strip("'\"").strip()
+    if s.endswith(".0") and s[:-2].isdigit():
+        s = s[:-2]
+    if len(s) < 4 or s.lower() in _UNSET_SERIAL_TOKENS:
+        return ""
+    return s.upper()
+
+
+def _estimate_smooth_velocities(
+    ts_s: np.ndarray,
+    pos: np.ndarray,
+    *,
+    half_window_s: float = 1.5,
+) -> np.ndarray:
+    """
+    Estimate 3D velocities via local linear regression over `[t_k - W, t_k + W]` (avoiding
+    division by zero on negative relative timestamps and damping 10-50 ms asynchronous sensor jitter).
+    """
+    t_arr = np.asarray(ts_s, dtype=np.float64).ravel()
+    p_arr = np.asarray(pos, dtype=np.float64).reshape(-1, 3)
+    n = t_arr.size
+    vel = np.zeros_like(p_arr)
+    if n < 2:
+        return vel
+
+    for k in range(n):
+        tk = float(t_arr[k])
+        lo = int(np.searchsorted(t_arr, tk - half_window_s, side="left"))
+        hi = int(np.searchsorted(t_arr, tk + half_window_s, side="right"))
+        if hi - lo < 3:
+            lo = max(0, k - 2)
+            hi = min(n, k + 3)
+        tw = t_arr[lo:hi]
+        pw = p_arr[lo:hi]
+        dt_span = float(tw[-1] - tw[0]) if tw.size >= 2 else 0.0
+        if dt_span >= 0.25 and tw.size >= 2:
+            tc = tw - float(np.mean(tw))
+            denom = float(np.dot(tc, tc))
+            if denom > 1e-9:
+                vel[k] = (tc @ (pw - np.mean(pw, axis=0))) / denom
+                continue
+        k0 = max(0, k - 1)
+        k1 = min(n - 1, k + 1)
+        dt_pair = max(float(t_arr[k1] - t_arr[k0]), 0.1)
+        vel[k] = (p_arr[k1] - p_arr[k0]) / dt_pair
+    return vel
+
+
+def _estimate_endpoint_vertical_rate(
+    ts_s: np.ndarray,
+    u_m: np.ndarray,
+    state_vu_mps: float,
+    *,
+    at_start: bool,
+    min_window_s: float = 1.0,
+    max_window_s: float = 6.0,
+) -> float:
+    """Fit robust vertical rate vu (m/s) across the initial or final `[1.0 s, 6.0 s]` track segment."""
+    n = ts_s.size
+    if n < 2:
+        return float(state_vu_mps)
+
+    if at_start:
+        t_ref = float(ts_s[0])
+        hi = int(np.searchsorted(ts_s, t_ref + max_window_s, side="right"))
+        hi = max(hi, min(n, 4))
+        tw = ts_s[:hi]
+        uw = u_m[:hi]
+    else:
+        t_ref = float(ts_s[-1])
+        lo = int(np.searchsorted(ts_s, t_ref - max_window_s, side="left"))
+        lo = min(lo, max(0, n - 4))
+        tw = ts_s[lo:]
+        uw = u_m[lo:]
+
+    span = float(tw[-1] - tw[0]) if tw.size >= 2 else 0.0
+    if span >= min_window_s and tw.size >= 2:
+        tc = tw - float(np.mean(tw))
+        denom = float(np.dot(tc, tc))
+        if denom > 1e-9:
+            vu_reg = float(np.dot(tc, uw - float(np.mean(uw))) / denom)
+            if abs(float(state_vu_mps)) > 1e-3 and np.isfinite(state_vu_mps):
+                if vu_reg * float(state_vu_mps) >= 0.0:
+                    return 0.65 * vu_reg + 0.35 * float(state_vu_mps)
+            return vu_reg
+    if span > 0.2:
+        return float((uw[-1] - uw[0]) / span)
+    return float(state_vu_mps)
 
 
 @dataclass
 class LifecycleConfig:
     n_az_bins: int = 24
     omnidirectional_min_occupied_frac: float = 0.62
-    range_high_quantile: float = 0.96
+    range_high_quantile: float = 0.95
     range_low_quantile: float = 0.02
     el_low_quantile: float = 0.03
     el_high_quantile: float = 0.98
     min_dets_for_polar_sensor: int = 25
     sensor_gap_bridge_min_s: float = 35.0
-    edge_range_band_frac: float = 0.14
-    edge_range_band_min_m: float = 140.0
-    edge_az_band_deg: float = 12.0
+    edge_range_band_frac: float = 0.08
+    edge_range_band_min_m: float = 90.0
+    edge_az_band_deg: float = 10.0
     interior_cov_threshold: float = 0.72
-    boundary_cov_threshold: float = 0.22
+    boundary_cov_threshold: float = 0.25
+    max_wrong_way_radial_speed_mps: float = 3.5
 
     episode_boundary_tol_s: float = 15.0
     sensor_turn_on_off_tol_s: float = 15.0
 
-    direct_surface_agl_m: float = 35.0
-    extrap_max_agl_m: float = 95.0
-    extrap_min_vert_rate_mps: float = 1.2
-    extrap_max_dt_s: float = 18.0
+    # Take-off, landing & low-AGL surface clutter thresholds
+    direct_surface_agl_m: float = 25.0
+    max_surface_sigma_u_bonus_m: float = 4.0
+    extrap_max_agl_m: float = 85.0
+    min_observed_vert_rate_mps: float = 0.35
+    extrap_min_vert_rate_mps: float = 1.4
+    extrap_max_dt_s: float = 16.0
+    min_surface_event_duration_s: float = 6.0
+    min_takeoff_climb_m: float = 18.0
+    min_landing_descent_m: float = 18.0
+    min_airborne_peak_agl_m: float = 28.0
+    surface_clutter_p90_agl_m: float = 18.0
     sigma_a_horiz_mps2: float = 2.5
     home_corroboration_radius_m: float = 120.0
     pad_cluster_radius_m: float = 60.0
 
+    # Carrier air-split & air-merge thresholds
     split_backproj_max_s: float = 4.0
-    split_max_dist_m: float = 85.0
-    split_max_mahal_3d: float = 18.5
-    split_resolution_sigma_m: float = 20.0
-    split_max_delta_v_mps: float = 32.0
-    split_min_parent_lead_s: float = 3.0
-    split_min_parent_continue_s: float = 2.0
-    split_min_post_divergence_m: float = 40.0
+    split_max_dist_m: float = 55.0
+    split_max_mahal_3d: float = 11.345
+    split_max_axis_pos_std_m: float = 25.0
+    split_resolution_sigma_m: float = 12.0
+    split_max_delta_v_mps: float = 18.0
+    split_min_parent_duration_s: float = 25.0
+    split_min_parent_hits: int = 15
+    split_min_parent_disp_m: float = 80.0
+    split_min_parent_agl_m: float = 25.0
+    split_min_parent_lead_s: float = 5.0
+    split_min_parent_continue_s: float = 5.0
+    split_min_child_duration_s: float = 6.0
+    split_min_child_hits: int = 5
+    split_min_post_divergence_m: float = 45.0
+    split_min_divergence_growth_m: float = 20.0
 
+    # Topological Stage 3.5 survival floors
     boundary_valid_min_duration_s: float = 4.0
     boundary_valid_min_hits: int = 4
+    edge_skim_min_disp_m: float = 25.0
     half_open_min_duration_s: float = 20.0
     half_open_min_hits: int = 12
     midair_both_min_duration_s: float = 75.0
@@ -126,6 +294,7 @@ class SensorPolarEnvelope:
     el_min_rad: float
     el_max_rad: float
     p_detect_interior: float = 0.88
+    has_3d_elevation: bool = True
 
 
 @dataclass
@@ -140,7 +309,7 @@ class GroundSurfaceModel:
         if self.ground_pts_neu.shape[0] == 1:
             return float(self.ground_pts_neu[0, 2])
         d_h = np.hypot(self.ground_pts_neu[:, 0] - n_m, self.ground_pts_neu[:, 1] - e_m)
-        w = 1.0 / np.maximum(d_h, 25.0) ** 2
+        w = 1.0 / np.maximum(d_h, 35.0) ** 2
         return float(np.sum(w * self.ground_pts_neu[:, 2]) / np.sum(w))
 
     def ground_u_grid(self, nn: np.ndarray, ee: np.ndarray) -> np.ndarray:
@@ -152,7 +321,7 @@ class GroundSurfaceModel:
             nn[..., None] - self.ground_pts_neu[:, 0],
             ee[..., None] - self.ground_pts_neu[:, 1],
         )
-        w = 1.0 / np.maximum(d_h, 25.0) ** 2
+        w = 1.0 / np.maximum(d_h, 35.0) ** 2
         return np.sum(w * self.ground_pts_neu[:, 2], axis=-1) / np.sum(w, axis=-1)
 
     def agl_m(self, pos_neu: np.ndarray) -> float:
@@ -177,8 +346,13 @@ class DetectableRegionModel:
     envelopes: Dict[str, SensorPolarEnvelope]
     cfg: LifecycleConfig
 
-    def query_coverage(self, pos_neu: np.ndarray, t_rel_s: float) -> Dict[str, Any]:
-        """Evaluate multi-sensor union D(t) = Union_s C_s(t) at (pos_neu, t_rel_s)."""
+    def query_coverage(
+        self,
+        pos_neu: np.ndarray,
+        t_rel_s: float,
+        vel_neu: Optional[np.ndarray] = None,
+    ) -> Dict[str, Any]:
+        """Evaluate multi-sensor union D(t) = Union_s C_s(t) and radial boundary flux at (pos_neu, t_rel_s)."""
         agl = self.ground.agl_m(pos_neu)
         p_miss_prod = 1.0
         any_edge_hit = False
@@ -188,6 +362,14 @@ class DetectableRegionModel:
         cand_turn_on = False
         cand_turn_off = False
         n_active_covering = 0
+        radial_vels: List[float] = []
+
+        v_arr = (
+            np.asarray(vel_neu, dtype=np.float64).ravel()[:3]
+            if vel_neu is not None
+            else None
+        )
+        v_h_speed = float(math.hypot(v_arr[0], v_arr[1])) if (v_arr is not None and v_arr.size >= 2) else 0.0
 
         for env in self.envelopes.values():
             is_time_active = False
@@ -249,28 +431,36 @@ class DetectableRegionModel:
                 continue
 
             sensor_on_edge = False
+            on_outer_range_edge = False
             if r3 <= max(env.r_min_m, r_lim - edge_band_m):
                 c_r = 1.0
             elif r3 <= r_lim + 0.5 * edge_band_m:
                 c_r = float(np.clip((r_lim + 0.5 * edge_band_m - r3) / (1.5 * edge_band_m), 0.0, 1.0))
                 sensor_on_edge = True
+                on_outer_range_edge = True
             else:
                 c_r = 0.0
 
-            el_margin_rad = math.radians(1.5)
-            if el < env.el_min_rad - el_margin_rad or el > env.el_max_rad + math.radians(4.0):
-                c_el = 0.15
-                if c_r > 0.0:
+            if env.has_3d_elevation:
+                el_margin_rad = math.radians(1.5)
+                if el < env.el_min_rad - el_margin_rad or el > env.el_max_rad + math.radians(4.0):
+                    c_el = 0.15
+                    if c_r > 0.0:
+                        sensor_on_edge = True
+                elif el < env.el_min_rad + el_margin_rad or el > env.el_max_rad - math.radians(3.0):
+                    c_el = 0.65
                     sensor_on_edge = True
-            elif el < env.el_min_rad + el_margin_rad or el > env.el_max_rad - math.radians(3.0):
-                c_el = 0.65
-                sensor_on_edge = True
+                else:
+                    c_el = 1.0
             else:
                 c_el = 1.0
 
             c_az = 0.65 if az_near_sector_edge else 1.0
             if az_near_sector_edge and c_r > 0.0:
                 sensor_on_edge = True
+
+            if on_outer_range_edge and v_arr is not None and rh > 10.0:
+                radial_vels.append(float((dp[0] * v_arr[0] + dp[1] * v_arr[1]) / rh))
 
             c_s = c_r * c_el * c_az
             if c_s > 0.25:
@@ -292,6 +482,25 @@ class DetectableRegionModel:
         near_spatial_boundary = bool(
             (not any_strict_interior) and (any_edge_hit or p_cov < self.cfg.interior_cov_threshold)
         )
+        mean_rad_v = float(np.mean(radial_vels)) if radial_vels else 0.0
+        can_enter = bool(
+            near_spatial_boundary
+            and (
+                p_cov < self.cfg.boundary_cov_threshold
+                or not radial_vels
+                or v_h_speed < 3.0
+                or mean_rad_v <= self.cfg.max_wrong_way_radial_speed_mps
+            )
+        )
+        can_exit = bool(
+            near_spatial_boundary
+            and (
+                p_cov < self.cfg.boundary_cov_threshold
+                or not radial_vels
+                or v_h_speed < 3.0
+                or mean_rad_v >= -self.cfg.max_wrong_way_radial_speed_mps
+            )
+        )
         is_interior = (
             (any_strict_interior or p_cov >= self.cfg.interior_cov_threshold)
             and not near_spatial_boundary
@@ -304,6 +513,9 @@ class DetectableRegionModel:
             "agl_m": round(agl, 2),
             "is_interior": bool(is_interior),
             "near_spatial_boundary": near_spatial_boundary,
+            "can_coverage_enter": can_enter,
+            "can_coverage_exit": can_exit,
+            "radial_vel_mps": round(mean_rad_v, 2),
             "near_sensor_turn_on": near_turn_on,
             "near_sensor_turn_off": near_turn_off,
             "n_active_covering_sensors": int(n_active_covering),
@@ -340,15 +552,18 @@ class DetectableRegionModel:
                     0.0,
                 ),
             )
-            c_el = np.where(
-                (el < env.el_min_rad - el_margin_rad) | (el > env.el_max_rad + math.radians(4.0)),
-                0.15,
-                np.where(
-                    (el < env.el_min_rad + el_margin_rad) | (el > env.el_max_rad - math.radians(3.0)),
-                    0.65,
-                    1.0,
-                ),
-            )
+            if env.has_3d_elevation:
+                c_el = np.where(
+                    (el < env.el_min_rad - el_margin_rad) | (el > env.el_max_rad + math.radians(4.0)),
+                    0.15,
+                    np.where(
+                        (el < env.el_min_rad + el_margin_rad) | (el > env.el_max_rad - math.radians(3.0)),
+                        0.65,
+                        1.0,
+                    ),
+                )
+            else:
+                c_el = 1.0
             if env.is_omnidirectional:
                 c_az = 1.0
             else:
@@ -406,6 +621,7 @@ class TrackCandidate:
     sensor_keys: Set[str] = field(default_factory=set)
     classification: str = "Unknown"
     serial_number: str = "Unknown"
+    has_3d_alt_hit: bool = True
 
     @property
     def duration_s(self) -> float:
@@ -455,8 +671,22 @@ def _build_active_intervals(ts_sorted: np.ndarray, min_gap_s: float) -> List[Tup
     return [(float(s[0]), float(s[-1])) for s in segs if s.size > 0]
 
 
+def _is_physical_coverage_sensor(skey: str, modality: str) -> bool:
+    """Exclude protocol-only Cyber/Passive-RF/UTM feeds while retaining physical skin/optical/acoustic sensors."""
+    mod_u = modality.strip().upper()
+    if any(mod_u.startswith(pref) for pref in _PROTOCOL_ONLY_MODALITY_PREFIXES):
+        return False
+    parts = [p for p in skey.strip().upper().replace(":", "_").split("_") if p]
+    sid = parts[-1] if parts else ""
+    if sid in _PROTOCOL_ONLY_SENSOR_IDS:
+        return False
+    if any(tok in mod_u for tok in _PHYSICAL_SKIN_MODALITIES):
+        return True
+    return sid == "YXAB"
+
+
 def fit_detectable_region_from_detections(
-    det_rows: Sequence[Tuple[str, str, float, np.ndarray, np.ndarray]],
+    det_rows: Sequence[DetectionRow],
     *,
     t0_ns: int = 0,
     ep_start_s: Optional[float] = None,
@@ -470,26 +700,64 @@ def fit_detectable_region_from_detections(
     t_min = float(min(all_ts)) if (ep_start_s is None and all_ts) else float(ep_start_s or 0.0)
     t_max = float(max(all_ts)) if (ep_end_s is None and all_ts) else float(ep_end_s or 0.0)
 
-    by_sensor: Dict[str, List[Tuple[str, float, np.ndarray, np.ndarray]]] = {}
+    by_sensor: Dict[str, List[Tuple[str, float, np.ndarray, np.ndarray, bool]]] = {}
     sensor_ground_pts: List[np.ndarray] = []
+    terrain_3d_pts: List[np.ndarray] = []
     seen_skeys: Set[str] = set()
 
-    for skey, mod, t_s, s_neu, p_neu in det_rows:
+    for row in det_rows:
+        skey, mod, t_s, s_neu, p_neu = row[0], row[1], row[2], row[3], row[4]
+        has_3d = bool(row[5]) if len(row) >= 6 else True
         s_arr = np.asarray(s_neu, dtype=np.float64).ravel()[:3]
         p_arr = np.asarray(p_neu, dtype=np.float64).ravel()[:3]
         if s_arr.size == 3 and np.all(np.isfinite(s_arr)) and abs(float(s_arr[2])) < 5_000.0:
-            if skey not in seen_skeys:
-                sensor_ground_pts.append(s_arr.copy())
-                seen_skeys.add(skey)
+            if not (abs(float(s_arr[0])) < 1e-3 and abs(float(s_arr[1])) < 1e-3 and abs(float(s_arr[2])) > 50.0):
+                if skey not in seen_skeys:
+                    sensor_ground_pts.append(s_arr.copy())
+                    seen_skeys.add(skey)
         if p_arr.size == 3 and np.all(np.isfinite(p_arr)):
-            by_sensor.setdefault(skey, []).append((str(mod).upper(), float(t_s), s_arr, p_arr))
+            by_sensor.setdefault(skey, []).append((str(mod).upper(), float(t_s), s_arr, p_arr, has_3d))
+            if has_3d and -120.0 <= float(p_arr[2]) <= 40.0:
+                terrain_3d_pts.append(p_arr)
 
     h_pts = (
         np.asarray(home_pts_neu, dtype=np.float64).reshape(-1, 3)
         if (home_pts_neu is not None and len(home_pts_neu) > 0)
         else np.empty((0, 3), dtype=np.float64)
     )
-    all_ground = sensor_ground_pts + ([p for p in h_pts] if h_pts.shape[0] > 0 else [])
+    base_ground_list = sensor_ground_pts + ([p for p in h_pts] if h_pts.shape[0] > 0 else [])
+    base_ground_arr = (
+        np.asarray(base_ground_list, dtype=np.float64).reshape(-1, 3)
+        if base_ground_list
+        else np.empty((0, 3), dtype=np.float64)
+    )
+    base_ground_model = GroundSurfaceModel(
+        ground_pts_neu=base_ground_arr,
+        home_pts_neu=h_pts,
+        fallback_u_m=fallback_ground_u_m,
+    )
+
+    valley_anchors: List[np.ndarray] = []
+    if len(terrain_3d_pts) >= 20:
+        t_mat = np.vstack(terrain_3d_pts)
+        cell_m = 250.0
+        gx = np.floor(t_mat[:, 0] / cell_m).astype(np.int64)
+        gy = np.floor(t_mat[:, 1] / cell_m).astype(np.int64)
+        cell_buckets: Dict[Tuple[int, int], List[int]] = {}
+        for idx_pt in range(t_mat.shape[0]):
+            cell_buckets.setdefault((int(gx[idx_pt]), int(gy[idx_pt])), []).append(idx_pt)
+        for indices in cell_buckets.values():
+            if len(indices) < 12:
+                continue
+            sub = t_mat[indices]
+            cn = float(np.median(sub[:, 0]))
+            ce = float(np.median(sub[:, 1]))
+            u_floor = float(np.quantile(sub[:, 2], 0.05))
+            u_ref = base_ground_model.ground_u_at(cn, ce)
+            if u_floor < u_ref - 4.0:
+                valley_anchors.append(np.array([cn, ce, max(u_floor, -120.0)], dtype=np.float64))
+
+    all_ground = base_ground_list + valley_anchors
     ground_arr = np.asarray(all_ground, dtype=np.float64).reshape(-1, 3) if all_ground else np.empty((0, 3))
     ground_model = GroundSurfaceModel(
         ground_pts_neu=ground_arr,
@@ -503,7 +771,7 @@ def fit_detectable_region_from_detections(
         if len(items) < cfg.min_dets_for_polar_sensor:
             continue
         mod = items[0][0]
-        if not any(tok in mod for tok in _PHYSICAL_SKIN_MODALITIES):
+        if not _is_physical_coverage_sensor(skey, mod):
             continue
 
         valid_s = [it[2] for it in items if it[2].size == 3 and np.all(np.isfinite(it[2]))]
@@ -512,26 +780,29 @@ def fit_detectable_region_from_detections(
         else:
             pts_all = np.vstack([it[3] for it in items])
             med_ne = np.median(pts_all[:, :2], axis=0)
-            s_origin = np.array([med_ne[0], med_ne[1], ground_model.ground_u_at(med_ne[0], med_ne[1])])
+            s_origin = np.array([med_ne[0], med_ne[1], ground_model.ground_u_at(float(med_ne[0]), float(med_ne[1]))])
 
         ts_arr = np.sort(np.array([it[1] for it in items], dtype=np.float64))
         intervals = _build_active_intervals(ts_arr, cfg.sensor_gap_bridge_min_s)
 
         pts = np.vstack([it[3] for it in items])
+        flags_3d = np.array([it[4] for it in items], dtype=bool)
         dp = pts - s_origin[None, :]
         rh = np.hypot(dp[:, 0], dp[:, 1])
         r3 = np.sqrt(rh * rh + dp[:, 2] ** 2)
         keep = r3 >= 2.0
         if int(np.sum(keep)) < cfg.min_dets_for_polar_sensor:
             continue
-        dp, rh, r3 = dp[keep], rh[keep], r3[keep]
+        dp, rh, r3, flags_3d = dp[keep], rh[keep], r3[keep], flags_3d[keep]
         az = np.arctan2(dp[:, 1], dp[:, 0])
         el = np.arctan2(dp[:, 2], np.maximum(rh, 1e-3))
 
+        has_3d_el = bool(np.mean(flags_3d) >= 0.50)
         r_min = float(np.quantile(r3, cfg.range_low_quantile))
         r_g96 = float(np.quantile(r3, cfg.range_high_quantile))
-        el_min = float(np.quantile(el, cfg.el_low_quantile))
-        el_max = float(np.quantile(el, cfg.el_high_quantile))
+        el_3d = el[flags_3d] if np.any(flags_3d) else el
+        el_min = float(np.quantile(el_3d, cfg.el_low_quantile)) if has_3d_el else math.radians(-10.0)
+        el_max = float(np.quantile(el_3d, cfg.el_high_quantile)) if has_3d_el else math.radians(80.0)
 
         b_idx = np.floor(((az + math.pi) / (2.0 * math.pi)) * B).astype(int) % B
         bin_counts = np.bincount(b_idx, minlength=B)
@@ -578,6 +849,7 @@ def fit_detectable_region_from_detections(
             r_global_q96_m=r_g96,
             el_min_rad=el_min,
             el_max_rad=el_max,
+            has_3d_elevation=has_3d_el,
         )
 
     return DetectableRegionModel(
@@ -628,17 +900,33 @@ def _interp_track_6d(tr: TrackCandidate, t_query_s: float) -> Tuple[np.ndarray, 
     return x, P
 
 
+def _cap_3x3_pos_cov(P_pos: np.ndarray, max_std_m: float) -> np.ndarray:
+    out = 0.5 * (P_pos + P_pos.T)
+    max_var = max_std_m * max_std_m
+    for d_i in range(3):
+        if out[d_i, d_i] > max_var:
+            s = math.sqrt(max_var / float(out[d_i, d_i]))
+            out[d_i, :] *= s
+            out[:, d_i] *= s
+    return out
+
+
 def _detect_air_split_for_child(
     child_idx: int,
     all_tracks: Sequence[TrackCandidate],
     t0_arr: np.ndarray,
     t1_arr: np.ndarray,
     cfg: LifecycleConfig,
+    ground: Optional[GroundSurfaceModel] = None,
 ) -> Optional[SplitMergeLink]:
     child = all_tracks[child_idx]
+    if child.duration_s < cfg.split_min_child_duration_s or child.hit_count < cfg.split_min_child_hits:
+        return None
+
     tb0 = float(t0_arr[child_idx])
     xb0 = child.states_6d[0]
-    Pb0 = child.covs_6d[0]
+    Pb0_pos = _cap_3x3_pos_cov(child.covs_6d[0, :3, :3], cfg.split_max_axis_pos_std_m)
+    Pb0_vel = np.minimum(child.covs_6d[0, 3:6, 3:6], np.eye(3) * (8.0 ** 2))
 
     cand_idxs = np.flatnonzero(
         (t0_arr <= (tb0 - cfg.split_min_parent_lead_s))
@@ -647,7 +935,7 @@ def _detect_air_split_for_child(
     if cand_idxs.size == 0:
         return None
 
-    coarse_rad_m = cfg.split_max_dist_m + cfg.split_max_delta_v_mps * cfg.split_backproj_max_s + 75.0
+    coarse_rad_m = cfg.split_max_dist_m + cfg.split_max_delta_v_mps * cfg.split_backproj_max_s + 50.0
     best_link: Optional[SplitMergeLink] = None
     best_score = float("inf")
     tau_grid = np.linspace(0.0, cfg.split_backproj_max_s, 9)
@@ -658,21 +946,32 @@ def _detect_air_split_for_child(
         if p_i == child_idx:
             continue
         parent = all_tracks[p_i]
+        if (
+            parent.duration_s < cfg.split_min_parent_duration_s
+            or parent.hit_count < cfg.split_min_parent_hits
+            or parent.net_displacement_m < cfg.split_min_parent_disp_m
+        ):
+            continue
+
         p_parent_now = _interp_track_pos_only(parent, tb0)
         if float(np.linalg.norm(xb0[:3] - p_parent_now)) > coarse_rad_m:
+            continue
+        if ground is not None and ground.agl_m(p_parent_now) < cfg.split_min_parent_agl_m:
             continue
 
         ta0, ta1 = float(t0_arr[p_i]), float(t1_arr[p_i])
         t_ov_end = min(ta1, float(child.timestamps_s[-1]))
-        if t_ov_end > tb0 + 0.5:
-            probe_ts = np.linspace(tb0, t_ov_end, min(8, max(2, int(t_ov_end - tb0) + 1)))
-            max_div = max(
-                float(np.linalg.norm(_interp_track_pos_only(child, float(tp)) - _interp_track_pos_only(parent, float(tp))))
-                for tp in probe_ts
-            )
-        else:
-            max_div = float("inf")
-        if max_div < cfg.split_min_post_divergence_m:
+        if t_ov_end <= tb0 + 2.5:
+            continue
+
+        probe_ts = np.linspace(tb0, t_ov_end, min(10, max(4, int(t_ov_end - tb0) + 1)))
+        seps = np.array([
+            float(np.linalg.norm(_interp_track_pos_only(child, float(tp)) - _interp_track_pos_only(parent, float(tp))))
+            for tp in probe_ts
+        ], dtype=np.float64)
+        late_sep = float(np.quantile(seps, 0.75))
+        sep_growth = float(seps[-1] - seps[0])
+        if late_sep < cfg.split_min_post_divergence_m or sep_growth < cfg.split_min_divergence_growth_m:
             continue
 
         for dt_back in tau_grid:
@@ -688,8 +987,10 @@ def _detect_air_split_for_child(
             dv = float(np.linalg.norm(xb0[3:6] - xp[3:6]))
             if dv > cfg.split_max_delta_v_mps:
                 continue
-            Pc_pos = Pb0[:3, :3] + (dt_back ** 2) * Pb0[3:6, 3:6] + res_eye
-            S_pos = 0.5 * ((Pc_pos + Pp[:3, :3]) + (Pc_pos + Pp[:3, :3]).T) + 1e-4 * np.eye(3)
+
+            Pp_pos = _cap_3x3_pos_cov(Pp[:3, :3], cfg.split_max_axis_pos_std_m)
+            Pc_pos = Pb0_pos + (dt_back ** 2) * Pb0_vel + res_eye
+            S_pos = 0.5 * ((Pc_pos + Pp_pos) + (Pc_pos + Pp_pos).T) + 1e-4 * np.eye(3)
             d2 = float(diff_p @ np.linalg.solve(S_pos, diff_p))
             if d2 <= cfg.split_max_mahal_3d and d2 < best_score:
                 best_score = d2
@@ -701,7 +1002,7 @@ def _detect_air_split_for_child(
                     sep_dist_m=round(dist_m, 2),
                     mahal_d2_3d=round(d2, 3),
                     delta_v_mps=round(dv, 2),
-                    post_max_divergence_m=round(max_div if math.isfinite(max_div) else -1.0, 2),
+                    post_max_divergence_m=round(float(np.max(seps)), 2),
                 )
     return best_link
 
@@ -712,21 +1013,26 @@ def _detect_air_merge_for_child(
     t0_arr: np.ndarray,
     t1_arr: np.ndarray,
     cfg: LifecycleConfig,
+    ground: Optional[GroundSurfaceModel] = None,
 ) -> Optional[SplitMergeLink]:
     child = all_tracks[child_idx]
+    if child.duration_s < cfg.split_min_child_duration_s or child.hit_count < cfg.split_min_child_hits:
+        return None
+
     tb0 = float(t0_arr[child_idx])
     tb1 = float(t1_arr[child_idx])
     xb1 = child.states_6d[-1]
-    Pb1 = child.covs_6d[-1]
+    Pb1_pos = _cap_3x3_pos_cov(child.covs_6d[-1, :3, :3], cfg.split_max_axis_pos_std_m)
+    Pb1_vel = np.minimum(child.covs_6d[-1, 3:6, 3:6], np.eye(3) * (8.0 ** 2))
 
     cand_idxs = np.flatnonzero(
-        (t0_arr <= (tb1 - 1.0))
+        (t0_arr <= (tb1 - cfg.split_min_parent_lead_s))
         & (t1_arr >= (tb1 + cfg.split_min_parent_continue_s))
     )
     if cand_idxs.size == 0:
         return None
 
-    coarse_rad_m = cfg.split_max_dist_m + cfg.split_max_delta_v_mps * cfg.split_backproj_max_s + 75.0
+    coarse_rad_m = cfg.split_max_dist_m + cfg.split_max_delta_v_mps * cfg.split_backproj_max_s + 50.0
     best_link: Optional[SplitMergeLink] = None
     best_score = float("inf")
     tau_grid = np.linspace(0.0, cfg.split_backproj_max_s, 9)
@@ -736,21 +1042,32 @@ def _detect_air_merge_for_child(
         h_i = int(h_idx)
         if h_i == child_idx:
             continue
+        host = all_tracks[h_i]
+        if (
+            host.duration_s < cfg.split_min_parent_duration_s
+            or host.hit_count < cfg.split_min_parent_hits
+            or host.net_displacement_m < cfg.split_min_parent_disp_m
+        ):
+            continue
+
         ta0, ta1 = float(t0_arr[h_i]), float(t1_arr[h_i])
         t_ov_start = max(ta0, tb0)
-        if tb1 <= t_ov_start + 2.0:
+        if tb1 <= t_ov_start + 2.5:
             continue
-        host = all_tracks[h_i]
         p_host_now = _interp_track_pos_only(host, tb1)
         if float(np.linalg.norm(xb1[:3] - p_host_now)) > coarse_rad_m:
             continue
+        if ground is not None and ground.agl_m(p_host_now) < cfg.split_min_parent_agl_m:
+            continue
 
-        probe_ts = np.linspace(t_ov_start, tb1, min(8, max(2, int(tb1 - t_ov_start) + 1)))
-        max_div = max(
+        probe_ts = np.linspace(t_ov_start, tb1, min(10, max(4, int(tb1 - t_ov_start) + 1)))
+        seps = np.array([
             float(np.linalg.norm(_interp_track_pos_only(child, float(tp)) - _interp_track_pos_only(host, float(tp))))
             for tp in probe_ts
-        )
-        if max_div < cfg.split_min_post_divergence_m:
+        ], dtype=np.float64)
+        early_sep = float(np.quantile(seps, 0.75))
+        sep_convergence = float(seps[0] - seps[-1])
+        if early_sep < cfg.split_min_post_divergence_m or sep_convergence < cfg.split_min_divergence_growth_m:
             continue
 
         for dt_fwd in tau_grid:
@@ -766,8 +1083,10 @@ def _detect_air_merge_for_child(
             dv = float(np.linalg.norm(xb1[3:6] - xh[3:6]))
             if dv > cfg.split_max_delta_v_mps:
                 continue
-            Pc_pos = Pb1[:3, :3] + (dt_fwd ** 2) * Pb1[3:6, 3:6] + res_eye
-            S_pos = 0.5 * ((Pc_pos + Ph[:3, :3]) + (Pc_pos + Ph[:3, :3]).T) + 1e-4 * np.eye(3)
+
+            Ph_pos = _cap_3x3_pos_cov(Ph[:3, :3], cfg.split_max_axis_pos_std_m)
+            Pc_pos = Pb1_pos + (dt_fwd ** 2) * Pb1_vel + res_eye
+            S_pos = 0.5 * ((Pc_pos + Ph_pos) + (Pc_pos + Ph_pos).T) + 1e-4 * np.eye(3)
             d2 = float(diff_p @ np.linalg.solve(S_pos, diff_p))
             if d2 <= cfg.split_max_mahal_3d and d2 < best_score:
                 best_score = d2
@@ -779,7 +1098,7 @@ def _detect_air_merge_for_child(
                     sep_dist_m=round(dist_m, 2),
                     mahal_d2_3d=round(d2, 3),
                     delta_v_mps=round(dv, 2),
-                    post_max_divergence_m=round(max_div if math.isfinite(max_div) else -1.0, 2),
+                    post_max_divergence_m=round(float(np.max(seps)), 2),
                 )
     return best_link
 
@@ -787,28 +1106,33 @@ def _detect_air_merge_for_child(
 def _estimate_takeoff_event(
     tr: TrackCandidate,
     region: DetectableRegionModel,
-    frame: Optional[Any] = None,
+    frame: Optional[LocalNEUFrame] = None,
 ) -> Optional[SurfaceEndpointEvent]:
     cfg = region.cfg
+    if not tr.has_3d_alt_hit or tr.duration_s < cfg.min_surface_event_duration_s:
+        return None
+
+    agl_series = region.ground.agl_batch(tr.states_6d[:, :3])
+    agl0 = float(agl_series[0])
+    peak_agl = float(np.max(agl_series))
+    net_climb = peak_agl - agl0
+    if peak_agl < cfg.min_airborne_peak_agl_m or net_climb < cfg.min_takeoff_climb_m:
+        return None
+
     x0 = tr.states_6d[0]
     P0 = tr.covs_6d[0]
     t0 = float(tr.timestamps_s[0])
-    u_g = region.ground.ground_u_at(float(x0[0]), float(x0[1]))
-    agl0 = float(x0[2] - u_g)
     sigma_u0 = math.sqrt(max(float(P0[2, 2]), 4.0))
-
-    k_win = min(len(tr.timestamps_s) - 1, 4)
-    if k_win >= 1 and (tr.timestamps_s[k_win] - t0) > 0.2:
-        vu_est = float((tr.states_6d[k_win, 2] - x0[2]) / (tr.timestamps_s[k_win] - t0))
-        vu_eff = 0.5 * (float(x0[5]) + vu_est)
-    else:
-        vu_eff = float(x0[5])
+    sigma_bonus = min(0.5 * sigma_u0, cfg.max_surface_sigma_u_bonus_m)
+    vu_eff = _estimate_endpoint_vertical_rate(
+        tr.timestamps_s, tr.states_6d[:, 2], float(x0[5]), at_start=True
+    )
 
     method: Optional[str] = None
     dt_ext = 0.0
     pad_n, pad_e = float(x0[0]), float(x0[1])
 
-    if agl0 <= (cfg.direct_surface_agl_m + 1.5 * sigma_u0) and vu_eff >= -1.2:
+    if -15.0 <= agl0 <= (cfg.direct_surface_agl_m + sigma_bonus) and vu_eff >= cfg.min_observed_vert_rate_mps:
         method = "observed_low_agl"
         if vu_eff > 0.5 and agl0 > 0.0:
             dt_ext = min(agl0 / vu_eff, 6.0)
@@ -826,8 +1150,8 @@ def _estimate_takeoff_event(
         return None
 
     u_pad = region.ground.ground_u_at(pad_n, pad_e)
-    var_n = float(P0[0, 0]) + (dt_ext ** 2) * float(P0[3, 3]) + 0.25 * (cfg.sigma_a_horiz_mps2 ** 2) * (dt_ext ** 4)
-    var_e = float(P0[1, 1]) + (dt_ext ** 2) * float(P0[4, 4]) + 0.25 * (cfg.sigma_a_horiz_mps2 ** 2) * (dt_ext ** 4)
+    var_n = min(float(P0[0, 0]), 35.0 ** 2) + (dt_ext ** 2) * min(float(P0[3, 3]), 15.0 ** 2) + 0.25 * (cfg.sigma_a_horiz_mps2 ** 2) * (dt_ext ** 4)
+    var_e = min(float(P0[1, 1]), 35.0 ** 2) + (dt_ext ** 2) * min(float(P0[4, 4]), 15.0 ** 2) + 0.25 * (cfg.sigma_a_horiz_mps2 ** 2) * (dt_ext ** 4)
     home_d = region.ground.nearest_home_dist_m(pad_n, pad_e)
     corroborated = bool(home_d is not None and home_d <= cfg.home_corroboration_radius_m)
 
@@ -855,28 +1179,33 @@ def _estimate_takeoff_event(
 def _estimate_landing_event(
     tr: TrackCandidate,
     region: DetectableRegionModel,
-    frame: Optional[Any] = None,
+    frame: Optional[LocalNEUFrame] = None,
 ) -> Optional[SurfaceEndpointEvent]:
     cfg = region.cfg
+    if not tr.has_3d_alt_hit or tr.duration_s < cfg.min_surface_event_duration_s:
+        return None
+
+    agl_series = region.ground.agl_batch(tr.states_6d[:, :3])
+    agl1 = float(agl_series[-1])
+    peak_agl = float(np.max(agl_series))
+    net_descent = peak_agl - agl1
+    if peak_agl < cfg.min_airborne_peak_agl_m or net_descent < cfg.min_landing_descent_m:
+        return None
+
     x1 = tr.states_6d[-1]
     P1 = tr.covs_6d[-1]
     t1 = float(tr.timestamps_s[-1])
-    u_g = region.ground.ground_u_at(float(x1[0]), float(x1[1]))
-    agl1 = float(x1[2] - u_g)
     sigma_u1 = math.sqrt(max(float(P1[2, 2]), 4.0))
-
-    k_back = max(0, len(tr.timestamps_s) - 5)
-    if (len(tr.timestamps_s) - 1) > k_back and (t1 - tr.timestamps_s[k_back]) > 0.2:
-        vu_est = float((x1[2] - tr.states_6d[k_back, 2]) / (t1 - tr.timestamps_s[k_back]))
-        vu_eff = 0.5 * (float(x1[5]) + vu_est)
-    else:
-        vu_eff = float(x1[5])
+    sigma_bonus = min(0.5 * sigma_u1, cfg.max_surface_sigma_u_bonus_m)
+    vu_eff = _estimate_endpoint_vertical_rate(
+        tr.timestamps_s, tr.states_6d[:, 2], float(x1[5]), at_start=False
+    )
 
     method: Optional[str] = None
     dt_ext = 0.0
     pad_n, pad_e = float(x1[0]), float(x1[1])
 
-    if agl1 <= (cfg.direct_surface_agl_m + 1.5 * sigma_u1) and vu_eff <= 1.2:
+    if -15.0 <= agl1 <= (cfg.direct_surface_agl_m + sigma_bonus) and vu_eff <= -cfg.min_observed_vert_rate_mps:
         method = "observed_low_agl"
         if vu_eff < -0.5 and agl1 > 0.0:
             dt_ext = min(agl1 / (-vu_eff), 6.0)
@@ -894,8 +1223,8 @@ def _estimate_landing_event(
         return None
 
     u_pad = region.ground.ground_u_at(pad_n, pad_e)
-    var_n = float(P1[0, 0]) + (dt_ext ** 2) * float(P1[3, 3]) + 0.25 * (cfg.sigma_a_horiz_mps2 ** 2) * (dt_ext ** 4)
-    var_e = float(P1[1, 1]) + (dt_ext ** 2) * float(P1[4, 4]) + 0.25 * (cfg.sigma_a_horiz_mps2 ** 2) * (dt_ext ** 4)
+    var_n = min(float(P1[0, 0]), 35.0 ** 2) + (dt_ext ** 2) * min(float(P1[3, 3]), 15.0 ** 2) + 0.25 * (cfg.sigma_a_horiz_mps2 ** 2) * (dt_ext ** 4)
+    var_e = min(float(P1[1, 1]), 35.0 ** 2) + (dt_ext ** 2) * min(float(P1[4, 4]), 15.0 ** 2) + 0.25 * (cfg.sigma_a_horiz_mps2 ** 2) * (dt_ext ** 4)
     home_d = region.ground.nearest_home_dist_m(pad_n, pad_e)
     corroborated = bool(home_d is not None and home_d <= cfg.home_corroboration_radius_m)
 
@@ -985,7 +1314,7 @@ def evaluate_topological_lifecycle_and_pruning(
     tracks: Sequence[TrackCandidate],
     region: DetectableRegionModel,
     *,
-    frame: Optional[Any] = None,
+    frame: Optional[LocalNEUFrame] = None,
 ) -> Tuple[List[TrackLifecycleVerdict], List[Dict[str, Any]]]:
     cfg = region.cfg
     if not tracks:
@@ -997,14 +1326,24 @@ def evaluate_topological_lifecycle_and_pruning(
 
     for idx, tr in enumerate(tracks):
         t0, t1 = float(t0_arr[idx]), float(t1_arr[idx])
-        p0, p1 = tr.states_6d[0, :3], tr.states_6d[-1, :3]
-        cov0 = region.query_coverage(p0, t0)
-        cov1 = region.query_coverage(p1, t1)
+        p0, v0 = tr.states_6d[0, :3], tr.states_6d[0, 3:6]
+        p1, v1 = tr.states_6d[-1, :3], tr.states_6d[-1, 3:6]
+        cov0 = region.query_coverage(p0, t0, vel_neu=v0)
+        cov1 = region.query_coverage(p1, t1, vel_neu=v1)
+
+        agl_series = region.ground.agl_batch(tr.states_6d[:, :3])
+        peak_agl = float(np.max(agl_series)) if agl_series.size else 0.0
+        p90_agl = float(np.percentile(agl_series, 90)) if agl_series.size else 0.0
+        is_surface_bound = bool(
+            tr.has_3d_alt_hit
+            and p90_agl < cfg.surface_clutter_p90_agl_m
+            and peak_agl < cfg.min_airborne_peak_agl_m
+        )
 
         to_ev = _estimate_takeoff_event(tr, region, frame=frame)
         ldg_ev = _estimate_landing_event(tr, region, frame=frame)
-        split_lk = _detect_air_split_for_child(idx, tracks, t0_arr, t1_arr, cfg)
-        merge_lk = _detect_air_merge_for_child(idx, tracks, t0_arr, t1_arr, cfg)
+        split_lk = _detect_air_split_for_child(idx, tracks, t0_arr, t1_arr, cfg, ground=region.ground)
+        merge_lk = _detect_air_merge_for_child(idx, tracks, t0_arr, t1_arr, cfg, ground=region.ground)
 
         if to_ev is not None and to_ev.method == "observed_low_agl":
             birth_mode = "TAKEOFF"
@@ -1018,7 +1357,9 @@ def evaluate_topological_lifecycle_and_pruning(
             birth_mode = "TAKEOFF"
         elif cov0["near_sensor_turn_on"]:
             birth_mode = "SENSOR_TURN_ON"
-        elif cov0["near_spatial_boundary"] or not cov0["is_interior"]:
+        elif is_surface_bound:
+            birth_mode = "SURFACE_CLUTTER"
+        elif cov0["can_coverage_enter"] or (not cov0["is_interior"] and not cov0["near_spatial_boundary"]):
             birth_mode = "COVERAGE_ENTRY"
         else:
             birth_mode = "MIDAIR_INTERIOR_ANOMALY"
@@ -1035,13 +1376,15 @@ def evaluate_topological_lifecycle_and_pruning(
             death_mode = "LANDING"
         elif cov1["near_sensor_turn_off"]:
             death_mode = "SENSOR_TURN_OFF"
-        elif cov1["near_spatial_boundary"] or not cov1["is_interior"]:
+        elif is_surface_bound:
+            death_mode = "SURFACE_CLUTTER"
+        elif cov1["can_coverage_exit"] or (not cov1["is_interior"] and not cov1["near_spatial_boundary"]):
             death_mode = "COVERAGE_EXIT"
         else:
             death_mode = "MIDAIR_INTERIOR_ANOMALY"
 
-        birth_valid = birth_mode != "MIDAIR_INTERIOR_ANOMALY"
-        death_valid = death_mode != "MIDAIR_INTERIOR_ANOMALY"
+        birth_valid = birth_mode not in ("MIDAIR_INTERIOR_ANOMALY", "SURFACE_CLUTTER")
+        death_valid = death_mode not in ("MIDAIR_INTERIOR_ANOMALY", "SURFACE_CLUTTER")
 
         dur = tr.duration_s
         hits = tr.hit_count
@@ -1056,10 +1399,21 @@ def evaluate_topological_lifecycle_and_pruning(
                 reason = "pruned_coop_below_1s_2hits"
             else:
                 reason = "kept_cooperative_exempt"
+        elif is_surface_bound:
+            keep = False
+            reason = "pruned_low_agl_surface_clutter"
         elif birth_valid and death_valid:
             if dur + 1e-9 < cfg.boundary_valid_min_duration_s or hits < cfg.boundary_valid_min_hits:
                 keep = False
                 reason = "pruned_micro_fragment_below_4s_4hits"
+            elif (
+                birth_mode == "COVERAGE_ENTRY"
+                and death_mode == "COVERAGE_EXIT"
+                and dur < 15.0
+                and disp < cfg.edge_skim_min_disp_m
+            ):
+                keep = False
+                reason = "pruned_stationary_edge_clutter"
         elif birth_valid ^ death_valid:
             if dur + 1e-9 < cfg.half_open_min_duration_s or hits < cfg.half_open_min_hits:
                 keep = False
@@ -1106,15 +1460,15 @@ def evaluate_topological_lifecycle_and_pruning(
 
 
 def validate_coverage_proxy_against_gt(
-    gt_tracks: Sequence[Any],
-    det_rows: Sequence[Tuple[str, str, float, np.ndarray, np.ndarray]],
+    gt_tracks: Sequence[GroundTruthTrack],
+    det_rows: Sequence[DetectionRow],
     region: DetectableRegionModel,
     *,
     hit_time_tol_s: float = 1.25,
 ) -> Dict[str, Any]:
     phys_ts = np.sort(
         np.array(
-            [float(r[2]) for r in det_rows if any(tok in str(r[1]).upper() for tok in _PHYSICAL_SKIN_MODALITIES)],
+            [float(r[2]) for r in det_rows if _is_physical_coverage_sensor(str(r[0]), str(r[1]))],
             dtype=np.float64,
         )
     )
@@ -1130,7 +1484,7 @@ def validate_coverage_proxy_against_gt(
         if all(c in df.columns for c in ("vn_mps", "ve_mps", "vu_mps")):
             vel = df[["vn_mps", "ve_mps", "vu_mps"]].to_numpy(dtype=np.float64)
         else:
-            vel = np.gradient(pos, np.maximum(ts_s, 1e-3), axis=0)
+            vel = _estimate_smooth_velocities(ts_s, pos, half_window_s=1.5)
 
         states_6d = np.hstack([pos, vel])
         covs_6d = np.tile(np.diag([9.0, 9.0, 16.0, 2.25, 2.25, 2.25]), (len(ts_s), 1, 1))
@@ -1141,11 +1495,12 @@ def validate_coverage_proxy_against_gt(
                 states_6d=states_6d,
                 covs_6d=covs_6d,
                 hit_count=len(ts_s),
+                has_3d_alt_hit=True,
             )
         )
 
         for k in range(0, len(ts_s), 2):
-            cov = region.query_coverage(pos[k], float(ts_s[k]))
+            cov = region.query_coverage(pos[k], float(ts_s[k]), vel_neu=vel[k])
             pc = float(cov["p_cov"])
             idx = int(np.searchsorted(phys_ts, ts_s[k]))
             has_det = any(
@@ -1203,8 +1558,10 @@ def plot_lifecycle_and_coverage_overview(
         all_ne.append(tr.states_6d[:, :2])
     if all_ne:
         stacked = np.vstack([a.reshape(-1, 2) for a in all_ne])
-        e_min, e_max = float(np.clip(np.min(stacked[:, 1]) - 150.0, -6000.0, 6000.0)), float(np.clip(np.max(stacked[:, 1]) + 150.0, -6000.0, 6000.0))
-        n_min, n_max = float(np.clip(np.min(stacked[:, 0]) - 150.0, -6000.0, 6000.0)), float(np.clip(np.max(stacked[:, 0]) + 150.0, -6000.0, 6000.0))
+        e_min = float(np.clip(np.min(stacked[:, 1]) - 150.0, -6000.0, 6000.0))
+        e_max = float(np.clip(np.max(stacked[:, 1]) + 150.0, -6000.0, 6000.0))
+        n_min = float(np.clip(np.min(stacked[:, 0]) - 150.0, -6000.0, 6000.0))
+        n_max = float(np.clip(np.max(stacked[:, 0]) + 150.0, -6000.0, 6000.0))
     else:
         e_min, e_max, n_min, n_max = -2000.0, 2000.0, -2000.0, 2000.0
 
@@ -1278,7 +1635,7 @@ def plot_lifecycle_and_coverage_overview(
             ld_ne.append([float(ld.pos_neu_m[1]), float(ld.pos_neu_m[0])])
             ld_ta.append([float(ld.timestamp_s), 0.0])
             ld_ext_segs.append(np.array([[float(tr.timestamps_s[-1]), float(agl_tr[-1])], [ld.timestamp_s, 0.0]]))
-        if v.split_link is not None:
+        if v.keep_track and v.split_link is not None:
             sp_ne.append([float(e_tr[0]), float(n_tr[0])])
             sp_ta.append([float(tr.timestamps_s[0]), float(agl_tr[0])])
         if not v.keep_track:
@@ -1321,11 +1678,10 @@ def plot_lifecycle_and_coverage_overview(
         ax_map.scatter(arr[:, 0], arr[:, 1], marker="*", s=135, color="#8e44ad", edgecolors="#111", zorder=8, label="In-air split point")
         ax_alt.scatter(arr_t[:, 0], arr_t[:, 1], marker="*", s=130, color="#8e44ad", edgecolors="#111", zorder=8, label="In-air split point")
 
-    # Annotate only top-K priority tracks so text layout stays readable and instant
     ranked_tracks = sorted(
         tracks,
         key=lambda t: (
-            v_by_uid[t.track_uuid].split_link is not None,
+            v_by_uid[t.track_uuid].keep_track and v_by_uid[t.track_uuid].split_link is not None,
             v_by_uid[t.track_uuid].keep_track,
             t.duration_s,
         ),
@@ -1398,7 +1754,12 @@ def plot_lifecycle_and_coverage_overview(
     ax_map.grid(alpha=0.28)
     ax_map.legend(fontsize=7.5, loc="lower right")
 
+    all_agls = [agl_by_uid[u] for u in agl_by_uid if agl_by_uid[u].size > 0]
+    y_max_agl = max(180.0, min(1150.0, float(np.max(np.concatenate(all_agls))) * 1.12)) if all_agls else 220.0
+    y_min_agl = min(-12.0, max(-120.0, float(np.min(np.concatenate(all_agls))) - 10.0)) if all_agls else -12.0
+
     ax_alt.set_xlim(region.ep_start_s - 15.0, region.ep_end_s + 15.0)
+    ax_alt.set_ylim(y_min_agl, y_max_agl)
     ax_alt.axhline(0.0, color="#5d4037", lw=1.6, label="Ground surface (0 m AGL)")
     ax_alt.axhspan(0.0, region.cfg.direct_surface_agl_m, color="#a5d6a7", alpha=0.22, label=f"Direct surface (<={region.cfg.direct_surface_agl_m:.0f}m)")
     used_turn_lbls: Set[str] = set()
@@ -1459,21 +1820,28 @@ def verdicts_to_dataframe(verdicts: Sequence[TrackLifecycleVerdict]) -> pd.DataF
     return pd.DataFrame(rows)
 
 
-def _project_meas_3d_for_coverage(m: Any) -> Optional[np.ndarray]:
+def _project_meas_3d_with_alt_flag(m: CanonicalMeasurement) -> Optional[Tuple[np.ndarray, bool]]:
     mt = str(getattr(m.meas_type, "value", m.meas_type)).lower()
     z = np.asarray(m.z, dtype=np.float64).ravel()
     if mt in ("pos_3d", "pos_3d_vel_3d", "pos_3d_vel_2d") and z.size >= 3 and np.all(np.isfinite(z[:3])):
-        return z[:3].copy()
+        return z[:3].copy(), True
     if mt == "spherical_3d" and z.size >= 3 and np.all(np.isfinite(z[:3])) and np.all(np.isfinite(m.sensor_neu[:3])):
         r, az, el = float(z[0]), float(z[1]), float(z[2])
         if 2.0 <= r <= 25_000.0:
             rh = r * math.cos(el)
-            return np.array([m.sensor_neu[0] + rh * math.cos(az), m.sensor_neu[1] + rh * math.sin(az), m.sensor_neu[2] + r * math.sin(el)])
+            p = np.array([m.sensor_neu[0] + rh * math.cos(az), m.sensor_neu[1] + rh * math.sin(az), m.sensor_neu[2] + r * math.sin(el)])
+            return p, True
     if mt == "polar_2d" and z.size >= 2 and np.all(np.isfinite(z[:2])) and np.all(np.isfinite(m.sensor_neu[:3])):
         r, az = float(z[0]), float(z[1])
         if 2.0 <= r <= 25_000.0:
-            return np.array([m.sensor_neu[0] + r * math.cos(az), m.sensor_neu[1] + r * math.sin(az), m.sensor_neu[2] + 50.0])
+            p = np.array([m.sensor_neu[0] + r * math.cos(az), m.sensor_neu[1] + r * math.sin(az), m.sensor_neu[2] + 50.0])
+            return p, False
     return None
+
+
+def _project_meas_3d_for_coverage(m: CanonicalMeasurement) -> Optional[np.ndarray]:
+    res = _project_meas_3d_with_alt_flag(m)
+    return res[0] if res is not None else None
 
 
 def _auto_find_model_params(explicit_path: Optional[str]) -> Optional[Path]:
@@ -1482,10 +1850,10 @@ def _auto_find_model_params(explicit_path: Optional[str]) -> Optional[Path]:
         return p if p.is_file() else None
     search_roots = [Path.cwd(), _ROOT, _ROOT.parent]
     rel_candidates = [
-        "trained_model_params.json",
         "output_both/trained_model_params.json",
-        "output_pre/trained_model_params.json",
         "output/trained_model_params.json",
+        "trained_model_params.json",
+        "output_pre/trained_model_params.json",
     ]
     for base in search_roots:
         for rel in rel_candidates:
@@ -1495,17 +1863,134 @@ def _auto_find_model_params(explicit_path: Optional[str]) -> Optional[Path]:
     return None
 
 
-def _load_cal_map_for_scenario(raw_artifact_json: Optional[Mapping[str, Any]], scenario_id: int) -> Dict[str, Any]:
+def _auto_find_candidates_dir(explicit_dir: Optional[str]) -> Optional[Path]:
+    if explicit_dir is None:
+        return None
+    val = explicit_dir.strip()
+    if not val or val.lower() in ("none", "fresh", "off", "false"):
+        return None
+    if val.lower() != "auto":
+        p = Path(val)
+        return p if p.is_dir() else None
+    for base in (Path.cwd(), _ROOT, _ROOT.parent):
+        for rel in ("output_both", "output", "output_pre"):
+            cand = base / rel
+            if cand.is_dir() and any(cand.glob("scenario_*_iteration_*.candidates.csv")):
+                return cand
+    return None
+
+
+def _coerce_cal_entry_dict(raw_map: Any) -> Dict[str, SensorCalibrationParams]:
+    """Type-safe coercion handling raw JSON dicts and both `stage1.models` / `stage1.calibrate` dataclasses."""
+    if not raw_map or not isinstance(raw_map, Mapping):
+        return {}
+    out: Dict[str, SensorCalibrationParams] = {}
+    for k, v in raw_map.items():
+        if isinstance(v, SensorCalibrationParams):
+            out[str(k)] = v
+        elif dataclasses.is_dataclass(v) and not isinstance(v, type):
+            out[str(k)] = SensorCalibrationParams.from_dict(dataclasses.asdict(v))
+        elif isinstance(v, Mapping):
+            out[str(k)] = SensorCalibrationParams.from_dict(dict(v))
+    return out
+
+
+def _load_cal_map_for_scenario(
+    raw_artifact_json: Optional[Mapping[str, Any]],
+    scenario_id: int,
+) -> Dict[str, SensorCalibrationParams]:
     if not raw_artifact_json:
         return {}
-    g_cal = raw_artifact_json.get("global_cal_params") or raw_artifact_json.get("cal_params") or {}
-    ps_cal = raw_artifact_json.get("per_scenario_cal_params") or {}
+    g_raw = raw_artifact_json.get("global_cal_params") or raw_artifact_json.get("cal_params") or {}
+    ps_raw = raw_artifact_json.get("per_scenario_cal_params") or {}
+    g_cal = _coerce_cal_entry_dict(g_raw)
+    ps_cal: Dict[str, Dict[str, SensorCalibrationParams]] = {}
+    if isinstance(ps_raw, Mapping):
+        for sk, sv in ps_raw.items():
+            ps_cal[str(sk)] = _coerce_cal_entry_dict(sv)
     return resolve_episode_cal_params(g_cal, ps_cal, scenario_id=scenario_id)
+
+
+def _enrich_candidates_from_stage2_detections(
+    cands: List[TrackCandidate],
+    meas: Sequence[CanonicalMeasurement],
+    t0_ns: int,
+    *,
+    v_ref_mps: float = 12.0,
+    match_rad_4d_m: float = 42.0,
+) -> None:
+    """
+    Recover localized `sensor_keys`, `has_3d_alt_hit`, non-frozen `hit_count`, and `mean_clutter_prior`
+    on CSV-loaded TrackCandidates via a vectorized 4D space-time `cKDTree` over Stage 2 detections.
+    """
+    if not cands or not meas:
+        return
+
+    det_pts_4d: List[List[float]] = []
+    det_skeys: List[str] = []
+    det_is_3d: List[bool] = []
+    det_non_frozen: List[bool] = []
+    det_cp: List[float] = []
+
+    for m in meas:
+        if m.is_quarantined:
+            continue
+        mt = str(getattr(m.meas_type, "value", m.meas_type)).lower()
+        if mt in ("bearing_1d", "metadata_only"):
+            continue
+        p_res = _project_meas_3d_with_alt_flag(m)
+        pos_3d: Optional[np.ndarray] = None
+        is_3d = False
+        if p_res is not None:
+            pos_3d, is_3d = p_res
+        elif mt == "pos_2d" and m.z.size >= 2 and np.all(np.isfinite(m.z[:2])):
+            pos_3d = np.array([float(m.z[0]), float(m.z[1]), 85.0], dtype=np.float64)
+            is_3d = False
+        if pos_3d is None:
+            continue
+
+        t_s = (int(m.timestamp_ns) - t0_ns) * 1e-9
+        det_pts_4d.append([float(pos_3d[0]), float(pos_3d[1]), float(pos_3d[2]), v_ref_mps * t_s])
+        t_u = (m.team or "").strip().upper()
+        c_u = (m.canonical_sensor_id or m.sensor_id or "").strip().upper()
+        det_skeys.append(f"{t_u}:{c_u}" if t_u else c_u)
+        det_is_3d.append(is_3d)
+        det_non_frozen.append("is_frozen_hold" not in (m.preprocess_flags or ()))
+        det_cp.append(float(getattr(m, "clutter_prior", 0.25)))
+
+    if len(det_pts_4d) < 4:
+        return
+
+    tree = cKDTree(np.asarray(det_pts_4d, dtype=np.float64))
+    for tr in cands:
+        step = max(1, len(tr.timestamps_s) // 80)
+        q_pts = np.column_stack([
+            tr.states_6d[::step, 0],
+            tr.states_6d[::step, 1],
+            tr.states_6d[::step, 2],
+            v_ref_mps * tr.timestamps_s[::step],
+        ])
+        nbr_lists = tree.query_ball_point(q_pts, r=match_rad_4d_m)
+        matched_ids: Set[int] = set()
+        for lst in nbr_lists:
+            matched_ids.update(int(i) for i in lst)
+        if not matched_ids:
+            tr.has_3d_alt_hit = False
+            continue
+
+        skeys = {det_skeys[i] for i in matched_ids if det_skeys[i]}
+        if skeys:
+            tr.sensor_keys |= skeys
+        tr.has_3d_alt_hit = any(det_is_3d[i] for i in matched_ids)
+        nf_cnt = sum(1 for i in matched_ids if det_non_frozen[i])
+        if nf_cnt > 0:
+            tr.hit_count = max(nf_cnt, min(tr.hit_count, nf_cnt))
+        tr.mean_clutter_prior = float(np.mean([det_cp[i] for i in matched_ids]))
 
 
 def _load_candidates_from_csv(
     csv_path: Path,
-    frame: Any,
+    frame: LocalNEUFrame,
     t0_ns: int,
     friendly_serials: Set[str],
     min_uas_conf: float,
@@ -1528,8 +2013,12 @@ def _load_candidates_from_csv(
         g = grp.sort_values("_ts_ns").drop_duplicates(subset=["_ts_ns"], keep="last")
         if len(g) < 2:
             continue
-        uas_c = float(g["uas_confidence"].iloc[-1]) if "uas_confidence" in g.columns else float(g["classification_confidence"].iloc[-1])
-        if uas_c < min_uas_conf:
+        uas_c = (
+            float(g["uas_confidence"].max())
+            if "uas_confidence" in g.columns
+            else float(g["classification_confidence"].max())
+        )
+        if uas_c + 1e-9 < min_uas_conf:
             continue
 
         ts_s = (g["_ts_ns"].to_numpy(dtype=np.int64) - t0_ns) * 1e-9
@@ -1542,25 +2031,20 @@ def _load_candidates_from_csv(
         if all(c in g.columns for c in ("vn_mps", "ve_mps", "vu_mps")):
             vel = g[["vn_mps", "ve_mps", "vu_mps"]].to_numpy(dtype=np.float64)
         else:
-            vel = np.zeros_like(pos)
-            dt = np.diff(ts_s)
-            valid_dt = np.maximum(dt, 1e-2)[:, None]
-            seg_v = np.diff(pos, axis=0) / valid_dt
-            vel[0] = seg_v[0]
-            vel[-1] = seg_v[-1]
-            if len(pos) > 2:
-                vel[1:-1] = 0.5 * (seg_v[:-1] + seg_v[1:])
+            vel = _estimate_smooth_velocities(ts_s, pos, half_window_s=1.5)
 
         covs_6d = np.tile(np.diag([25.0, 25.0, 36.0, 4.0, 4.0, 4.0]), (len(ts_s), 1, 1))
         if all(c in g.columns for c in ("C_nn", "C_ee", "C_uu")):
-            covs_6d[:, 0, 0] = np.maximum(g["C_nn"].to_numpy(dtype=np.float64), 1.0)
-            covs_6d[:, 1, 1] = np.maximum(g["C_ee"].to_numpy(dtype=np.float64), 1.0)
-            covs_6d[:, 2, 2] = np.maximum(g["C_uu"].to_numpy(dtype=np.float64), 1.0)
+            covs_6d[:, 0, 0] = np.clip(g["C_nn"].to_numpy(dtype=np.float64), 1.0, 65.0 ** 2)
+            covs_6d[:, 1, 1] = np.clip(g["C_ee"].to_numpy(dtype=np.float64), 1.0, 65.0 ** 2)
+            covs_6d[:, 2, 2] = np.clip(g["C_uu"].to_numpy(dtype=np.float64), 1.0, 65.0 ** 2)
 
-        sn = str(g["serial_number"].iloc[-1]) if "serial_number" in g.columns else "Unknown"
+        sn_raw = str(g["serial_number"].iloc[-1]) if "serial_number" in g.columns else "Unknown"
+        sn_clean = _clean_serial(sn_raw)
         cls_name = str(g["classification"].iloc[-1]) if "classification" in g.columns else "Unknown"
         id_name = str(g["identity"].iloc[-1]) if "identity" in g.columns else "Unknown"
-        is_coop = (sn.strip().upper() in friendly_serials) or (id_name.strip() == "Friendly" and sn.strip().lower() not in ("", "unknown", "not applicable", "nan"))
+        has_friendly_sn = bool(sn_clean and sn_clean in friendly_serials)
+        is_coop = has_friendly_sn or bool(sn_clean and id_name.strip() == "Friendly")
 
         cands.append(
             TrackCandidate(
@@ -1570,13 +2054,28 @@ def _load_candidates_from_csv(
                 covs_6d=covs_6d,
                 hit_count=len(ts_s),
                 is_cooperative=is_coop,
-                has_friendly_serial=(sn.strip().upper() in friendly_serials),
+                has_friendly_serial=has_friendly_sn,
                 uas_confidence=uas_c,
                 classification=cls_name,
-                serial_number=sn,
+                serial_number=sn_raw,
+                has_3d_alt_hit=True,
             )
         )
     return cands
+
+
+def _extract_episode_friendly_serials(
+    ep: IngestedEpisode,
+    shared_zf: Optional[zipfile.ZipFile],
+) -> Set[str]:
+    priors: Optional[FriendlyUASPriors] = getattr(ep, "friendly_uas_priors", None) or getattr(ep, "friend_priors", None)
+    if (priors is None or getattr(priors, "is_empty", False)) and getattr(ep, "descriptor", None) is not None:
+        try:
+            priors = load_friend_drone_priors(ep.descriptor, _open_zf=shared_zf)
+        except Exception:
+            pass
+    raw_sns = getattr(priors, "serial_numbers", ()) or ()
+    return {s for raw in raw_sns if (s := _clean_serial(raw))}
 
 
 def _run_on_campaign_dataset(
@@ -1585,9 +2084,9 @@ def _run_on_campaign_dataset(
     cfg: LifecycleConfig,
     *,
     model_params_path: Optional[str] = None,
-    candidates_dir: Optional[str] = None,
+    candidates_dir: Optional[str] = "auto",
     episodes_filter: Optional[Set[str]] = None,
-    min_uas_conf: float = 0.0,
+    min_uas_conf: float = -1.0,
     skip_calibration: bool = False,
 ) -> None:
     if not _PIPELINE_OK:
@@ -1608,11 +2107,24 @@ def _run_on_campaign_dataset(
 
     resolved_mp = _auto_find_model_params(model_params_path)
     raw_art_json: Optional[Dict[str, Any]] = None
+    learned_tau = 0.95
     if resolved_mp is not None:
-        print(f"[Cal] Loaded existing calibration parameters from {resolved_mp} (0.0s, skipped re-training!)", flush=True)
         raw_art_json = json.loads(resolved_mp.read_text(encoding="utf-8"))
+        if isinstance(raw_art_json, dict) and raw_art_json.get("optimal_conf_threshold") is not None:
+            learned_tau = float(raw_art_json["optimal_conf_threshold"])
+        print(
+            f"[Cal] Loaded calibration parameters from {resolved_mp} "
+            f"(learned optimal_conf_threshold={learned_tau:.2f})",
+            flush=True,
+        )
 
-    cand_root = Path(candidates_dir) if candidates_dir else None
+    eff_min_conf = learned_tau if min_uas_conf < 0.0 else float(min_uas_conf)
+    cand_root = _auto_find_candidates_dir(candidates_dir)
+    if cand_root is not None:
+        print(f"[Source] Using pre-exported tracks from {cand_root} (min_uas_conf={eff_min_conf:.2f})", flush=True)
+    else:
+        print(f"[Source] Running Stage 3 + Stage 3.5 postprocess_tracks in-process (min_uas_conf={eff_min_conf:.2f})", flush=True)
+
     summary_rows: List[Dict[str, Any]] = []
 
     with ExitStack() as stack:
@@ -1622,19 +2134,26 @@ def _run_on_campaign_dataset(
             else None
         )
 
-        # Lightweight NLLS-only calibration fallback (NO Stage 3 / Stage 3.5 threshold-sweep pass!)
-        learned_per_scen: Dict[int, Dict[str, Any]] = {}
-        learned_global: Dict[str, Any] = {}
+        learned_per_scen: Dict[int, Dict[str, SensorCalibrationParams]] = {}
+        learned_global: Dict[str, SensorCalibrationParams] = {}
         if raw_art_json is None and (not skip_calibration) and labeled and cand_root is None:
             t_cal0 = time.perf_counter()
             split = split_labeled_episodes(labeled, val_ratio=0.25 if len(labeled) >= 4 else 0.0)
-            print(f"[Cal] No trained_model_params.json found; fitting fast NLLS sensor calibration on {[d.episode_id for d in split.train_descriptors]} ...", flush=True)
-            per_ep_cals = []
-            by_scen_cals: Dict[int, List[Dict[str, Any]]] = {}
+            print(
+                f"[Cal] No trained_model_params.json found; fitting fast NLLS sensor calibration on "
+                f"{[d.episode_id for d in split.train_descriptors]} ...",
+                flush=True,
+            )
+            per_ep_cals: List[Dict[str, SensorCalibrationParams]] = []
+            by_scen_cals: Dict[int, List[Dict[str, SensorCalibrationParams]]] = {}
             for td in split.train_descriptors:
-                ep_tr = ingest_episode(td, mode="train", _open_zf=shared_zf) if shared_zf is not None else ingest_episode(td, mode="train")
+                ep_tr = (
+                    ingest_episode(td, mode=cast(IngestionMode, "train"), _open_zf=shared_zf)
+                    if shared_zf is not None
+                    else ingest_episode(td, mode=cast(IngestionMode, "train"))
+                )
                 san_tr, _ = sanitize_and_harmonize(ep_tr.measurements, ep_tr.frame, cfg=pre_cfg)
-                c_dict = calibrate_sensors_against_gt(san_tr, ep_tr.non_empty_gt_tracks, ep_tr.frame)
+                _, c_dict = calibrate_sensors_against_gt(san_tr, ep_tr.non_empty_gt_tracks)
                 per_ep_cals.append(c_dict)
                 by_scen_cals.setdefault(td.scenario_id, []).append(c_dict)
             learned_global = pool_calibration_dicts(per_ep_cals)
@@ -1645,12 +2164,12 @@ def _run_on_campaign_dataset(
             t_ep0 = time.perf_counter()
             print(f"\n[{ep_idx}/{len(target_descs)}] Auditing {desc.episode_id} ...", flush=True)
 
+            ep_mode = cast(IngestionMode, "train" if desc.has_ground_truth else "test")
             ep = (
-                ingest_episode(desc, mode="train" if desc.has_ground_truth else "test", _open_zf=shared_zf)
+                ingest_episode(desc, mode=ep_mode, _open_zf=shared_zf)
                 if shared_zf is not None
-                else ingest_episode(desc, mode="train" if desc.has_ground_truth else "test")
+                else ingest_episode(desc, mode=ep_mode)
             )
-            t_ing = time.perf_counter()
 
             if raw_art_json is not None:
                 cal = _load_cal_map_for_scenario(raw_art_json, ep.scenario_id)
@@ -1663,11 +2182,7 @@ def _run_on_campaign_dataset(
             if cal:
                 apply_calibration_to_measurements(meas, cal, only_significant=True, fill_missing_R=True)
             meas, rep = score_and_mask_clutter(meas, cfg=pre_cfg, report=rep)
-            friendly_serials = {
-                normalize_friendly_serial(sn).strip().upper()
-                for sn in (getattr(getattr(ep, "friend_priors", None), "serial_numbers", ()) or ())
-                if normalize_friendly_serial(sn).strip()
-            }
+            friendly_serials = _extract_episode_friendly_serials(ep, shared_zf)
             meas, _ = prune_low_utility_outliers(
                 meas,
                 frame=ep.frame,
@@ -1691,19 +2206,23 @@ def _run_on_campaign_dataset(
             t0_ns = min(m.timestamp_ns for m in meas)
             t_end_s = (max(m.timestamp_ns for m in meas) - t0_ns) * 1e-9
 
-            det_rows: List[Tuple[str, str, float, np.ndarray, np.ndarray]] = []
+            det_rows: List[DetectionRow] = []
             home_pts: List[np.ndarray] = []
             for m in meas:
                 if m.is_quarantined:
                     continue
-                p3 = _project_meas_3d_for_coverage(m)
-                if p3 is None:
+                p_res = _project_meas_3d_with_alt_flag(m)
+                if p_res is None:
                     continue
+                p3, has_3d = p_res
                 if "home_ground_station" in (m.preprocess_flags or ()):
                     home_pts.append(p3)
                     continue
+                p_c = float(getattr(m, "clutter_prior", 0.25))
+                if p_c >= 0.70:
+                    continue
                 skey = f"{(m.team or '').strip().upper()}_{(m.canonical_sensor_id or m.sensor_id or '').strip().upper()}"
-                det_rows.append((skey, str(m.modality or ""), (m.timestamp_ns - t0_ns) * 1e-9, m.sensor_neu, p3))
+                det_rows.append((skey, str(m.modality or ""), (m.timestamp_ns - t0_ns) * 1e-9, m.sensor_neu, p3, has_3d))
 
             region = fit_detectable_region_from_detections(
                 det_rows,
@@ -1720,7 +2239,6 @@ def _run_on_campaign_dataset(
                 flush=True,
             )
 
-            # Fast path: load pre-computed tracks from --candidates-dir if available
             cand_csv: Optional[Path] = None
             if cand_root is not None:
                 for pat in (
@@ -1736,11 +2254,15 @@ def _run_on_campaign_dataset(
 
             cands: List[TrackCandidate] = []
             if cand_csv is not None:
-                cands = _load_candidates_from_csv(cand_csv, ep.frame, t0_ns, friendly_serials, min_uas_conf)
+                cands = _load_candidates_from_csv(cand_csv, ep.frame, t0_ns, friendly_serials, eff_min_conf)
+                _enrich_candidates_from_stage2_detections(cands, meas, t0_ns)
                 t_trk = time.perf_counter()
-                print(f"  Loaded {len(cands)} tracks from {cand_csv.name} ({t_trk - t_cov:.2f}s)", flush=True)
+                print(
+                    f"  Loaded & 4D-enriched {len(cands)} tracks (>= {eff_min_conf:.2f}) from {cand_csv.name} ({t_trk - t_cov:.2f}s)",
+                    flush=True,
+                )
             else:
-                trk = MultiTargetTracker(cfg=trk_cfg, cal_params=cal, friendly_priors=ep.friend_priors)
+                trk = MultiTargetTracker(cfg=trk_cfg, cal_params=cal, friendly_priors=ep.friendly_uas_priors)
                 scans = group_measurements_into_scans(meas, scan_window_ns=trk_cfg.scan_window_ns)
                 n_scans = len(scans)
                 step_log = max(1, n_scans // 5)
@@ -1752,12 +2274,16 @@ def _run_on_campaign_dataset(
                             f"| active_tracks={len(trk.tracks)} | elapsed={time.perf_counter() - t_cov:.1f}s",
                             flush=True,
                         )
-                raw_frags = trk.finish()
-                for f in raw_frags:
+                raw_frags: List[TrackFragment] = trk.finish()
+                post_cfg = PostprocessConfig(friendly_serials=frozenset(friendly_serials))
+                consolidated_frags, _ = postprocess_tracks(
+                    raw_frags, cfg=post_cfg, imm_params=trk_cfg.imm, time_interpolation=False
+                )
+                for f in consolidated_frags:
                     if not bool(getattr(f, "confirmed", True)):
                         continue
                     u_conf = float(getattr(f, "uas_confidence", 0.85))
-                    if u_conf < min_uas_conf:
+                    if u_conf + 1e-9 < eff_min_conf:
                         continue
                     ts_f = (np.asarray(f.timestamps_ns, dtype=np.int64) - t0_ns) * 1e-9
                     if ts_f.size < 2:
@@ -1766,9 +2292,17 @@ def _run_on_campaign_dataset(
                     cv_f = np.asarray(f.covs_7d, dtype=np.float64)[:, :6, :6]
                     attrs = getattr(f, "attrs", None)
                     sn = str(getattr(attrs, "serial_number", "Unknown")) if attrs is not None else "Unknown"
-                    n_hits = sum(
-                        1 for m in (getattr(f, "measurements", []) or [])
-                        if "is_frozen_hold" not in getattr(m, "preprocess_flags", ())
+                    sn_clean = _clean_serial(sn)
+                    f_meas = getattr(f, "measurements", []) or []
+                    n_hits = sum(1 for m in f_meas if "is_frozen_hold" not in (m.preprocess_flags or ()))
+                    has_3d_hit = bool(
+                        getattr(f, "has_3d_alt_hit", False)
+                        or any(
+                            str(getattr(m.meas_type, "value", m.meas_type)).lower()
+                            in ("pos_3d", "pos_3d_vel_3d", "pos_3d_vel_2d", "spherical_3d")
+                            for m in f_meas
+                        )
+                        or not f_meas
                     )
                     cands.append(
                         TrackCandidate(
@@ -1776,13 +2310,14 @@ def _run_on_campaign_dataset(
                             timestamps_s=ts_f,
                             states_6d=st_f,
                             covs_6d=cv_f,
-                            hit_count=max(n_hits, len(ts_f)),
+                            hit_count=max(n_hits, int(getattr(f, "effective_hits", len(ts_f)))),
                             is_cooperative=bool(getattr(f, "is_cooperative", False)),
-                            has_friendly_serial=(sn.strip().upper() in friendly_serials),
+                            has_friendly_serial=bool(sn_clean and sn_clean in friendly_serials),
                             uas_confidence=u_conf,
-                            sensor_keys=set(getattr(f, "sensor_keys", ()) or ()),
+                            sensor_keys={str(k) for k in (getattr(f, "sensor_keys", ()) or ()) if str(k)},
                             classification=str(getattr(attrs, "classification", "Unknown")) if attrs is not None else "Unknown",
                             serial_number=sn,
+                            has_3d_alt_hit=has_3d_hit,
                         )
                     )
                 t_trk = time.perf_counter()
@@ -1802,7 +2337,7 @@ def _run_on_campaign_dataset(
                 verdicts,
                 sites,
                 out_dir / f"{ep.episode_id}.lifecycle_overview.png",
-                f"{ep.display_name} — Detectable Proxy, Splits, Take-Off/Landing & Topological Pruning",
+                f"{ep.display_name} — Detectable Proxy, Splits, Take-Off/Landing & Topological Pruning (conf>={eff_min_conf:.2f})",
             )
             t_plt = time.perf_counter()
 
@@ -1810,24 +2345,29 @@ def _run_on_campaign_dataset(
             n_to = sum(1 for v in verdicts if v.keep_track and v.takeoff_event is not None)
             n_ld = sum(1 for v in verdicts if v.keep_track and v.landing_event is not None)
             n_sp = sum(1 for v in verdicts if v.keep_track and v.split_link is not None)
+            n_surf_pruned = sum(1 for v in verdicts if v.prune_reason == "pruned_low_agl_surface_clutter")
             print(
                 f"  Lifecycle ({t_eval - t_trk:.2f}s) + Plot ({t_plt - t_eval:.2f}s): "
-                f"in={len(verdicts)} -> kept={n_kept}, pruned={len(verdicts) - n_kept} | "
+                f"in={len(verdicts)} -> kept={n_kept}, pruned={len(verdicts) - n_kept} (surface_clutter={n_surf_pruned}) | "
                 f"TO={n_to}, LDG={n_ld}, splits={n_sp}, pads={len(sites)} | "
-                f"GT_midair_false_anom={gt_val.get('gt_tracks_with_both_ends_midair_anomaly', 0)}/{gt_val.get('gt_tracks_evaluated', 0)}",
+                f"GT_kept={gt_val.get('gt_tracks_kept_by_topological_rule', 0)}/{gt_val.get('gt_tracks_evaluated', 0)}, "
+                f"GT_midair_false_anom={gt_val.get('gt_tracks_with_both_ends_midair_anomaly', 0)}",
                 flush=True,
             )
             summary_rows.append({
                 "episode_id": ep.episode_id,
+                "min_uas_conf": round(eff_min_conf, 2),
                 "physical_sensors_modeled": len(region.envelopes),
                 "confirmed_tracks_in": len(verdicts),
                 "tracks_kept": n_kept,
                 "tracks_pruned": len(verdicts) - n_kept,
+                "surface_clutter_pruned": n_surf_pruned,
                 "takeoffs_reported": n_to,
                 "landings_reported": n_ld,
                 "air_splits_detected": n_sp,
                 "clustered_pads": len(sites),
                 "gt_tracks": gt_val.get("gt_tracks_evaluated", 0),
+                "gt_tracks_kept": gt_val.get("gt_tracks_kept_by_topological_rule", 0),
                 "gt_midair_false_anomalies": gt_val.get("gt_tracks_with_both_ends_midair_anomaly", 0),
                 "wall_time_s": round(t_plt - t_ep0, 2),
             })
@@ -1846,19 +2386,30 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--input", default="Testing datasets", help="Campaign folder or .zip archive")
     parser.add_argument("--out-dir", default="lifecycle_audit", help="Output directory for CSV/JSON/PNG reports")
     parser.add_argument("--model-params", default=None, help="Optional path to trained_model_params.json (auto-detected if omitted)")
-    parser.add_argument("--candidates-dir", default="output_pre", help="Optional run_pipeline output dir with <episode>.candidates.csv to skip Stage 3 tracking")
+    parser.add_argument(
+        "--candidates-dir",
+        default="auto",
+        help="Pipeline output dir with <episode>.candidates.csv ('auto' prefers output_both -> output -> output_pre; pass 'none' or --fresh-stage3 to run Stage 3+3.5 live)",
+    )
+    parser.add_argument("--fresh-stage3", action="store_true", default=False, help="Force live Stage 3 + Stage 3.5 tracking instead of reading .candidates.csv")
     parser.add_argument("--episodes", default=None, help="Optional comma-separated episode IDs (e.g. scenario_3_iteration_1,scenario_3_iteration_2)")
-    parser.add_argument("--min-uas-conf", type=float, default=0.0, help="Minimum uas_confidence filter on tracks (e.g. 0.85)")
+    parser.add_argument(
+        "--min-uas-conf",
+        type=float,
+        default=-1.0,
+        help="Minimum uas_confidence filter on tracks (default -1 = auto-use learned optimal_conf_threshold from trained_model_params.json; pass 0.0 for all tracks)",
+    )
     parser.add_argument("--skip-calibration", action="store_true", default=False, help="Skip sensor calibration when no trained_model_params.json exists")
     args = parser.parse_args(argv)
 
     ep_filter = {e.strip() for e in args.episodes.split(",") if e.strip()} if args.episodes else None
+    eff_cand_dir = None if args.fresh_stage3 else args.candidates_dir
     _run_on_campaign_dataset(
         args.input,
         Path(args.out_dir),
         LifecycleConfig(),
         model_params_path=args.model_params,
-        candidates_dir=args.candidates_dir,
+        candidates_dir=eff_cand_dir,
         episodes_filter=ep_filter,
         min_uas_conf=float(args.min_uas_conf),
         skip_calibration=bool(args.skip_calibration),
