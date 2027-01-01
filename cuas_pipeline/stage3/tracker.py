@@ -1096,6 +1096,13 @@ class MultiTargetTracker:
 
         dp = tr_pos - meas.sensor_neu
         r_h = float(np.hypot(dp[0], dp[1]))
+        if mt == MeasurementType.BEARING_1D:
+            mod_u = meas.modality.upper()
+            if "ACOUSTIC" in mod_u and r_h > 1_800.0:
+                return False
+            if ("CAMERA" in mod_u or "EO" in mod_u) and "RADAR" not in mod_u and r_h > 3_500.0:
+                return False
+
         if r_h > 25.0:
             az_pred = float(np.arctan2(dp[1], dp[0]))
             az_idx = 0 if mt == MeasurementType.BEARING_1D else 1
@@ -1103,6 +1110,25 @@ class MultiTargetTracker:
             az_tol = 5.0 * float(np.sqrt(R_ij[az_idx, az_idx])) + float(np.arctan2(margin_m, r_h)) + 0.15
             if az_diff > az_tol:
                 return False
+
+            # Enforce preserved camera elevation on downgraded SPHERICAL_3D -> BEARING_1D rays (NJQL, FGIX)
+            if mt == MeasurementType.BEARING_1D and tr_pos_std < 65.0 and isinstance(meas.metadata, dict):
+                el_raw = meas.metadata.get("elevation_rad")
+                if el_raw is not None:
+                    try:
+                        el_obs = float(el_raw)
+                    except (TypeError, ValueError):
+                        el_obs = float("nan")
+                    if np.isfinite(el_obs):
+                        el_pred = float(np.arctan2(dp[2], r_h))
+                        el_tol = (
+                            4.0 * float(np.sqrt(R_ij[0, 0]))
+                            + float(np.arctan2(margin_m, r_h))
+                            + float(np.deg2rad(6.0))
+                        )
+                        if abs(el_obs - el_pred) > el_tol:
+                            return False
+
         if mt in (MeasurementType.SPHERICAL_3D, MeasurementType.POLAR_2D):
             r_pred = r_h if (mt == MeasurementType.POLAR_2D and use_2d) else float(np.linalg.norm(dp))
             r_tol = margin_m + 5.0 * float(np.sqrt(R_ij[0, 0]))
@@ -1271,6 +1297,59 @@ class MultiTargetTracker:
                     )
 
                 if float(beta_0[loc_i]) < 0.70 and pairs:
+                    is_brg_on_pos_track = (mtype == MeasurementType.BEARING_1D) and tr.has_range_or_pos_hit
+                    min_attr_b = 0.35 if is_brg_on_pos_track else 0.15
+
+                    for loc_j, mj in enumerate(comp_m):
+                        b = float(betas[loc_i, loc_j])
+                        if b > min_attr_b:
+                            m_hit = valid_meas[mj]
+                            tr.attrs.update(m_hit, assoc_weight=b)
+                            if mtype == MeasurementType.BEARING_1D and not _is_frozen_hold(m_hit):
+                                b_skey = f"{m_hit.team.strip().upper()}:{_canonical_id(m_hit)}"
+                                tr.bearing_sensor_hits[b_skey] = tr.bearing_sensor_hits.get(b_skey, 0) + 1
+                            if m_hit.raw_object_id and (not is_brg_on_pos_track or b > 0.60):
+                                tr.sensor_object_links.add(
+                                    (
+                                        m_hit.team.strip().upper(),
+                                        _canonical_id(m_hit),
+                                        m_hit.raw_object_id,
+                                    )
+                                )
+                                tr.fragment_raw_object_ids.add(m_hit.raw_object_id.strip())
+
+                    allow_lifecycle_refresh = True
+                    allow_confirm_hit = True
+                    if is_brg_on_pos_track:
+                        last_pos_ts = tr.created_ts_ns
+                        n_pos_meas = 0
+                        for m_prev in reversed(tr.measurements):
+                            if m_prev.meas_type != MeasurementType.BEARING_1D:
+                                if n_pos_meas == 0:
+                                    last_pos_ts = max(last_pos_ts, int(m_prev.timestamp_ns))
+                                if not _is_frozen_hold(m_prev):
+                                    n_pos_meas += 1
+                                    if n_pos_meas >= 2:
+                                        break
+                        # 1-hit radar spikes cannot accumulate confirmation hits from 1D bearing rays alone
+                        if not tr.confirmed and n_pos_meas < 2:
+                            allow_confirm_hit = False
+                        # Once 3D/range updates have stopped for > max_coast_s, single-baseline 1D rays
+                        # must not keep resetting last_update_ts_ns or emitting zombie 3D samples
+                        pos_age_s = (scan_ts_ns - last_pos_ts) * 1e-9
+                        if pos_age_s > self.cfg.max_coast_s:
+                            multi_ray_active = (
+                                sum(1 for c in tr.bearing_sensor_hits.values() if c >= 2) >= 2
+                                and float(
+                                    tr.imm.combined_state()[1][0, 0] + tr.imm.combined_state()[1][1, 1]
+                                ) <= (40.0 ** 2)
+                            )
+                            if not multi_ray_active:
+                                allow_lifecycle_refresh = False
+
+                    if not allow_lifecycle_refresh:
+                        continue
+
                     updated_internal_ids.add(tr.internal_id)
                     best_mj, best_b = max(pairs, key=lambda item: item[1])
                     best_m = valid_meas[best_mj]
@@ -1280,33 +1359,18 @@ class MultiTargetTracker:
                     eff_hit_ts = max(tr.last_update_ts_ns, scan_ts_ns)
                     dt_hit_s = max((eff_hit_ts - prev_hit_ts) * 1e-9, 0.05)
                     tr.last_update_ts_ns = eff_hit_ts
-                    if not is_repeat_frozen:
+                    if not is_repeat_frozen and allow_confirm_hit:
                         tr.hit_timestamps_ns.append(tr.last_update_ts_ns)
                     if mtype != MeasurementType.BEARING_1D:
                         tr.has_range_or_pos_hit = True
                     if mtype in _3D_ALT_MEAS_TYPES:
                         tr.has_3d_alt_hit = True
 
-                    if best_b > 0.10:
-                        self._record_track_measurement(tr, best_m)
-
-                    for loc_j, mj in enumerate(comp_m):
-                        b = float(betas[loc_i, loc_j])
-                        if b > 0.15:
-                            m_hit = valid_meas[mj]
-                            tr.attrs.update(m_hit, assoc_weight=b)
-                            if mtype == MeasurementType.BEARING_1D and not _is_frozen_hold(m_hit):
-                                b_skey = f"{m_hit.team.strip().upper()}:{_canonical_id(m_hit)}"
-                                tr.bearing_sensor_hits[b_skey] = tr.bearing_sensor_hits.get(b_skey, 0) + 1
-                            if m_hit.raw_object_id:
-                                tr.sensor_object_links.add(
-                                    (
-                                        m_hit.team.strip().upper(),
-                                        _canonical_id(m_hit),
-                                        m_hit.raw_object_id,
-                                    )
-                                )
-                                tr.fragment_raw_object_ids.add(m_hit.raw_object_id.strip())
+                    if best_b > (0.35 if is_brg_on_pos_track else 0.10):
+                        if not is_brg_on_pos_track:
+                            self._record_track_measurement(tr, best_m)
+                        elif best_skey in tr.attrs.sensor_keys:
+                            self._record_track_measurement(tr, best_m)
 
                     self._record_posterior_sample(tr, scan_ts_ns)
 
@@ -1566,16 +1630,18 @@ class MultiTargetTracker:
             dh = float(np.hypot(pos_init[0] - ex_x[0], pos_init[1] - ex_x[1]))
             du = abs(float(pos_init[2] - ex_x[2]))
             if dh <= self.cfg.duplicate_birth_horiz_m and (has_2d_only or du <= self.cfg.duplicate_birth_vert_m):
-                existing_tr.attrs.update(meas, assoc_weight=0.50)
-                existing_tr.fragment_sensor_keys.add(f"{meas.team.strip().upper()}:{_canonical_id(meas)}")
-                if _is_utm_measurement(meas):
-                    existing_tr.is_cooperative = True
-                if meas.raw_object_id:
-                    existing_tr.sensor_object_links.add(
-                        (meas.team.strip().upper(), _canonical_id(meas), meas.raw_object_id)
-                    )
-                    if meas.raw_object_id.strip():
-                        existing_tr.fragment_raw_object_ids.add(meas.raw_object_id.strip())
+                # Suppress duplicate shadow birth; only fold attributes if `meas` is a nearby
+                # authenticated primary Cyber/UTM anchor (never from JPDA-rejected radar/bearing hits).
+                if (
+                    not is_bearing_birth
+                    and not meas.is_quarantined
+                    and _is_primary_cyber_or_utm(meas)
+                    and dh <= 25.0
+                ):
+                    existing_tr.attrs.update(meas, assoc_weight=0.50)
+                    existing_tr.fragment_sensor_keys.add(f"{meas.team.strip().upper()}:{_canonical_id(meas)}")
+                    if _is_utm_measurement(meas):
+                        existing_tr.is_cooperative = True
                 return None
 
         x0 = np.concatenate([pos_init, vel_init, [0.0]])
@@ -1759,7 +1825,7 @@ class MultiTargetTracker:
         """
         Collect confirmed tracks and eligible low-clutter pre-confirmation TrackFragments
         (both active and retired/coasted) with trace-bounded 7x7 IMM posterior histories,
-        constituent calibrated measurements, object/sensor provenance, cooperative flag,
+        constituent calibrated measurements, corroborated sensor provenance, cooperative flag,
         hit count, TrackAttributesSnapshot, and deep-copied AttributeFusionState.
         """
         from .postprocess import TrackFragment
@@ -1824,15 +1890,23 @@ class MultiTargetTracker:
             is_coop = bool(
                 tr.is_cooperative
                 or getattr(tr.attrs, "has_utm_obs", False)
-                or any(_is_utm_measurement(m) for m in meas_sorted)
+                or any((not m.is_quarantined) and _is_utm_measurement(m) for m in meas_sorted)
             )
 
             # Exclude 1-hit radar noise, bearing-only ghosts, and Stage-3-rejected high-clutter tentative tracks
             if not tr.confirmed and not is_coop:
                 mean_cp = float(getattr(tr.attrs, "mean_clutter_prior", 0.30))
                 n_recent_hits = len(tr.hit_timestamps_ns)
+                n_pos_hits = sum(
+                    1
+                    for m in meas_sorted
+                    if (not m.is_quarantined)
+                    and m.meas_type not in (MeasurementType.BEARING_1D, MeasurementType.METADATA_ONLY)
+                    and not _is_frozen_hold(m)
+                )
                 if (
                     not tr.has_range_or_pos_hit
+                    or n_pos_hits < 2
                     or mean_cp >= 0.45
                     or n_recent_hits < 2
                     or n_recent_hits >= self.cfg.confirm_hits
@@ -1861,20 +1935,30 @@ class MultiTargetTracker:
             if not ts_list:
                 continue
 
-            sensor_keys = set(tr.fragment_sensor_keys)
-            for s_k in getattr(tr.attrs, "_sensor_hits", {}).keys():
-                if s_k:
-                    sensor_keys.add(str(s_k))
-            for m in meas_sorted:
-                sensor_keys.add(f"{m.team.strip().upper()}:{_canonical_id(m)}")
+            # Assemble clean non-quarantined sensor_keys (excluding LJJX & unsustained 1D ray crossings)
+            corrob_attr_keys = {str(s_k) for s_k in getattr(attr_copy, "sensor_keys", set()) if s_k}
+            loc_meas_keys = {
+                f"{m.team.strip().upper()}:{_canonical_id(m)}"
+                for m in meas_sorted
+                if (not m.is_quarantined)
+                and m.meas_type not in (MeasurementType.BEARING_1D, MeasurementType.METADATA_ONLY)
+            }
+            sensor_keys = set(loc_meas_keys) | corrob_attr_keys
+            if not sensor_keys:
+                sensor_keys = {
+                    f"{m.team.strip().upper()}:{_canonical_id(m)}"
+                    for m in meas_sorted
+                    if not m.is_quarantined
+                }
 
             raw_object_ids = set(tr.fragment_raw_object_ids)
             for _, _, oid in tr.sensor_object_links:
                 if oid and oid.strip():
                     raw_object_ids.add(oid.strip())
             for m in meas_sorted:
-                if m.raw_object_id and m.raw_object_id.strip():
-                    raw_object_ids.add(m.raw_object_id.strip())
+                if (not m.is_quarantined) and m.raw_object_id and m.raw_object_id.strip():
+                    if (not tr.has_range_or_pos_hit) or m.meas_type != MeasurementType.BEARING_1D:
+                        raw_object_ids.add(m.raw_object_id.strip())
 
             hit_cnt = int(
                 tr.non_frozen_hits

@@ -827,12 +827,18 @@ class AttributeFusionState:
         self.has_freq_evidence = False
 
         self._sensor_hits: Dict[str, int] = defaultdict(int)
+        self._loc_sensor_hits: Dict[str, int] = defaultdict(int)
+        self._bearing_sensor_hits: Dict[str, int] = defaultdict(int)
+        self._bearing_sensor_weight: Dict[str, float] = defaultdict(float)
+        self._quarantined_hits: Dict[str, int] = defaultdict(int)
+        self._quarantined_last_ts_ns: Dict[str, int] = {}
         self._sensor_last_ts_ns: Dict[str, int] = {}
         self.distinct_modalities: Set[str] = set()
         self.total_updates: int = 0
         self.first_ts_ns: Optional[int] = None
         self.last_ts_ns: Optional[int] = None
         self._clutter_prior_sum: float = 0.0
+        self.has_specific_uas_evidence: bool = False
 
         # v3.2 sensor-quirk provenance flags for STAT hover-clutter demotion guard
         self.has_untrusted_velocity_obs: bool = False
@@ -866,8 +872,42 @@ class AttributeFusionState:
         for k, v in other.freq_votes.items():
             self.freq_votes[k] += v
 
+        other_loc = getattr(other, "_loc_sensor_hits", {})
+        other_brg = getattr(other, "_bearing_sensor_hits", {})
+        other_brg_w = getattr(other, "_bearing_sensor_weight", {})
+        other_quar = getattr(other, "_quarantined_hits", {})
+        other_quar_ts = getattr(other, "_quarantined_last_ts_ns", {})
+
+        for s_key, hits in other_loc.items():
+            self._loc_sensor_hits[s_key] += int(hits)
+        for s_key, hits in other_brg.items():
+            self._bearing_sensor_hits[s_key] += int(hits)
+        for s_key, w_val in other_brg_w.items():
+            self._bearing_sensor_weight[s_key] += float(w_val)
+        for s_key, hits in other_quar.items():
+            self._quarantined_hits[s_key] += int(hits)
+        for s_key, ts_ns in other_quar_ts.items():
+            prev_q_ts = self._quarantined_last_ts_ns.get(s_key)
+            if prev_q_ts is None or ts_ns > prev_q_ts:
+                self._quarantined_last_ts_ns[s_key] = ts_ns
+
+        # Fallback if `other` only populated `_sensor_hits` directly
         for s_key, hits in other._sensor_hits.items():
-            self._sensor_hits[s_key] += int(hits)
+            if s_key not in other_loc and s_key not in other_brg:
+                self._loc_sensor_hits[s_key] += int(hits)
+
+        rebuilt_hits: Dict[str, int] = defaultdict(int)
+        for s_k, cnt in self._loc_sensor_hits.items():
+            if cnt > 0:
+                rebuilt_hits[s_k] += int(cnt)
+        has_loc = len(rebuilt_hits) > 0
+        for s_k, cnt in self._bearing_sensor_hits.items():
+            if cnt <= 0:
+                continue
+            if (not has_loc) or (cnt >= 4 and float(self._bearing_sensor_weight.get(s_k, 0.0)) >= 2.20):
+                rebuilt_hits[s_k] += int(cnt)
+        self._sensor_hits = rebuilt_hits
+
         for s_key, ts_ns in other._sensor_last_ts_ns.items():
             prev_ts = self._sensor_last_ts_ns.get(s_key)
             if prev_ts is None or ts_ns > prev_ts:
@@ -892,6 +932,9 @@ class AttributeFusionState:
         self.has_protocol_evidence = self.has_protocol_evidence or other.has_protocol_evidence
         self.has_serial_evidence = self.has_serial_evidence or other.has_serial_evidence
         self.has_freq_evidence = self.has_freq_evidence or other.has_freq_evidence
+        self.has_specific_uas_evidence = self.has_specific_uas_evidence or bool(
+            getattr(other, "has_specific_uas_evidence", False)
+        )
 
         self.has_untrusted_velocity_obs = self.has_untrusted_velocity_obs or other.has_untrusted_velocity_obs
         self.last_update_was_frozen_hold = self.last_update_was_frozen_hold and other.last_update_was_frozen_hold
@@ -959,44 +1002,127 @@ class AttributeFusionState:
         sid_upper = (meas.canonical_sensor_id or meas.sensor_id or "").strip().upper()
         mod_upper = meas.modality.strip().upper()
         s_key = f"{meas.team.strip().upper()}:{sid_upper or mod_upper}"
-
-        if self.first_ts_ns is None or meas.timestamp_ns < self.first_ts_ns:
-            self.first_ts_ns = meas.timestamp_ns
-        if self.last_ts_ns is None or meas.timestamp_ns > self.last_ts_ns:
-            self.last_ts_ns = meas.timestamp_ns
-        self.distinct_modalities.add(mod_upper.split("--")[0].strip() or "RADAR")
-
-        # v3.2 frozen-hold guard: skip repeating categorical SAPIENT log-likelihood, vote,
-        # and hit-count accumulation on held repeat frames (e.g. Bravo_UXYJ frozen bursts)
-        # once this sensor has already updated the track.
-        if is_frozen and (self._sensor_hits.get(s_key, 0) > 0 or bool(
-            isinstance(meas.metadata, dict) and meas.metadata.get("skip_attribute_repeat_update")
-            and self.total_updates > 0
-        )):
-            self._sensor_last_ts_ns[s_key] = max(
-                self._sensor_last_ts_ns.get(s_key, meas.timestamp_ns),
-                meas.timestamp_ns,
-            )
-            return
-
-        prev_hits = self._sensor_hits[s_key]
-        prev_ts = self._sensor_last_ts_ns.get(s_key)
-        if prev_ts is not None and meas.timestamp_ns >= prev_ts:
-            dt_same_s = (meas.timestamp_ns - prev_ts) * 1e-9
-        else:
-            dt_same_s = 2.0
-        self._sensor_hits[s_key] = prev_hits + 1
-        self._sensor_last_ts_ns[s_key] = meas.timestamp_ns
-        self.total_updates += 1
+        is_quarantined = bool(getattr(meas, "is_quarantined", False))
+        mt_val = str(getattr(meas.meas_type, "value", meas.meas_type)).strip().lower()
+        is_bearing_1d = mt_val == "bearing_1d"
+        is_metadata_only = mt_val == "metadata_only"
 
         p_c = float(np.clip(getattr(meas, "clutter_prior", 0.30), 0.01, 0.99))
-        self._clutter_prior_sum += p_c
+
+        if is_quarantined:
+            # Quarantined fusion nodes (e.g. LJJX) contribute soft taxonomy/ID votes only;
+            # never count them as independent physical sensors or persistence updates.
+            if is_frozen and self._quarantined_hits.get(s_key, 0) > 0:
+                self._quarantined_last_ts_ns[s_key] = max(
+                    self._quarantined_last_ts_ns.get(s_key, meas.timestamp_ns),
+                    meas.timestamp_ns,
+                )
+                return
+            prev_hits = self._quarantined_hits[s_key]
+            prev_ts = self._quarantined_last_ts_ns.get(s_key)
+            dt_same_s = (
+                (meas.timestamp_ns - prev_ts) * 1e-9
+                if (prev_ts is not None and meas.timestamp_ns >= prev_ts)
+                else 2.0
+            )
+            self._quarantined_hits[s_key] = prev_hits + 1
+            self._quarantined_last_ts_ns[s_key] = meas.timestamp_ns
+            source_weight_mult = 0.45
+        elif is_bearing_1d:
+            prev_hits = self._bearing_sensor_hits[s_key]
+            if is_frozen and prev_hits > 0:
+                self._sensor_last_ts_ns[s_key] = max(
+                    self._sensor_last_ts_ns.get(s_key, meas.timestamp_ns),
+                    meas.timestamp_ns,
+                )
+                return
+            prev_ts = self._sensor_last_ts_ns.get(s_key)
+            dt_same_s = (
+                (meas.timestamp_ns - prev_ts) * 1e-9
+                if (prev_ts is not None and meas.timestamp_ns >= prev_ts)
+                else 2.0
+            )
+            self._bearing_sensor_hits[s_key] = prev_hits + 1
+            self._bearing_sensor_weight[s_key] += float(assoc_weight)
+            self._sensor_last_ts_ns[s_key] = meas.timestamp_ns
+            self.distinct_modalities.add(mod_upper.split("--")[0].strip() or "RADAR")
+
+            if len(self._loc_sensor_hits) == 0:
+                if self.first_ts_ns is None or meas.timestamp_ns < self.first_ts_ns:
+                    self.first_ts_ns = meas.timestamp_ns
+                if self.last_ts_ns is None or meas.timestamp_ns > self.last_ts_ns:
+                    self.last_ts_ns = meas.timestamp_ns
+                self.total_updates += 1
+                self._clutter_prior_sum += p_c
+                self._sensor_hits[s_key] = self._bearing_sensor_hits[s_key]
+                source_weight_mult = 1.0
+            else:
+                is_sustained_brg = (
+                    self._bearing_sensor_hits[s_key] >= 4
+                    and float(self._bearing_sensor_weight[s_key]) >= 2.20
+                )
+                if is_sustained_brg:
+                    self.total_updates += 1
+                    self._clutter_prior_sum += p_c
+                    self._sensor_hits[s_key] = (
+                        self._loc_sensor_hits.get(s_key, 0) + self._bearing_sensor_hits[s_key]
+                    )
+                    source_weight_mult = 0.85
+                else:
+                    source_weight_mult = 0.45
+        else:
+            if self.first_ts_ns is None or meas.timestamp_ns < self.first_ts_ns:
+                self.first_ts_ns = meas.timestamp_ns
+            if self.last_ts_ns is None or meas.timestamp_ns > self.last_ts_ns:
+                self.last_ts_ns = meas.timestamp_ns
+            self.distinct_modalities.add(mod_upper.split("--")[0].strip() or "RADAR")
+
+            prev_loc_hits = self._loc_sensor_hits.get(s_key, 0)
+            if is_frozen and (
+                prev_loc_hits > 0
+                or bool(
+                    isinstance(meas.metadata, dict)
+                    and meas.metadata.get("skip_attribute_repeat_update")
+                    and self.total_updates > 0
+                )
+            ):
+                self._sensor_last_ts_ns[s_key] = max(
+                    self._sensor_last_ts_ns.get(s_key, meas.timestamp_ns),
+                    meas.timestamp_ns,
+                )
+                return
+
+            prev_hits = prev_loc_hits
+            prev_ts = self._sensor_last_ts_ns.get(s_key)
+            dt_same_s = (
+                (meas.timestamp_ns - prev_ts) * 1e-9
+                if (prev_ts is not None and meas.timestamp_ns >= prev_ts)
+                else 2.0
+            )
+            if not is_metadata_only:
+                self._loc_sensor_hits[s_key] = prev_hits + 1
+            self._sensor_last_ts_ns[s_key] = meas.timestamp_ns
+            self.total_updates += 1
+            self._clutter_prior_sum += p_c
+            source_weight_mult = 1.0
+
+            rebuilt_hits: Dict[str, int] = defaultdict(int)
+            for s_k, cnt in self._loc_sensor_hits.items():
+                if cnt > 0:
+                    rebuilt_hits[s_k] += int(cnt)
+            has_loc = len(rebuilt_hits) > 0
+            for s_k, cnt in self._bearing_sensor_hits.items():
+                if cnt <= 0:
+                    continue
+                if (not has_loc) or (cnt >= 4 and float(self._bearing_sensor_weight.get(s_k, 0.0)) >= 2.20):
+                    rebuilt_hits[s_k] += int(cnt)
+            self._sensor_hits = rebuilt_hits
 
         time_scale = min(1.0, max(dt_same_s, 0.20) / 0.80) if prev_hits >= 1 else 1.0
         rate_discount = time_scale / float(np.sqrt(1.0 + 0.30 * prev_hits))
 
         w_mod = _modality_weight(meas.modality, sid_upper)
-        eff_w = float(assoc_weight) * w_mod
+        eff_w = float(assoc_weight) * w_mod * source_weight_mult
         eff_cls_w = eff_w * rate_discount
 
         c_norm = _normalize_confidence(meas.detection_confidence)
@@ -1049,15 +1175,27 @@ class AttributeFusionState:
                     parts.append(s_val)
         blob = " | ".join(p for p in parts if p)
 
-        is_utm = (sid_upper in {"VKYY", "QTVS"}) or (mod_upper.split("--")[0].strip() == "UTM")
+        is_utm = (not is_quarantined) and (
+            (sid_upper in {"VKYY", "QTVS"}) or (mod_upper.split("--")[0].strip() == "UTM")
+        )
         if is_utm:
             self.has_utm_obs = True
+            self.has_specific_uas_evidence = True
+        if not is_quarantined and (not is_bearing_1d or self._bearing_sensor_hits.get(s_key, 0) >= 3):
+            if any(
+                lbl in {"uav fixed wing", "fixed_wing", "uav rotary wing", "uav transmitter", "em transmitter", "uav"}
+                for lbl, _ in non_unk
+            ):
+                self.has_specific_uas_evidence = True
+
         is_rf_or_cyber = (
             any(k in mod_upper for k in ("RF", "CYBER", "UTM"))
             or sid_upper in {"CEQX", "STUG", "VKYY", "QTVS", "ILYS", "MMJJ", "ORFH", "SMFS", "IKJX", "OEPS", "GTYT"}
             or ("signal" in meas.metadata and str(meas.metadata["signal"]).strip() != "")
         )
-        if is_rf_or_cyber:
+        if is_rf_or_cyber and (not is_quarantined) and (
+            not is_bearing_1d or self._bearing_sensor_hits.get(s_key, 0) >= 2
+        ):
             self.has_rf_or_cyber_obs = True
 
         # 3. Table C.4 metadata extraction (with OOV platform & ground-transmitter protection)
@@ -1087,12 +1225,12 @@ class AttributeFusionState:
         if not track_is_transmitter and (not non_unk or only_generic_air):
             if matched_canon_model is not None or oov_rotary:
                 self.has_classifying_obs = True
-                self.class_log_probs += 0.45 * rate_discount * float(assoc_weight) * np.log(
+                self.class_log_probs += 0.45 * rate_discount * float(assoc_weight) * source_weight_mult * np.log(
                     np.array([0.06, 0.86, 0.05, 0.03])
                 )
             elif oov_fixed:
                 self.has_classifying_obs = True
-                self.class_log_probs += 0.45 * rate_discount * float(assoc_weight) * np.log(
+                self.class_log_probs += 0.45 * rate_discount * float(assoc_weight) * source_weight_mult * np.log(
                     np.array([0.86, 0.06, 0.05, 0.03])
                 )
             self.class_log_probs -= float(np.max(self.class_log_probs))
@@ -1174,6 +1312,15 @@ class AttributeFusionState:
         if band is not None:
             self.freq_votes[band] += eff_w
 
+        if not is_quarantined and (
+            matched_canon_model is not None
+            or oov_fixed
+            or oov_rotary
+            or matched_protocol is not None
+            or bool(observed_serials)
+        ):
+            self.has_specific_uas_evidence = True
+
         # 4. NATO 1241 Identity cues (UTM, explicit affiliation tags, FriendDroneList priors, and non-UTM Hostile)
         explicit_friendly = bool(FRIENDLY_ID_RE.search(blob))
         explicit_hostile = bool(HOSTILE_ID_RE.search(blob))
@@ -1192,7 +1339,7 @@ class AttributeFusionState:
             self._apply_friendly_priors_update(
                 blob=blob,
                 eff_w=eff_w,
-                assoc_weight=float(assoc_weight),
+                assoc_weight=float(assoc_weight) * source_weight_mult,
                 observed_serials=observed_serials,
                 matched_canon_model=matched_canon_model,
                 matched_protocol=matched_protocol,
@@ -1209,7 +1356,9 @@ class AttributeFusionState:
                 )
             ):
                 self.has_identity_obs = True
-                self.id_log_probs += 0.65 * rate_discount * float(assoc_weight) * np.log(np.array([0.84, 0.16]))
+                self.id_log_probs += 0.65 * rate_discount * float(assoc_weight) * source_weight_mult * np.log(
+                    np.array([0.84, 0.16])
+                )
 
         track_span_s = (
             ((self.last_ts_ns - self.first_ts_ns) * 1e-9)
@@ -1346,33 +1495,95 @@ class AttributeFusionState:
     def snapshot(self, class_conf_threshold: float = 0.40, id_conf_threshold: float = 0.65) -> TrackAttributesSnapshot:
         """
         Produce standardized dropdown values and multi-sensor-corroborated s_UAS confidence:
-          - Multi-sensor (>=2 sensors) or cooperative UTM tracks scale up to 0.99.
-          - Single-sensor uncorroborated tracks cap at <= 0.86 so single-sensor ghosts
-            cannot saturate the 0.90-0.95 confidence bins.
+          - Full 2D/3D multi-sensor (>=2 range/pos sensors with classifying/RF cues), cooperative UTM,
+            dual-bearing baselines, or RF-ID-verified tracks scale up to 0.99.
+          - Partial corroboration (1 radar + 1 unverified BEARING_1D cone or unlabelled 2-radar track)
+            caps at <= 0.89 so 1D ray crossings cannot flood the 0.95 threshold bin.
+          - Single-sensor tracks cap at <= 0.86 with explicit UAS/RF evidence, or <= 0.72 when unlabelled.
         """
         probs = self.posterior_probs()
         raw_clutter_p = float(probs[3])
-        bayesian_s_uas = float(np.clip(1.0 - raw_clutter_p, 0.0, 1.0))
 
         if self.total_updates > 0:
-            n_sensors = len(self._sensor_hits)
+            n_loc = len(self._loc_sensor_hits)
+            n_strong_brg = sum(
+                1
+                for k, cnt in self._bearing_sensor_hits.items()
+                if k not in self._loc_sensor_hits
+                and cnt >= 4
+                and float(self._bearing_sensor_weight.get(k, 0.0)) >= 2.20
+            )
+            n_triang_brg = sum(1 for cnt in self._bearing_sensor_hits.values() if cnt >= 2)
+            if n_loc == 0 and len(self._bearing_sensor_hits) == 0 and len(self._sensor_hits) > 0:
+                n_loc = len(self._sensor_hits)
+
+            has_auth_rf_id = bool(
+                self.has_utm_obs
+                or self.has_serial_evidence
+                or bool(self.serial_votes)
+                or bool(self.protocol_votes)
+                or bool(self.model_votes)
+            )
+            has_uas_ev = bool(
+                self.has_specific_uas_evidence
+                or self.has_rf_or_cyber_obs
+                or has_auth_rf_id
+            )
+
+            # Prevent apply_kinematic_hint alone from collapsing P(Clutter) -> 0 on unlabelled radar tracks
+            eff_raw_clutter_p = (
+                raw_clutter_p
+                if has_uas_ev
+                else max(raw_clutter_p, min(0.20, 0.65 * self.mean_clutter_prior))
+            )
+            bayesian_s_uas = float(np.clip(1.0 - eff_raw_clutter_p, 0.0, 1.0))
+
             span_s = (
                 max((self.last_ts_ns - self.first_ts_ns) * 1e-9, 0.0)
                 if (self.first_ts_ns is not None and self.last_ts_ns is not None)
                 else 0.0
             )
             persistence = 1.0 - float(np.exp(-(self.total_updates / 8.0) - (span_s / 6.0)))
-            if n_sensors >= 2 or self.has_utm_obs:
-                corrob_bonus = min(0.14 * (n_sensors - 1) + (0.15 if self.has_utm_obs else 0.0), 0.28)
+
+            full_multi_corrob = bool(
+                self.has_utm_obs
+                or (n_loc >= 2 and (self.has_classifying_obs or has_uas_ev))
+                or (n_loc >= 1 and n_strong_brg >= 2)
+                or (n_loc >= 1 and n_strong_brg >= 1 and has_auth_rf_id)
+                or (n_loc == 0 and n_triang_brg >= 2 and has_uas_ev)
+            )
+            partial_corrob = bool(
+                not full_multi_corrob
+                and (
+                    n_loc >= 2
+                    or (n_loc == 1 and n_strong_brg >= 1)
+                    or (n_loc == 0 and n_triang_brg >= 2)
+                )
+            )
+
+            if full_multi_corrob:
+                n_eff_sens = max(
+                    n_loc + n_strong_brg,
+                    n_triang_brg if n_loc == 0 else n_loc,
+                    1 if self.has_utm_obs else 2,
+                )
+                corrob_bonus = min(0.14 * max(n_eff_sens - 1, 0) + (0.15 if self.has_utm_obs else 0.0), 0.28)
                 quality_factor = float(np.clip(0.38 + 0.62 * persistence + corrob_bonus, 0.20, 1.0))
                 cap_s_uas = 0.99
-            else:
+            elif partial_corrob:
+                quality_factor = float(np.clip(0.32 + 0.57 * persistence, 0.18, 0.89))
+                cap_s_uas = 0.89
+            elif has_uas_ev:
                 quality_factor = float(np.clip(0.28 + 0.58 * persistence, 0.15, 0.86))
                 cap_s_uas = 0.86
+            else:
+                quality_factor = float(np.clip(0.22 + 0.50 * persistence, 0.12, 0.72))
+                cap_s_uas = 0.72
+
             eff_s_uas = float(np.clip(bayesian_s_uas * quality_factor, 0.01, cap_s_uas))
             clutter_p = float(np.clip(1.0 - eff_s_uas, 0.01, 0.99))
         else:
-            eff_s_uas = bayesian_s_uas
+            eff_s_uas = float(np.clip(1.0 - raw_clutter_p, 0.0, 1.0))
             clutter_p = raw_clutter_p
 
         s_uas = round(eff_s_uas, 4)
