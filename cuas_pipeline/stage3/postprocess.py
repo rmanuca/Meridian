@@ -818,60 +818,59 @@ def _merge_fragment_attributes(
     sensor_keys: Set[str],
     is_coop: bool,
 ) -> Tuple[TrackAttributesSnapshot, Optional[AttributeFusionState], float]:
-    """Merge AttributeFusionState (via merge_from when present) or confidence/hit-weighted snapshots."""
+    """Merge AttributeFusionState (preserving provenance-tiered uas_confidence) or weighted snapshots."""
+    norm_skeys = {
+        str(sk).strip().upper().replace("_", ":")
+        for sk in sensor_keys
+        if str(sk).strip() and "POST:FRAG" not in str(sk).strip().upper().replace("_", ":")
+    }
     merged_af: Optional[AttributeFusionState] = None
     if all(f.attr_state is not None for f in chain) and hasattr(chain[0].attr_state, "merge_from"):
         merged_af = copy.deepcopy(chain[0].attr_state)
         for f in chain[1:]:
             merged_af.merge_from(f.attr_state)  # type: ignore[union-attr]
         snap = merged_af.snapshot()  # type: ignore[union-attr]
-        s_bayes = 1.0 - float(getattr(snap, "clutter_prob", 0.10))
-    else:
-        weights = np.array([max(1, f.effective_hits) * max(0.15, f.uas_confidence) for f in chain], dtype=np.float64)
-        best_idx = int(np.argmax(weights))
-        base = chain[best_idx].attrs
+        return snap, merged_af, float(snap.uas_confidence)
 
-        def _pick_field(attr_name: str, default_val: str = "Unknown") -> str:
-            best_v = getattr(base, attr_name, default_val)
-            best_w = -1.0
-            for w, f in zip(weights, chain):
-                v = str(getattr(f.attrs, attr_name, default_val) or "").strip()
-                if v.lower() not in _UNSET_TOKENS and float(w) > best_w:
-                    best_v = v
-                    best_w = float(w)
-            return str(best_v)
+    weights = np.array([max(1, f.effective_hits) * max(0.15, f.uas_confidence) for f in chain], dtype=np.float64)
+    best_idx = int(np.argmax(weights))
+    base = chain[best_idx].attrs
 
-        cls_scores: Dict[str, float] = {}
+    def _pick_field(attr_name: str, default_val: str = "Unknown") -> str:
+        best_v = getattr(base, attr_name, default_val)
+        best_w = -1.0
         for w, f in zip(weights, chain):
-            c_name = str(f.attrs.classification or "Unknown")
-            cls_scores[c_name] = cls_scores.get(c_name, 0.0) + float(w) * max(0.2, float(f.attrs.classification_confidence))
-        non_unk_cls = {k: v for k, v in cls_scores.items() if k not in ("Unknown", "Not Applicable")}
-        win_cls = max(non_unk_cls, key=non_unk_cls.get) if non_unk_cls else _pick_field("classification")
-        win_cls_conf = float(np.clip(
-            max(float(f.attrs.classification_confidence) for f in chain),
-            0.0,
-            0.99,
-        ))
-        avg_clutter = float(np.clip(
-            np.average([float(getattr(f.attrs, "clutter_prob", 1.0 - f.uas_confidence)) for f in chain], weights=weights),
-            0.01,
-            0.99,
-        ))
-        snap = TrackAttributesSnapshot(
-            win_cls,
-            round(win_cls_conf, 4),
-            _pick_field("identity"),
-            _pick_field("uav_model"),
-            _pick_field("protocol"),
-            _pick_field("serial_number"),
-            _pick_field("signal_frequency_band"),
-            round(avg_clutter, 4),
-        )
-        s_bayes = max(1.0 - avg_clutter, max(f.uas_confidence for f in chain))
+            v = str(getattr(f.attrs, attr_name, default_val) or "").strip()
+            if v.lower() not in _UNSET_TOKENS and float(w) > best_w:
+                best_v = v
+                best_w = float(w)
+        return str(best_v)
 
-    # Persistence & multi-sensor corroboration confidence modulation (Math Spec §2.3)
+    cls_scores: Dict[str, float] = {}
+    for w, f in zip(weights, chain):
+        c_name = str(f.attrs.classification or "Unknown")
+        cls_scores[c_name] = cls_scores.get(c_name, 0.0) + float(w) * max(0.2, float(f.attrs.classification_confidence))
+    non_unk_cls = {k: v for k, v in cls_scores.items() if k not in ("Unknown", "Not Applicable")}
+    win_cls = max(non_unk_cls, key=non_unk_cls.get) if non_unk_cls else _pick_field("classification")
+    win_cls_conf = float(np.clip(max(float(f.attrs.classification_confidence) for f in chain), 0.0, 0.99))
+    avg_clutter = float(np.clip(
+        np.average([float(getattr(f.attrs, "clutter_prob", 1.0 - f.uas_confidence)) for f in chain], weights=weights),
+        0.01,
+        0.99,
+    ))
+    snap = TrackAttributesSnapshot(
+        win_cls,
+        round(win_cls_conf, 4),
+        _pick_field("identity"),
+        _pick_field("uav_model"),
+        _pick_field("protocol"),
+        _pick_field("serial_number"),
+        _pick_field("signal_frequency_band"),
+        round(avg_clutter, 4),
+    )
+    s_bayes = max(1.0 - avg_clutter, max(f.uas_confidence for f in chain))
     rho = 1.0 - math.exp(-float(total_hits) / 8.0 - max(duration_s, 0.0) / 6.0)
-    s_cnt = max(1, len(sensor_keys))
+    s_cnt = max(1, len(norm_skeys))
     if s_cnt >= 2 or is_coop:
         mod = float(np.clip(0.38 + 0.62 * rho + min(0.14 * (s_cnt - 1) + (0.15 if is_coop else 0.0), 0.28), 0.20, 1.0))
         uas_conf = float(np.clip(max(s_bayes * mod, max(f.uas_confidence for f in chain)), 0.01, 0.99))
@@ -879,7 +878,7 @@ def _merge_fragment_attributes(
         mod = float(np.clip(0.28 + 0.58 * rho, 0.15, 0.86))
         uas_conf = float(np.clip(min(max(s_bayes * mod, max(f.uas_confidence for f in chain)), 0.86), 0.01, 0.86))
 
-    return snap, merged_af, uas_conf
+    return snap, None, uas_conf
 
 
 def _collect_chain_measurements(
@@ -944,10 +943,22 @@ def _evaluate_edge_cost(
     if _has_hard_attribute_conflict(a, b):
         return None
 
+    same_oid = bool(a.raw_object_ids and b.raw_object_ids and (a.raw_object_ids & b.raw_object_ids))
+    # Prevent long-gap (> 8 s) chaining across low-confidence uncorroborated clutter fragments
+    if dt_ab > 8.0 and not same_oid and max(a.uas_confidence, b.uas_confidence) < 0.80:
+        return None
+
     dt_pos = max(dt_ab, 0.0)
     if dt_ab >= 0.0:
-        xa_end, Pa_end = a.states_7d[-1], a.covs_7d[-1]
-        xb_beg, Pb_beg = b.states_7d[0], b.covs_7d[0]
+        xa_end = a.states_7d[-1]
+        xb_beg = b.states_7d[0]
+        # Cap endpoint positional covariances inside stitch gate so inflated R cannot pass 400 m jumps
+        Pa_end = a.covs_7d[-1].copy()
+        Pb_beg = b.covs_7d[0].copy()
+        for d_i in range(3):
+            Pa_end[d_i, d_i] = min(float(Pa_end[d_i, d_i]), 35.0 ** 2)
+            Pb_beg[d_i, d_i] = min(float(Pb_beg[d_i, d_i]), 35.0 ** 2)
+
         dp_vec = xb_beg[:3] - xa_end[:3]
         dist_3d = float(np.linalg.norm(dp_vec))
         du_abs = abs(float(dp_vec[2]))
@@ -957,6 +968,16 @@ def _evaluate_edge_cost(
             return None
         if (dist_3d / max(dt_ab, 0.5)) > cfg.stitch_max_chord_speed_mps:
             return None
+
+        va_h = float(np.hypot(xa_end[3], xa_end[4]))
+        vb_h = float(np.hypot(xb_beg[3], xb_beg[4]))
+        turn_pen = 0.0
+        if va_h >= 3.5 and vb_h >= 3.5:
+            cos_h = float((xa_end[3] * xb_beg[3] + xa_end[4] * xb_beg[4]) / (va_h * vb_h))
+            if cos_h < -0.35 and dt_pos < 6.0 and not same_oid:
+                return None
+            if cos_h < 0.0:
+                turn_pen = 2.5 * (-cos_h)
 
         xa_to_b, Pa_to_b, _ = smoother.predict_combined_forward(xa_end, Pa_end, dt_pos)
         xb_to_a, Pb_to_a = smoother.predict_reverse_cv(xb_beg, Pb_beg, dt_pos)
@@ -981,7 +1002,6 @@ def _evaluate_edge_cost(
         mid_gap = float(np.linalg.norm(xa_m[:3] - xb_m[:3]))
         vel_jump = float(np.linalg.norm(xb_beg[3:6] - xa_end[3:6]))
     else:
-        # Brief handoff overlap (-1.5 s <= dt_ab < 0)
         ov_start = max(a.start_ts_ns, b.start_ts_ns)
         ov_end = min(a.end_ts_ns, b.end_ts_ns)
         t_mid = int(round(0.5 * (ov_start + ov_end)))
@@ -995,13 +1015,14 @@ def _evaluate_edge_cost(
         d2_pos = float(dp_vec @ np.linalg.solve(Sm, dp_vec))
         mid_gap = dist_3d
         vel_jump = float(np.linalg.norm(xb_m[3:6] - xa_m[3:6]))
+        turn_pen = 0.0
 
     if d2_pos > cfg.stitch_chi2_gate_3d:
         return None
 
-    same_oid = bool(a.raw_object_ids and b.raw_object_ids and (a.raw_object_ids & b.raw_object_ids))
     cost = (
         d2_pos
+        + turn_pen
         + cfg.lambda_time * (dt_pos / max(cfg.stitch_max_gap_s, 1e-3))
         + cfg.lambda_dist * (mid_gap / max(cfg.stitch_d0_m, 1.0))
         + cfg.lambda_vel * (vel_jump / 15.0)
@@ -1054,6 +1075,11 @@ def _reconstruct_and_validate_chain(
     """
     if len(chain) == 1:
         f = chain[0]
+        norm_single_skeys = {
+            str(sk).strip().upper().replace("_", ":")
+            for sk in f.sensor_keys
+            if str(sk).strip()
+        }
         has_raw = bool(f.measurements) or bool(raw_measurements is not None and f.measurement_indices)
         eval_ts = _build_eval_timestamps(
             f.timestamps_ns,
@@ -1061,6 +1087,9 @@ def _reconstruct_and_validate_chain(
             grid_timestamps_ns=grid_timestamps_ns,
             step_ms=cfg.grid_step_ms,
         )
+        single = copy.copy(f)
+        if norm_single_skeys:
+            single.sensor_keys = norm_single_skeys
         if (has_raw and cfg.post_smooth_stitched and f.timestamps_ns.size >= 2) or (
             time_interpolation and not np.array_equal(eval_ts, f.timestamps_ns)
         ):
@@ -1071,12 +1100,10 @@ def _reconstruct_and_validate_chain(
                 eval_timestamps_ns=eval_ts,
                 do_rts_smooth=cfg.post_smooth_stitched,
             )
-            single = copy.copy(f)
             single.timestamps_ns = eval_ts
             single.states_7d = xs
             single.covs_7d = Ps
-            return [single]
-        return [copy.copy(f)]
+        return [single]
 
     native_union = np.unique(np.concatenate([f.timestamps_ns for f in chain]))
     meas_union = _collect_chain_measurements(chain, raw_measurements)
@@ -1091,7 +1118,6 @@ def _reconstruct_and_validate_chain(
         do_rts_smooth=cfg.post_smooth_stitched,
     )
 
-    # Explanation fidelity check across every constituent fragment
     all_explained = True
     for frag in chain:
         idxs = np.searchsorted(native_union, frag.timestamps_ns)
@@ -1135,7 +1161,6 @@ def _reconstruct_and_validate_chain(
         )
         return left + right
 
-    # Merge accepted!
     report.n_links_accepted += len(chain) - 1
     report.n_stitched_chains += 1
 
@@ -1173,10 +1198,23 @@ def _reconstruct_and_validate_chain(
         xs_final, Ps_final = xs_nat, Ps_nat
 
     all_oids: Set[str] = set().union(*(f.raw_object_ids for f in chain))
-    all_skeys: Set[str] = set().union(*(f.sensor_keys for f in chain))
+    # Canonicalize sensor keys to TEAM:SENSOR and exclude quarantined & unsustained BEARING_1D hits
+    all_skeys: Set[str] = {
+        str(sk).strip().upper().replace("_", ":")
+        for f in chain
+        for sk in f.sensor_keys
+        if str(sk).strip()
+    }
     for m in meas_union:
-        if m.canonical_sensor_id != "POST_FRAG":
-            all_skeys.add(f"{(m.team or '').strip().upper()}_{(m.canonical_sensor_id or m.sensor_id or '').strip().upper()}")
+        if (
+            m.canonical_sensor_id != "POST_FRAG"
+            and not m.is_quarantined
+            and m.meas_type not in (MeasurementType.BEARING_1D, MeasurementType.METADATA_ONLY)
+        ):
+            t_u = (m.team or "").strip().upper()
+            c_u = (m.canonical_sensor_id or m.sensor_id or "").strip().upper()
+            if c_u:
+                all_skeys.add(f"{t_u}:{c_u}" if t_u else c_u)
 
     total_hits = sum(f.effective_hits for f in chain)
     span_s = float((native_union[-1] - native_union[0]) * 1e-9) if native_union.size >= 2 else 0.0
@@ -1184,6 +1222,10 @@ def _reconstruct_and_validate_chain(
     merged_attrs, merged_af, merged_uas_conf = _merge_fragment_attributes(
         chain, total_hits, span_s, all_skeys, is_coop
     )
+    if merged_af is not None and hasattr(merged_af, "sensor_keys"):
+        corrob_keys = {str(k).strip().upper().replace("_", ":") for k in merged_af.sensor_keys if str(k).strip()}
+        if corrob_keys:
+            all_skeys = corrob_keys
 
     all_meas_idxs: List[int] = []
     for f in chain:
@@ -1244,7 +1286,7 @@ def postprocess_tracks(
       2. Global min-cost bipartite chain assignment (scipy.optimize.linear_sum_assignment).
       3. Joint 7D IMM-UKF + IMM-URTS raw-measurement refit with recursive explanation check.
       4. Mode-consistent Native union-of-timestamps vs. 100 ms UTC grid emission.
-      5. Short-track & high-covariance pruning (exempting cooperative UTM / FriendDroneList beacons).
+      5. Short-track, mid-air interior single-radar clutter & high-covariance pruning.
     """
     report = PostprocessReport(
         n_fragments_in=len(fragments),
@@ -1257,7 +1299,11 @@ def postprocess_tracks(
     if not non_empty:
         return [], report
 
-    # Sort strictly by midpoint time (tie-broken by start_ts_ns, track_uuid) to guarantee DAG acyclicity
+    ep_min_ts_ns = min(f.start_ts_ns for f in non_empty)
+    ep_max_ts_ns = max(f.end_ts_ns for f in non_empty)
+    ep_span_s = (ep_max_ts_ns - ep_min_ts_ns) * 1e-9
+    apply_interior_clutter_gate = len(non_empty) >= 20 and ep_span_s >= 60.0
+
     ordered = sorted(non_empty, key=lambda f: (f.mid_ts_ns, f.start_ts_ns, f.track_uuid))
     M = len(ordered)
     smoother = _Joint7DIMMSmoother(imm_params=imm_params)
@@ -1314,7 +1360,6 @@ def postprocess_tracks(
         )
     report.n_tracks_after_stitch = len(reconstructed)
 
-    # Step 5: Covariance-trace & cooperative-exempt short-track pruning
     friendly_set = frozenset(_normalize_serial(s) for s in cfg.friendly_serials if _normalize_serial(s))
     surviving: List[TrackFragment] = []
 
@@ -1336,7 +1381,17 @@ def postprocess_tracks(
         if cfg.enable_short_track_pruning:
             dur_s = trk.duration_s
             hits = trk.effective_hits
-            is_coop = _is_cooperative_track(trk, friendly_set)
+            norm_skeys = {
+                str(sk).strip().upper().replace("_", ":")
+                for sk in trk.sensor_keys
+                if str(sk).strip()
+            }
+            has_colon_coop = any(
+                part in _COOP_SENSORS or "UTM" in part
+                for sk in norm_skeys
+                for part in sk.split(":")
+            )
+            is_coop = _is_cooperative_track(trk, friendly_set) or has_colon_coop
             meets_std = (dur_s >= cfg.min_track_duration_s) and (hits >= cfg.min_track_hits)
             meets_coop = is_coop and (dur_s >= cfg.min_coop_duration_s) and (hits >= cfg.min_coop_hits)
 
@@ -1344,6 +1399,33 @@ def postprocess_tracks(
                 report.n_short_tracks_dropped += 1
                 report.n_samples_dropped += int(trk.timestamps_ns.size)
                 continue
+
+            # Mid-episode interior single-sensor uncorroborated radar clutter gate
+            if apply_interior_clutter_gate and (not is_coop) and len(norm_skeys) <= 1:
+                has_spec_ev = bool(
+                    trk.attr_state is not None
+                    and (
+                        getattr(trk.attr_state, "has_specific_uas_evidence", False)
+                        or getattr(trk.attr_state, "has_rf_or_cyber_obs", False)
+                        or getattr(trk.attr_state, "has_utm_obs", False)
+                    )
+                )
+                in_time_interior = (
+                    (trk.start_ts_ns - ep_min_ts_ns) * 1e-9 > 15.0
+                    and (ep_max_ts_ns - trk.end_ts_ns) * 1e-9 > 15.0
+                )
+                net_disp_m = (
+                    float(np.linalg.norm(trk.states_7d[-1, :3] - trk.states_7d[0, :3]))
+                    if trk.states_7d.shape[0] >= 2
+                    else 0.0
+                )
+                if (not has_spec_ev) and in_time_interior and (
+                    dur_s < 18.0 or hits < 12 or net_disp_m < 60.0
+                ):
+                    report.n_short_tracks_dropped += 1
+                    report.n_samples_dropped += int(trk.timestamps_ns.size)
+                    continue
+
             if meets_coop and not meets_std:
                 report.n_coop_tracks_exempted += 1
 

@@ -1,48 +1,31 @@
 #!/usr/bin/env python3
 """
-Project Meridian v3.2 — Detectable Space-Time Coverage Proxy, Air-Split Detection,
+Project Meridian v3.2 — Fast Detectable Space-Time Coverage Proxy, Air-Split Detection,
 Take-Off / Landing Point Acquisition, and Topological Stage 3.5 Track Pruning Explorer.
 
-Tests and validates four coupled Stage 3.5 lifecycle problems on real or synthetic episodes:
-  1. Detectable Region Proxy D_hat(p, t) from the set of all detections:
-       - Per-sensor active time intervals T_s (handles late sensor turn-on, reboots, early shut-off).
-       - Per-sensor polar-elevation envelopes C_s(r, az, el) from physical 3D/2D skin-tracking
-         sensors (RADAR / range-reporting EO-IR), avoiding survivorship bias of Cartesian hulls
-         and excluding protocol-selective Cyber/RF feeds from non-cooperative coverage claims.
-       - Built-in empirical GT validation (checks P(sensor hit | P_cov) and GT endpoint labels).
-  2. In-Air Track Split Detection (carrier UAV launching a sub-drone / payload):
-       - Back-projects child track B by delta_t in [0, split_backproj_s] to overcome initial
-         radar resolution-cell merging, requires parent track A to pre-exist and continue,
-         enforces bounded ejection delta-v, and vetoes parallel sensor-bias duplicates.
-  3. Take-Off & Landing Point Acquisition and Reporting (without ground-turnaround reconnection):
-       - Estimates local ground surface u_ground(n, e) from ground sensor poses & 'home' cues.
-       - Acquires direct low-AGL take-offs/landings AND terrain-masked climb/descent extrapolations
-         with propagated 2D horizontal covariance (sigma_n, sigma_e) and WGS 84 LLA coordinates.
-       - Clusters shared launch/landing pads into tactical site_ids while intentionally NEVER
-         reconnecting landed tracks to subsequent take-offs.
-  4. Topological Stage 3.5 Track Pruning:
-       - Replaces naive (duration >= 4 s, hits >= 4) with boundary-consistent lifecycle gating:
-         interior mid-air -> mid-air anomalies require much stricter survival evidence or are
-         pruned, whereas short boundary-consistent tracks (take-off, landing, coverage entry/exit,
-         carrier air-split, cooperative FriendDroneList) are preserved.
-
-Run from top-level folder:
-    python cuas_pipeline/explore_track_lifecycle_and_coverage.py \
-        --input "Testing datasets" \
-        --out-dir lifecycle_audit
+Optimized for full multi-episode campaigns:
+  - Auto-loads existing `trained_model_params.json` (or `--model-params`) to skip redundant training.
+  - Optional `--candidates-dir` loads tracks directly from `run_pipeline.py`'s `<episode>.candidates.csv`
+    sidecars so all 6 episodes complete in ~15-30 seconds without re-running Stage 3 JPDA.
+  - Vectorized O(1) temporal/spatial pre-gating for O(M^2) air-split & air-merge checks.
+  - Vectorized 2D coverage grid + Matplotlib `LineCollection` batching (sub-second rendering on 2,500+ tracks).
 """
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
 import sys
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, cast
+import time
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+import zipfile
 
 import matplotlib
 matplotlib.use("Agg")
+from matplotlib.collections import LineCollection
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -52,7 +35,11 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 try:
-    from stage1.calibrate import apply_calibration_to_measurements, train_model_on_episodes
+    from stage1.calibrate import (
+        apply_calibration_to_measurements,
+        calibrate_sensors_against_gt,
+        pool_calibration_dicts,
+    )
     from stage1.geo import LocalNEUFrame
     from stage1.ingest import discover_episodes, ingest_episode, split_labeled_episodes
     from stage1.models import CanonicalMeasurement, MeasurementType
@@ -63,68 +50,63 @@ try:
         sanitize_and_harmonize,
         score_and_mask_clutter,
     )
-    from stage3.tracker import MultiTargetTracker, TrackerConfig, group_measurements_into_scans
+    from stage3.tracker import (
+        MultiTargetTracker,
+        TrackerConfig,
+        group_measurements_into_scans,
+        resolve_episode_cal_params,
+    )
     _PIPELINE_OK = True
 except Exception:
     _PIPELINE_OK = False
 
 
-# Modalities capable of detecting non-cooperative / RF-silent airframes physically
 _PHYSICAL_SKIN_MODALITIES = ("RADAR", "CAMERA", "EO", "IR", "OPTICAL", "ACOUSTIC", "LIDAR")
-
-
-def _wrap_rad(angle: float) -> float:
-    return float((angle + math.pi) % (2.0 * math.pi) - math.pi)
 
 
 @dataclass
 class LifecycleConfig:
-    # Sensor temporal liveness & polar coverage envelope parameters
-    n_az_bins: int = 24                           # 15-deg azimuth sectors per sensor
+    n_az_bins: int = 24
     omnidirectional_min_occupied_frac: float = 0.62
-    range_high_quantile: float = 0.96             # robust outer range R_96 (resists far outlier spikes)
-    range_low_quantile: float = 0.02              # inner blind zone R_02
-    el_low_quantile: float = 0.03                 # lower terrain horizon phi_03
-    el_high_quantile: float = 0.98                # upper cone-of-silence phi_98
+    range_high_quantile: float = 0.96
+    range_low_quantile: float = 0.02
+    el_low_quantile: float = 0.03
+    el_high_quantile: float = 0.98
     min_dets_for_polar_sensor: int = 25
-    sensor_gap_bridge_min_s: float = 35.0         # bridge normal silent gaps in sensor timeline
-    edge_range_band_frac: float = 0.14            # outer 14% of R_96 treated as COVERAGE_ENTRY/EXIT zone
+    sensor_gap_bridge_min_s: float = 35.0
+    edge_range_band_frac: float = 0.14
     edge_range_band_min_m: float = 140.0
     edge_az_band_deg: float = 12.0
-    interior_cov_threshold: float = 0.72          # P_cov >= 0.72 => deep inside detectable interior
-    boundary_cov_threshold: float = 0.22          # P_cov < 0.72 => near boundary or outside coverage
+    interior_cov_threshold: float = 0.72
+    boundary_cov_threshold: float = 0.22
 
-    # Temporal episode / sensor-turn-on boundary tolerances
     episode_boundary_tol_s: float = 15.0
     sensor_turn_on_off_tol_s: float = 15.0
 
-    # Take-off & landing acquisition thresholds
-    direct_surface_agl_m: float = 35.0            # direct near-ground threshold (+ 1.5*sigma_u)
-    extrap_max_agl_m: float = 95.0                # max first/last detection AGL for ground extrapolation
-    extrap_min_vert_rate_mps: float = 1.2         # min climb (+vu) or descent (-vu) rate for extrapolation
-    extrap_max_dt_s: float = 18.0                 # max back/forward extrapolation time to ground
-    sigma_a_horiz_mps2: float = 2.5               # horizontal accel std for extrapolated pad uncertainty
+    direct_surface_agl_m: float = 35.0
+    extrap_max_agl_m: float = 95.0
+    extrap_min_vert_rate_mps: float = 1.2
+    extrap_max_dt_s: float = 18.0
+    sigma_a_horiz_mps2: float = 2.5
     home_corroboration_radius_m: float = 120.0
-    pad_cluster_radius_m: float = 60.0            # cluster radius for shared launch/landing site_id
+    pad_cluster_radius_m: float = 60.0
 
-    # In-air split / merge (carrier drone deployment) thresholds
-    split_backproj_max_s: float = 4.0             # radar resolution separation delay back-projection
-    split_max_dist_m: float = 85.0                # max 3D separation at release instant tau*
-    split_max_mahal_3d: float = 18.5              # chi2_3 gate including resolution-cell inflation
+    split_backproj_max_s: float = 4.0
+    split_max_dist_m: float = 85.0
+    split_max_mahal_3d: float = 18.5
     split_resolution_sigma_m: float = 20.0
-    split_max_delta_v_mps: float = 32.0           # max relative ejection speed ||v_child - v_parent||
-    split_min_parent_lead_s: float = 3.0          # parent must exist >= 3 s prior to split
-    split_min_parent_continue_s: float = 2.0      # parent must continue (or overlap) >= 2 s
-    split_min_post_divergence_m: float = 40.0     # anti-duplicate guard: tracks must diverge > 40 m
+    split_max_delta_v_mps: float = 32.0
+    split_min_parent_lead_s: float = 3.0
+    split_min_parent_continue_s: float = 2.0
+    split_min_post_divergence_m: float = 40.0
 
-    # Topological Stage 3.5 pruning thresholds
-    boundary_valid_min_duration_s: float = 4.0    # track with valid birth AND valid death
+    boundary_valid_min_duration_s: float = 4.0
     boundary_valid_min_hits: int = 4
-    half_open_min_duration_s: float = 20.0        # track with 1 valid end and 1 mid-air anomaly end
+    half_open_min_duration_s: float = 20.0
     half_open_min_hits: int = 12
-    midair_both_min_duration_s: float = 75.0      # mid-air birth AND mid-air death deep in interior!
+    midair_both_min_duration_s: float = 75.0
     midair_both_min_hits: int = 35
-    midair_both_min_disp_m: float = 180.0         # stationary/drifting mid-air clutter ghosts rejected
+    midair_both_min_disp_m: float = 180.0
     coop_min_duration_s: float = 1.0
     coop_min_hits: int = 2
 
@@ -133,12 +115,12 @@ class LifecycleConfig:
 class SensorPolarEnvelope:
     sensor_key: str
     modality: str
-    sensor_neu: np.ndarray                        # (3,)
-    active_intervals_s: List[Tuple[float, float]] # [(t_on, t_off), ...] in episode-relative seconds
+    sensor_neu: np.ndarray
+    active_intervals_s: List[Tuple[float, float]]
     is_omnidirectional: bool
     n_bins: int
-    bin_occupied: np.ndarray                      # (B,) bool
-    bin_r_max_m: np.ndarray                       # (B,) smoothed outer range
+    bin_occupied: np.ndarray
+    bin_r_max_m: np.ndarray
     r_min_m: float
     r_global_q96_m: float
     el_min_rad: float
@@ -148,8 +130,8 @@ class SensorPolarEnvelope:
 
 @dataclass
 class GroundSurfaceModel:
-    ground_pts_neu: np.ndarray                    # (M, 3) known sensor + home surface points
-    home_pts_neu: np.ndarray                      # (H, 3) SAPIENT home / ground-station points
+    ground_pts_neu: np.ndarray
+    home_pts_neu: np.ndarray
     fallback_u_m: float = 0.0
 
     def ground_u_at(self, n_m: float, e_m: float) -> float:
@@ -161,8 +143,23 @@ class GroundSurfaceModel:
         w = 1.0 / np.maximum(d_h, 25.0) ** 2
         return float(np.sum(w * self.ground_pts_neu[:, 2]) / np.sum(w))
 
+    def ground_u_grid(self, nn: np.ndarray, ee: np.ndarray) -> np.ndarray:
+        if self.ground_pts_neu.shape[0] == 0:
+            return np.full_like(nn, float(self.fallback_u_m), dtype=np.float64)
+        if self.ground_pts_neu.shape[0] == 1:
+            return np.full_like(nn, float(self.ground_pts_neu[0, 2]), dtype=np.float64)
+        d_h = np.hypot(
+            nn[..., None] - self.ground_pts_neu[:, 0],
+            ee[..., None] - self.ground_pts_neu[:, 1],
+        )
+        w = 1.0 / np.maximum(d_h, 25.0) ** 2
+        return np.sum(w * self.ground_pts_neu[:, 2], axis=-1) / np.sum(w, axis=-1)
+
     def agl_m(self, pos_neu: np.ndarray) -> float:
         return float(pos_neu[2]) - self.ground_u_at(float(pos_neu[0]), float(pos_neu[1]))
+
+    def agl_batch(self, pts_neu: np.ndarray) -> np.ndarray:
+        return pts_neu[:, 2] - self.ground_u_grid(pts_neu[:, 0], pts_neu[:, 1])
 
     def nearest_home_dist_m(self, n_m: float, e_m: float) -> Optional[float]:
         if self.home_pts_neu.shape[0] == 0:
@@ -181,13 +178,7 @@ class DetectableRegionModel:
     cfg: LifecycleConfig
 
     def query_coverage(self, pos_neu: np.ndarray, t_rel_s: float) -> Dict[str, Any]:
-        """
-        Evaluate physical detectability of the multi-sensor union D(t) = Union_s C_s(t) at (pos_neu, t_rel_s).
-        Uses the exact set-union boundary identity:
-            partial(Union_s C_s) subset.eq (Union_s partial C_s) / (Union_s int(C_s))
-        so a point lying near Sensor 1's outer edge while strictly inside Sensor 2's active interior
-        is classified as INTERIOR (handoff), NOT as a network COVERAGE_ENTRY / COVERAGE_EXIT.
-        """
+        """Evaluate multi-sensor union D(t) = Union_s C_s(t) at (pos_neu, t_rel_s)."""
         agl = self.ground.agl_m(pos_neu)
         p_miss_prod = 1.0
         any_edge_hit = False
@@ -318,14 +309,67 @@ class DetectableRegionModel:
             "n_active_covering_sensors": int(n_active_covering),
         }
 
+    def query_p_cov_grid_2d(self, nn: np.ndarray, ee: np.ndarray, slice_agl_m: float, t_rel_s: float) -> np.ndarray:
+        """Vectorized 2D horizontal grid evaluation of P_cov(n, e) at fixed slice_agl_m and t_rel_s."""
+        uu = self.ground.ground_u_grid(nn, ee) + float(slice_agl_m)
+        p_miss_prod = np.ones_like(nn, dtype=np.float64)
+        el_margin_rad = math.radians(1.5)
+
+        for env in self.envelopes.values():
+            if not any((t_on - 1.0) <= t_rel_s <= (t_off + 1.0) for t_on, t_off in env.active_intervals_s):
+                continue
+            dn = nn - float(env.sensor_neu[0])
+            de = ee - float(env.sensor_neu[1])
+            du = uu - float(env.sensor_neu[2])
+            rh = np.hypot(dn, de)
+            r3 = np.sqrt(rh * rh + du * du)
+            az = np.arctan2(de, dn)
+            el = np.arctan2(du, np.maximum(rh, 1e-3))
+
+            b_idx = np.floor(((az + math.pi) / (2.0 * math.pi)) * env.n_bins).astype(int) % env.n_bins
+            az_in = np.ones_like(b_idx, dtype=bool) if env.is_omnidirectional else env.bin_occupied[b_idx]
+            r_lim = env.bin_r_max_m[b_idx]
+            edge_band = np.maximum(self.cfg.edge_range_band_min_m, self.cfg.edge_range_band_frac * r_lim)
+
+            c_r = np.where(
+                r3 <= np.maximum(env.r_min_m, r_lim - edge_band),
+                1.0,
+                np.where(
+                    r3 <= r_lim + 0.5 * edge_band,
+                    np.clip((r_lim + 0.5 * edge_band - r3) / (1.5 * edge_band), 0.0, 1.0),
+                    0.0,
+                ),
+            )
+            c_el = np.where(
+                (el < env.el_min_rad - el_margin_rad) | (el > env.el_max_rad + math.radians(4.0)),
+                0.15,
+                np.where(
+                    (el < env.el_min_rad + el_margin_rad) | (el > env.el_max_rad - math.radians(3.0)),
+                    0.65,
+                    1.0,
+                ),
+            )
+            if env.is_omnidirectional:
+                c_az = 1.0
+            else:
+                prev_b = (b_idx - 1) % env.n_bins
+                next_b = (b_idx + 1) % env.n_bins
+                az_edge = az_in & ((~env.bin_occupied[prev_b]) | (~env.bin_occupied[next_b]))
+                c_az = np.where(az_edge, 0.65, 1.0)
+
+            c_s = np.where(az_in & (r3 >= 1.0), c_r * c_el * c_az, 0.0)
+            p_miss_prod *= (1.0 - env.p_detect_interior * c_s)
+
+        return 1.0 - p_miss_prod
+
 
 @dataclass
 class SurfaceEndpointEvent:
-    event_type: str                     # "TAKEOFF" or "LANDING"
-    method: str                         # "observed_low_agl" or "kinematic_extrapolated"
+    event_type: str
+    method: str
     timestamp_s: float
-    pos_neu_m: np.ndarray               # [n_m, e_m, u_ground_m]
-    horiz_std_ne_m: Tuple[float, float] # (sigma_n_m, sigma_e_m)
+    pos_neu_m: np.ndarray
+    horiz_std_ne_m: Tuple[float, float]
     agl_at_track_end_m: float
     vert_rate_mps: float
     extrap_dt_s: float
@@ -338,7 +382,7 @@ class SurfaceEndpointEvent:
 
 @dataclass
 class SplitMergeLink:
-    relation: str                       # "AIR_SPLIT" or "AIR_MERGE"
+    relation: str
     parent_uuid: str
     event_time_s: float
     backproj_dt_s: float
@@ -351,9 +395,9 @@ class SplitMergeLink:
 @dataclass
 class TrackCandidate:
     track_uuid: str
-    timestamps_s: np.ndarray            # (T,) float64 episode-relative seconds
-    states_6d: np.ndarray               # (T, 6) [n, e, u, vn, ve, vu]
-    covs_6d: np.ndarray                 # (T, 6, 6)
+    timestamps_s: np.ndarray
+    states_6d: np.ndarray
+    covs_6d: np.ndarray
     hit_count: int
     is_cooperative: bool = False
     has_friendly_serial: bool = False
@@ -380,8 +424,8 @@ class TrackLifecycleVerdict:
     duration_s: float
     hit_count: int
     net_displacement_m: float
-    birth_mode: str                     # EPISODE_START | TAKEOFF | AIR_SPLIT | COVERAGE_ENTRY | SENSOR_TURN_ON | MIDAIR_INTERIOR_ANOMALY
-    death_mode: str                     # EPISODE_END | LANDING | AIR_MERGE | COVERAGE_EXIT | SENSOR_TURN_OFF | MIDAIR_INTERIOR_ANOMALY
+    birth_mode: str
+    death_mode: str
     birth_valid: bool
     death_valid: bool
     birth_p_cov: float
@@ -406,7 +450,6 @@ def _build_active_intervals(ts_sorted: np.ndarray, min_gap_s: float) -> List[Tup
     pos_diffs = diffs[diffs > 1e-3]
     adaptive_gap = float(np.quantile(pos_diffs, 0.98) * 6.0) if pos_diffs.size >= 10 else min_gap_s
     bridge_gap = max(min_gap_s, min(adaptive_gap, 120.0))
-
     cuts = np.flatnonzero(diffs > bridge_gap) + 1
     segs = np.split(ts_sorted, cuts)
     return [(float(s[0]), float(s[-1])) for s in segs if s.size > 0]
@@ -422,13 +465,6 @@ def fit_detectable_region_from_detections(
     fallback_ground_u_m: float = 0.0,
     cfg: Optional[LifecycleConfig] = None,
 ) -> DetectableRegionModel:
-    """
-    Build DetectableRegionModel purely from observed detections:
-      det_rows: sequence of (sensor_key, modality, t_rel_s, sensor_neu_3d, det_pos_neu_3d)
-    Only physical skin-tracking modalities (RADAR / range-reporting CAMERA / ACOUSTIC) contribute
-    to non-cooperative volumetric interior coverage so RF-silent targets are never falsely pruned
-    inside Cyber-only sectors.
-    """
     cfg = cfg or LifecycleConfig()
     all_ts = [float(r[2]) for r in det_rows]
     t_min = float(min(all_ts)) if (ep_start_s is None and all_ts) else float(ep_start_s or 0.0)
@@ -474,13 +510,12 @@ def fit_detectable_region_from_detections(
         if valid_s:
             s_origin = np.median(np.vstack(valid_s), axis=0)
         else:
-            # Fallback for pose-less physical tracker (e.g. VKYY): use horizontal medoid + local ground
             pts_all = np.vstack([it[3] for it in items])
             med_ne = np.median(pts_all[:, :2], axis=0)
-            s_origin = np.array([med_ne[0], med_ne[1], ground_model.ground_u_at(cast(float, med_ne[0]), cast(float, med_ne[1]))])
+            s_origin = np.array([med_ne[0], med_ne[1], ground_model.ground_u_at(med_ne[0], med_ne[1])])
 
         ts_arr = np.sort(np.array([it[1] for it in items], dtype=np.float64))
-        intervals = _build_active_intervals(ts_arr, cast(LifecycleConfig, cfg).sensor_gap_bridge_min_s)
+        intervals = _build_active_intervals(ts_arr, cfg.sensor_gap_bridge_min_s)
 
         pts = np.vstack([it[3] for it in items])
         dp = pts - s_origin[None, :]
@@ -502,15 +537,12 @@ def fit_detectable_region_from_detections(
         bin_counts = np.bincount(b_idx, minlength=B)
         min_bin_hits = max(2, int(0.005 * len(r3)))
         raw_occ = bin_counts >= min_bin_hits
-        # Close single-bin azimuthal gaps caused by sparse flight corridors
         closed_occ = raw_occ.copy()
         for b in range(B):
             if not raw_occ[b] and raw_occ[(b - 1) % B] and raw_occ[(b + 1) % B]:
                 closed_occ[b] = True
 
-        occ_frac = float(np.mean(closed_occ))
-        is_omni = occ_frac >= cfg.omnidirectional_min_occupied_frac
-
+        is_omni = float(np.mean(closed_occ)) >= cfg.omnidirectional_min_occupied_frac
         bin_r = np.full(B, r_g96, dtype=np.float64)
         for b in range(B):
             in_b = r3[b_idx == b]
@@ -524,7 +556,6 @@ def fit_detectable_region_from_detections(
             else:
                 bin_r[b] = 0.0
 
-        # Smooth bin_r circularly across occupied neighbors (0.2, 0.6, 0.2) & cap against 1.25 * r_g96
         sm_r = bin_r.copy()
         for b in range(B):
             if is_omni or closed_occ[b]:
@@ -555,15 +586,25 @@ def fit_detectable_region_from_detections(
         ep_end_s=t_max,
         ground=ground_model,
         envelopes=envelopes,
-        cfg=cast(LifecycleConfig, cfg),
+        cfg=cfg,
     )
 
 
-def _interp_track_6d(
-    tr: TrackCandidate,
-    t_query_s: float,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Linearly interpolate (or linearly extrapolate near boundary) 6D state & covariance of track."""
+def _interp_track_pos_only(tr: TrackCandidate, t_query_s: float) -> np.ndarray:
+    ts = tr.timestamps_s
+    idx = int(np.searchsorted(ts, t_query_s))
+    if idx <= 0:
+        dt = float(t_query_s - ts[0])
+        return tr.states_6d[0, :3] + tr.states_6d[0, 3:6] * dt
+    if idx >= len(ts):
+        dt = float(t_query_s - ts[-1])
+        return tr.states_6d[-1, :3] + tr.states_6d[-1, 3:6] * dt
+    t0, t1 = float(ts[idx - 1]), float(ts[idx])
+    alpha = (t_query_s - t0) / max(t1 - t0, 1e-6)
+    return (1.0 - alpha) * tr.states_6d[idx - 1, :3] + alpha * tr.states_6d[idx, :3]
+
+
+def _interp_track_6d(tr: TrackCandidate, t_query_s: float) -> Tuple[np.ndarray, np.ndarray]:
     ts = tr.timestamps_s
     idx = int(np.searchsorted(ts, t_query_s))
     if idx <= 0:
@@ -588,43 +629,47 @@ def _interp_track_6d(
 
 
 def _detect_air_split_for_child(
-    child: TrackCandidate,
+    child_idx: int,
     all_tracks: Sequence[TrackCandidate],
+    t0_arr: np.ndarray,
+    t1_arr: np.ndarray,
     cfg: LifecycleConfig,
 ) -> Optional[SplitMergeLink]:
-    """
-    Check if `child` branched in mid-air from an already-established, continuing parent track
-    (e.g. sub-drone launched from a carrier UAV), searching tau in [t_b0 - split_backproj_max_s, t_b0]
-    to account for radar resolution-cell separation delay.
-    """
-    tb0 = float(child.timestamps_s[0])
+    child = all_tracks[child_idx]
+    tb0 = float(t0_arr[child_idx])
     xb0 = child.states_6d[0]
     Pb0 = child.covs_6d[0]
 
+    cand_idxs = np.flatnonzero(
+        (t0_arr <= (tb0 - cfg.split_min_parent_lead_s))
+        & (t1_arr >= (tb0 + cfg.split_min_parent_continue_s))
+    )
+    if cand_idxs.size == 0:
+        return None
+
+    coarse_rad_m = cfg.split_max_dist_m + cfg.split_max_delta_v_mps * cfg.split_backproj_max_s + 75.0
     best_link: Optional[SplitMergeLink] = None
     best_score = float("inf")
-
     tau_grid = np.linspace(0.0, cfg.split_backproj_max_s, 9)
-    for parent in all_tracks:
-        if parent.track_uuid == child.track_uuid:
+    res_eye = (cfg.split_resolution_sigma_m ** 2) * np.eye(3)
+
+    for p_idx in cand_idxs:
+        p_i = int(p_idx)
+        if p_i == child_idx:
             continue
-        ta0, ta1 = float(parent.timestamps_s[0]), float(parent.timestamps_s[-1])
-        # Parent must pre-date child and continue after child's birth (distinguishes split from stitch!)
-        if ta0 > (tb0 - cfg.split_min_parent_lead_s):
-            continue
-        if ta1 < (tb0 + cfg.split_min_parent_continue_s):
+        parent = all_tracks[p_i]
+        p_parent_now = _interp_track_pos_only(parent, tb0)
+        if float(np.linalg.norm(xb0[:3] - p_parent_now)) > coarse_rad_m:
             continue
 
-        # Anti-duplicate check: verify parent and child genuinely diverge after t_b0
+        ta0, ta1 = float(t0_arr[p_i]), float(t1_arr[p_i])
         t_ov_end = min(ta1, float(child.timestamps_s[-1]))
         if t_ov_end > tb0 + 0.5:
-            probe_ts = np.linspace(tb0, t_ov_end, min(10, max(2, int(t_ov_end - tb0) + 1)))
-            seps = []
-            for tp in probe_ts:
-                xp, _ = _interp_track_6d(parent, float(tp))
-                xc, _ = _interp_track_6d(child, float(tp))
-                seps.append(float(np.linalg.norm(xc[:3] - xp[:3])))
-            max_div = max(seps) if seps else 0.0
+            probe_ts = np.linspace(tb0, t_ov_end, min(8, max(2, int(t_ov_end - tb0) + 1)))
+            max_div = max(
+                float(np.linalg.norm(_interp_track_pos_only(child, float(tp)) - _interp_track_pos_only(parent, float(tp))))
+                for tp in probe_ts
+            )
         else:
             max_div = float("inf")
         if max_div < cfg.split_min_post_divergence_m:
@@ -635,64 +680,74 @@ def _detect_air_split_for_child(
             if tau < ta0:
                 continue
             xp, Pp = _interp_track_6d(parent, tau)
-            # Back-project child to release instant tau
             pc_tau = xb0[:3] - xb0[3:6] * float(dt_back)
-            Pc_pos = (
-                Pb0[:3, :3]
-                + (dt_back ** 2) * Pb0[3:6, 3:6]
-                + (cfg.split_resolution_sigma_m ** 2) * np.eye(3)
-            )
             diff_p = pc_tau - xp[:3]
             dist_m = float(np.linalg.norm(diff_p))
             if dist_m > cfg.split_max_dist_m:
                 continue
+            dv = float(np.linalg.norm(xb0[3:6] - xp[3:6]))
+            if dv > cfg.split_max_delta_v_mps:
+                continue
+            Pc_pos = Pb0[:3, :3] + (dt_back ** 2) * Pb0[3:6, 3:6] + res_eye
             S_pos = 0.5 * ((Pc_pos + Pp[:3, :3]) + (Pc_pos + Pp[:3, :3]).T) + 1e-4 * np.eye(3)
             d2 = float(diff_p @ np.linalg.solve(S_pos, diff_p))
-            dv = float(np.linalg.norm(xb0[3:6] - xp[3:6]))
-            if d2 <= cfg.split_max_mahal_3d and dv <= cfg.split_max_delta_v_mps:
-                if d2 < best_score:
-                    best_score = d2
-                    best_link = SplitMergeLink(
-                        relation="AIR_SPLIT",
-                        parent_uuid=parent.track_uuid,
-                        event_time_s=round(tau, 3),
-                        backproj_dt_s=round(float(dt_back), 3),
-                        sep_dist_m=round(dist_m, 2),
-                        mahal_d2_3d=round(d2, 3),
-                        delta_v_mps=round(dv, 2),
-                        post_max_divergence_m=round(max_div if math.isfinite(max_div) else -1.0, 2),
-                    )
+            if d2 <= cfg.split_max_mahal_3d and d2 < best_score:
+                best_score = d2
+                best_link = SplitMergeLink(
+                    relation="AIR_SPLIT",
+                    parent_uuid=parent.track_uuid,
+                    event_time_s=round(tau, 3),
+                    backproj_dt_s=round(float(dt_back), 3),
+                    sep_dist_m=round(dist_m, 2),
+                    mahal_d2_3d=round(d2, 3),
+                    delta_v_mps=round(dv, 2),
+                    post_max_divergence_m=round(max_div if math.isfinite(max_div) else -1.0, 2),
+                )
     return best_link
 
 
 def _detect_air_merge_for_child(
-    child: TrackCandidate,
+    child_idx: int,
     all_tracks: Sequence[TrackCandidate],
+    t0_arr: np.ndarray,
+    t1_arr: np.ndarray,
     cfg: LifecycleConfig,
 ) -> Optional[SplitMergeLink]:
-    """Symmetric check for a track terminating by merging/docking into a continuing carrier track."""
-    tb1 = float(child.timestamps_s[-1])
+    child = all_tracks[child_idx]
+    tb0 = float(t0_arr[child_idx])
+    tb1 = float(t1_arr[child_idx])
     xb1 = child.states_6d[-1]
     Pb1 = child.covs_6d[-1]
-    tb0 = float(child.timestamps_s[0])
 
+    cand_idxs = np.flatnonzero(
+        (t0_arr <= (tb1 - 1.0))
+        & (t1_arr >= (tb1 + cfg.split_min_parent_continue_s))
+    )
+    if cand_idxs.size == 0:
+        return None
+
+    coarse_rad_m = cfg.split_max_dist_m + cfg.split_max_delta_v_mps * cfg.split_backproj_max_s + 75.0
     best_link: Optional[SplitMergeLink] = None
     best_score = float("inf")
     tau_grid = np.linspace(0.0, cfg.split_backproj_max_s, 9)
+    res_eye = (cfg.split_resolution_sigma_m ** 2) * np.eye(3)
 
-    for host in all_tracks:
-        if host.track_uuid == child.track_uuid:
+    for h_idx in cand_idxs:
+        h_i = int(h_idx)
+        if h_i == child_idx:
             continue
-        ta0, ta1 = float(host.timestamps_s[0]), float(host.timestamps_s[-1])
-        if ta0 > tb1 - 1.0 or ta1 < tb1 + cfg.split_min_parent_continue_s:
-            continue
-
+        ta0, ta1 = float(t0_arr[h_i]), float(t1_arr[h_i])
         t_ov_start = max(ta0, tb0)
         if tb1 <= t_ov_start + 2.0:
             continue
-        probe_ts = np.linspace(t_ov_start, tb1, min(10, max(2, int(tb1 - t_ov_start) + 1)))
+        host = all_tracks[h_i]
+        p_host_now = _interp_track_pos_only(host, tb1)
+        if float(np.linalg.norm(xb1[:3] - p_host_now)) > coarse_rad_m:
+            continue
+
+        probe_ts = np.linspace(t_ov_start, tb1, min(8, max(2, int(tb1 - t_ov_start) + 1)))
         max_div = max(
-            float(np.linalg.norm(_interp_track_6d(child, float(tp))[0][:3] - _interp_track_6d(host, float(tp))[0][:3]))
+            float(np.linalg.norm(_interp_track_pos_only(child, float(tp)) - _interp_track_pos_only(host, float(tp))))
             for tp in probe_ts
         )
         if max_div < cfg.split_min_post_divergence_m:
@@ -704,31 +759,28 @@ def _detect_air_merge_for_child(
                 continue
             xh, Ph = _interp_track_6d(host, tau)
             pc_tau = xb1[:3] + xb1[3:6] * float(dt_fwd)
-            Pc_pos = (
-                Pb1[:3, :3]
-                + (dt_fwd ** 2) * Pb1[3:6, 3:6]
-                + (cfg.split_resolution_sigma_m ** 2) * np.eye(3)
-            )
             diff_p = pc_tau - xh[:3]
             dist_m = float(np.linalg.norm(diff_p))
             if dist_m > cfg.split_max_dist_m:
                 continue
+            dv = float(np.linalg.norm(xb1[3:6] - xh[3:6]))
+            if dv > cfg.split_max_delta_v_mps:
+                continue
+            Pc_pos = Pb1[:3, :3] + (dt_fwd ** 2) * Pb1[3:6, 3:6] + res_eye
             S_pos = 0.5 * ((Pc_pos + Ph[:3, :3]) + (Pc_pos + Ph[:3, :3]).T) + 1e-4 * np.eye(3)
             d2 = float(diff_p @ np.linalg.solve(S_pos, diff_p))
-            dv = float(np.linalg.norm(xb1[3:6] - xh[3:6]))
-            if d2 <= cfg.split_max_mahal_3d and dv <= cfg.split_max_delta_v_mps:
-                if d2 < best_score:
-                    best_score = d2
-                    best_link = SplitMergeLink(
-                        relation="AIR_MERGE",
-                        parent_uuid=host.track_uuid,
-                        event_time_s=round(tau, 3),
-                        backproj_dt_s=round(float(dt_fwd), 3),
-                        sep_dist_m=round(dist_m, 2),
-                        mahal_d2_3d=round(d2, 3),
-                        delta_v_mps=round(dv, 2),
-                        post_max_divergence_m=round(max_div if math.isfinite(max_div) else -1.0, 2),
-                    )
+            if d2 <= cfg.split_max_mahal_3d and d2 < best_score:
+                best_score = d2
+                best_link = SplitMergeLink(
+                    relation="AIR_MERGE",
+                    parent_uuid=host.track_uuid,
+                    event_time_s=round(tau, 3),
+                    backproj_dt_s=round(float(dt_fwd), 3),
+                    sep_dist_m=round(dist_m, 2),
+                    mahal_d2_3d=round(d2, 3),
+                    delta_v_mps=round(dv, 2),
+                    post_max_divergence_m=round(max_div if math.isfinite(max_div) else -1.0, 2),
+                )
     return best_link
 
 
@@ -745,7 +797,6 @@ def _estimate_takeoff_event(
     agl0 = float(x0[2] - u_g)
     sigma_u0 = math.sqrt(max(float(P0[2, 2]), 4.0))
 
-    # Estimate robust initial vertical rate over first min(5 steps, track)
     k_win = min(len(tr.timestamps_s) - 1, 4)
     if k_win >= 1 and (tr.timestamps_s[k_win] - t0) > 0.2:
         vu_est = float((tr.states_6d[k_win, 2] - x0[2]) / (tr.timestamps_s[k_win] - t0))
@@ -873,10 +924,6 @@ def _cluster_takeoff_and_landing_sites(
     verdicts: Sequence[TrackLifecycleVerdict],
     cluster_radius_m: float,
 ) -> List[Dict[str, Any]]:
-    """
-    Associate take-off and landing points to shared physical pad site_ids (SITE_01, SITE_02, ...)
-    purely for tactical reporting — intentionally NEVER merging or reconnecting separate tracks!
-    """
     events: List[Tuple[str, SurfaceEndpointEvent]] = []
     for v in verdicts:
         if not v.keep_track:
@@ -911,8 +958,8 @@ def _cluster_takeoff_and_landing_sites(
     site_summaries: List[Dict[str, Any]] = []
     for idx, cl in enumerate(clusters, 1):
         sid = f"SITE_{idx:02d}"
-        to_tracks = []
-        ldg_tracks = []
+        to_tracks: List[str] = []
+        ldg_tracks: List[str] = []
         for tr_uid, ev in cl["events"]:
             ev.site_id = sid
             if ev.event_type == "TAKEOFF":
@@ -940,33 +987,25 @@ def evaluate_topological_lifecycle_and_pruning(
     *,
     frame: Optional[Any] = None,
 ) -> Tuple[List[TrackLifecycleVerdict], List[Dict[str, Any]]]:
-    """
-    Classify every track's birth and death mechanism against DetectableRegionModel,
-    detect carrier air-splits / air-merges, acquire take-off & landing coordinates,
-    apply boundary-consistent topological Stage 3.5 pruning, and cluster launch/landing pads.
-    """
     cfg = region.cfg
+    if not tracks:
+        return [], []
+
+    t0_arr = np.array([float(tr.timestamps_s[0]) for tr in tracks], dtype=np.float64)
+    t1_arr = np.array([float(tr.timestamps_s[-1]) for tr in tracks], dtype=np.float64)
     verdicts: List[TrackLifecycleVerdict] = []
 
-    for tr in tracks:
-        t0, t1 = float(tr.timestamps_s[0]), float(tr.timestamps_s[-1])
+    for idx, tr in enumerate(tracks):
+        t0, t1 = float(t0_arr[idx]), float(t1_arr[idx])
         p0, p1 = tr.states_6d[0, :3], tr.states_6d[-1, :3]
         cov0 = region.query_coverage(p0, t0)
         cov1 = region.query_coverage(p1, t1)
 
         to_ev = _estimate_takeoff_event(tr, region, frame=frame)
         ldg_ev = _estimate_landing_event(tr, region, frame=frame)
-        split_lk = _detect_air_split_for_child(tr, tracks, cfg)
-        merge_lk = _detect_air_merge_for_child(tr, tracks, cfg)
+        split_lk = _detect_air_split_for_child(idx, tracks, t0_arr, t1_arr, cfg)
+        merge_lk = _detect_air_merge_for_child(idx, tracks, t0_arr, t1_arr, cfg)
 
-        # Priority order for physical birth classification:
-        #   1. Observed low-AGL TAKEOFF (informative even near episode start!)
-        #   2. EPISODE_START (already airborne at recording start)
-        #   3. AIR_SPLIT (launched from continuing parent track)
-        #   4. Extrapolated TAKEOFF (climbing from ground below radar horizon)
-        #   5. SENSOR_TURN_ON (sensor covering p0 just activated)
-        #   6. COVERAGE_ENTRY (at spatial range/sector/elevation boundary of D_hat)
-        #   7. MIDAIR_INTERIOR_ANOMALY (unexplained birth in empty mid-air inside active coverage!)
         if to_ev is not None and to_ev.method == "observed_low_agl":
             birth_mode = "TAKEOFF"
         elif t0 <= (region.ep_start_s + cfg.episode_boundary_tol_s):
@@ -984,7 +1023,6 @@ def evaluate_topological_lifecycle_and_pruning(
         else:
             birth_mode = "MIDAIR_INTERIOR_ANOMALY"
 
-        # Symmetric priority order for physical death classification
         if ldg_ev is not None and ldg_ev.method == "observed_low_agl":
             death_mode = "LANDING"
         elif t1 >= (region.ep_end_s - cfg.episode_boundary_tol_s):
@@ -1023,18 +1061,12 @@ def evaluate_topological_lifecycle_and_pruning(
                 keep = False
                 reason = "pruned_micro_fragment_below_4s_4hits"
         elif birth_valid ^ death_valid:
-            # One endpoint explained (e.g. took off, then lost in clutter), one unexplained mid-air
             if dur + 1e-9 < cfg.half_open_min_duration_s or hits < cfg.half_open_min_hits:
                 keep = False
-                reason = (
-                    "pruned_half_open_midair_birth"
-                    if not birth_valid
-                    else "pruned_half_open_midair_death"
-                )
+                reason = "pruned_half_open_midair_birth" if not birth_valid else "pruned_half_open_midair_death"
             else:
                 reason = "kept_long_half_open_track"
         else:
-            # BOTH birth AND death occurred in empty mid-air deep inside active detectable coverage!
             multi_sensor = len(tr.sensor_keys) >= 2
             if (
                 dur + 1e-9 < cfg.midair_both_min_duration_s
@@ -1080,21 +1112,12 @@ def validate_coverage_proxy_against_gt(
     *,
     hit_time_tol_s: float = 1.25,
 ) -> Dict[str, Any]:
-    """
-    Empirically test whether the detection-derived DetectableRegionModel D_hat(p, t) is a
-    faithful proxy for physical detectability on labeled Dronetag ground-truth episodes:
-      1. Measures actual sensor detection recall P(any physical sensor detection within +/-1.25 s)
-         across P_cov bins: low (<0.25), boundary ([0.25, 0.72)), interior (>=0.72).
-      2. Evaluates GT track birth/death classifications to check what fraction of true GT tracks
-         would ever look like MIDAIR_INTERIOR_ANOMALY.
-    """
     phys_ts = np.sort(
         np.array(
             [float(r[2]) for r in det_rows if any(tok in str(r[1]).upper() for tok in _PHYSICAL_SKIN_MODALITIES)],
             dtype=np.float64,
         )
     )
-
     bin_hits: Dict[str, List[int]] = {"outside_lt_0.25": [], "boundary_0.25_0.72": [], "interior_ge_0.72": []}
     gt_candidates: List[TrackCandidate] = []
 
@@ -1121,16 +1144,14 @@ def validate_coverage_proxy_against_gt(
             )
         )
 
-        # Subsample 1 Hz GT epochs every 2 steps for fast empirical coverage-bin recall audit
         for k in range(0, len(ts_s), 2):
             cov = region.query_coverage(pos[k], float(ts_s[k]))
             pc = float(cov["p_cov"])
             idx = int(np.searchsorted(phys_ts, ts_s[k]))
-            has_det = False
-            for ck in (idx - 1, idx):
-                if 0 <= ck < phys_ts.size and abs(float(phys_ts[ck]) - float(ts_s[k])) <= hit_time_tol_s:
-                    has_det = True
-                    break
+            has_det = any(
+                0 <= ck < phys_ts.size and abs(float(phys_ts[ck]) - float(ts_s[k])) <= hit_time_tol_s
+                for ck in (idx - 1, idx)
+            )
             bkey = (
                 "interior_ge_0.72"
                 if pc >= region.cfg.interior_cov_threshold
@@ -1142,20 +1163,19 @@ def validate_coverage_proxy_against_gt(
     gt_midair_both = sum(1 for v in gt_verdicts if (not v.birth_valid) and (not v.death_valid))
     gt_kept = sum(1 for v in gt_verdicts if v.keep_track)
 
-    recall_by_bin = {
-        k: {
-            "n_gt_epochs": len(v),
-            "empirical_sensor_activity_rate": round(float(np.mean(v)), 4) if v else None,
-        }
-        for k, v in bin_hits.items()
-    }
     return {
         "gt_tracks_evaluated": len(gt_verdicts),
         "gt_tracks_kept_by_topological_rule": int(gt_kept),
         "gt_tracks_with_both_ends_midair_anomaly": int(gt_midair_both),
         "gt_birth_modes": dict(pd.Series([v.birth_mode for v in gt_verdicts]).value_counts().items()) if gt_verdicts else {},
         "gt_death_modes": dict(pd.Series([v.death_mode for v in gt_verdicts]).value_counts().items()) if gt_verdicts else {},
-        "recall_by_p_cov_bin": recall_by_bin,
+        "recall_by_p_cov_bin": {
+            k: {
+                "n_gt_epochs": len(v),
+                "empirical_sensor_activity_rate": round(float(np.mean(v)), 4) if v else None,
+            }
+            for k, v in bin_hits.items()
+        },
     }
 
 
@@ -1169,17 +1189,11 @@ def plot_lifecycle_and_coverage_overview(
     *,
     slice_agl_m: float = 120.0,
     slice_time_s: Optional[float] = None,
+    max_annotated_tracks: int = 18,
 ) -> None:
-    """
-    Render a 2-panel diagnostic figure (180 DPI):
-      Panel A: 2D horizontal NEU map of P_cov(n, e) at altitude slice_agl_m, sensor poses & sectors,
-               surviving vs. pruned tracks, carrier air-split markers, and clustered TAKEOFF/LANDING pads.
-      Panel B: Altitude AGL vs. Time lifecycle timeline showing ground horizon, sensor turn-on markers,
-               take-off/landing ground extrapolations, carrier air-split branch, and pruned mid-air ghosts.
-    """
+    """Fast LineCollection-batched 2-panel diagnostic figure (sub-second even for 2,500+ tracks)."""
     t_eval = float(slice_time_s) if slice_time_s is not None else 0.5 * (region.ep_start_s + region.ep_end_s)
 
-    # Determine spatial plot bounds
     all_ne = []
     for env in region.envelopes.values():
         r_cap = min(env.r_global_q96_m, 3500.0)
@@ -1189,87 +1203,151 @@ def plot_lifecycle_and_coverage_overview(
         all_ne.append(tr.states_6d[:, :2])
     if all_ne:
         stacked = np.vstack([a.reshape(-1, 2) for a in all_ne])
-        e_min, e_max = float(np.min(stacked[:, 1])) - 150.0, float(np.max(stacked[:, 1])) + 150.0
-        n_min, n_max = float(np.min(stacked[:, 0])) - 150.0, float(np.max(stacked[:, 0])) + 150.0
+        e_min, e_max = float(np.clip(np.min(stacked[:, 1]) - 150.0, -6000.0, 6000.0)), float(np.clip(np.max(stacked[:, 1]) + 150.0, -6000.0, 6000.0))
+        n_min, n_max = float(np.clip(np.min(stacked[:, 0]) - 150.0, -6000.0, 6000.0)), float(np.clip(np.max(stacked[:, 0]) + 150.0, -6000.0, 6000.0))
     else:
         e_min, e_max, n_min, n_max = -2000.0, 2000.0, -2000.0, 2000.0
 
     grid_e = np.linspace(e_min, e_max, 85)
     grid_n = np.linspace(n_min, n_max, 85)
     EE, NN = np.meshgrid(grid_e, grid_n)
-    PC = np.zeros_like(EE)
-    for i in range(NN.shape[0]):
-        for j in range(NN.shape[1]):
-            u_pt = region.ground.ground_u_at(float(NN[i, j]), float(EE[i, j])) + slice_agl_m
-            PC[i, j] = region.query_coverage(np.array([NN[i, j], EE[i, j], u_pt]), t_eval)["p_cov"]
+    PC = region.query_p_cov_grid_2d(NN, EE, slice_agl_m=slice_agl_m, t_rel_s=t_eval)
 
-    fig, (ax_map, ax_alt) = plt.subplots(1, 2, figsize=(15.6, 6.6), constrained_layout=True)
+    fig, (ax_map, ax_alt) = plt.subplots(1, 2, figsize=(15.6, 6.6))
 
     cf = ax_map.contourf(EE, NN, PC, levels=np.linspace(0.0, 1.0, 11), cmap="Blues", alpha=0.45)
-    ax_map.contour(
-        EE, NN, PC,
-        levels=[region.cfg.interior_cov_threshold],
-        colors=["#1b4f72"],
-        linewidths=1.4,
-        linestyles="--",
-    )
+    if float(np.min(PC)) < region.cfg.interior_cov_threshold < float(np.max(PC)):
+        ax_map.contour(
+            EE, NN, PC,
+            levels=[region.cfg.interior_cov_threshold],
+            colors=["#1b4f72"],
+            linewidths=1.4,
+            linestyles="--",
+        )
     cbar = fig.colorbar(cf, ax=ax_map, shrink=0.84, pad=0.02)
     cbar.set_label(f"Detectable Coverage Proxy $P_{{\\mathrm{{cov}}}}$ @ {slice_agl_m:.0f}m AGL, t={t_eval:.0f}s")
 
     for env in region.envelopes.values():
-        ax_map.scatter(env.sensor_neu[1], env.sensor_neu[0], marker="^", s=95, color="#111111", zorder=6)
+        ax_map.scatter(env.sensor_neu[1], env.sensor_neu[0], marker="^", s=85, color="#111111", zorder=6)
         ax_map.annotate(
             env.sensor_key,
             (env.sensor_neu[1], env.sensor_neu[0]),
             xytext=(5, 5),
             textcoords="offset points",
-            fontsize=7.8,
+            fontsize=7.5,
             fontweight="bold",
         )
 
     v_by_uid = {v.track_uuid: v for v in verdicts}
-    used_labels: Set[str] = set()
-    placed_b_anchors: List[Tuple[float, float, int]] = []
-
-    def _lbl_once(lbl: str) -> Optional[str]:
-        if lbl in used_labels:
-            return None
-        used_labels.add(lbl)
-        return lbl
+    kept_map_segs, kept_alt_segs = [], []
+    split_map_segs, split_alt_segs = [], []
+    pruned_map_segs, pruned_alt_segs = [], []
+    pruned_end_ne, pruned_end_ta = [], []
+    to_ne, to_ta, to_ext_segs = [], [], []
+    ld_ne, ld_ta, ld_ext_segs = [], [], []
+    sp_ne, sp_ta = [], []
+    agl_by_uid: Dict[str, np.ndarray] = {}
 
     for tr in tracks:
         v = v_by_uid[tr.track_uuid]
         e_tr = tr.states_6d[:, 1]
         n_tr = tr.states_6d[:, 0]
-        agl_tr = np.array([region.ground.agl_m(tr.states_6d[k, :3]) for k in range(len(tr.timestamps_s))])
+        agl_tr = region.ground.agl_batch(tr.states_6d[:, :3])
+        agl_by_uid[tr.track_uuid] = agl_tr
 
-        if v.keep_track:
-            col = "#1e8449" if v.split_link is None else "#8e44ad"
-            lw = 2.1
-            ls = "-"
-            cat_lbl = "Kept carrier-split child" if v.split_link is not None else "Kept valid track"
-        else:
-            col = "#c0392b"
-            lw = 1.7
-            ls = "--"
-            cat_lbl = "Pruned mid-air/half-open anomaly"
+        if len(e_tr) >= 2:
+            seg_m = np.column_stack([e_tr, n_tr])
+            seg_a = np.column_stack([tr.timestamps_s, agl_tr])
+            if v.keep_track and v.split_link is not None:
+                split_map_segs.append(seg_m)
+                split_alt_segs.append(seg_a)
+            elif v.keep_track:
+                kept_map_segs.append(seg_m)
+                kept_alt_segs.append(seg_a)
+            else:
+                pruned_map_segs.append(seg_m)
+                pruned_alt_segs.append(seg_a)
 
-        ax_map.plot(e_tr, n_tr, color=col, lw=lw, ls=ls, label=_lbl_once(cat_lbl), zorder=4)
-        ax_alt.plot(tr.timestamps_s, agl_tr, color=col, lw=lw, ls=ls, label=_lbl_once(cat_lbl), zorder=4)
+        if v.keep_track and v.takeoff_event is not None:
+            to = v.takeoff_event
+            to_ne.append([float(to.pos_neu_m[1]), float(to.pos_neu_m[0])])
+            to_ta.append([float(to.timestamp_s), 0.0])
+            to_ext_segs.append(np.array([[to.timestamp_s, 0.0], [float(tr.timestamps_s[0]), float(agl_tr[0])]]))
+        if v.keep_track and v.landing_event is not None:
+            ld = v.landing_event
+            ld_ne.append([float(ld.pos_neu_m[1]), float(ld.pos_neu_m[0])])
+            ld_ta.append([float(ld.timestamp_s), 0.0])
+            ld_ext_segs.append(np.array([[float(tr.timestamps_s[-1]), float(agl_tr[-1])], [ld.timestamp_s, 0.0]]))
+        if v.split_link is not None:
+            sp_ne.append([float(e_tr[0]), float(n_tr[0])])
+            sp_ta.append([float(tr.timestamps_s[0]), float(agl_tr[0])])
+        if not v.keep_track:
+            pruned_end_ne.append([float(e_tr[0]), float(n_tr[0])])
+            pruned_end_ne.append([float(e_tr[-1]), float(n_tr[-1])])
+            pruned_end_ta.append([float(tr.timestamps_s[0]), float(agl_tr[0])])
+            pruned_end_ta.append([float(tr.timestamps_s[-1]), float(agl_tr[-1])])
 
-        short_tag = tr.track_uuid.split("_")[0]
-        mid_k = len(e_tr) // 2
+    if pruned_map_segs:
+        alpha_p = 0.28 if len(pruned_map_segs) > 40 else 0.75
+        ax_map.add_collection(LineCollection(pruned_map_segs, colors="#c0392b", linewidths=1.1, linestyles="--", alpha=alpha_p, zorder=3, label=f"Pruned anomalies ({len(pruned_map_segs)})"))
+        ax_alt.add_collection(LineCollection(pruned_alt_segs, colors="#c0392b", linewidths=1.1, linestyles="--", alpha=alpha_p, zorder=3, label=f"Pruned anomalies ({len(pruned_alt_segs)})"))
+    if kept_map_segs:
+        alpha_k = 0.55 if len(kept_map_segs) > 50 else 0.90
+        ax_map.add_collection(LineCollection(kept_map_segs, colors="#1e8449", linewidths=1.8, alpha=alpha_k, zorder=4, label=f"Kept valid tracks ({len(kept_map_segs)})"))
+        ax_alt.add_collection(LineCollection(kept_alt_segs, colors="#1e8449", linewidths=1.8, alpha=alpha_k, zorder=4, label=f"Kept valid tracks ({len(kept_alt_segs)})"))
+    if split_map_segs:
+        ax_map.add_collection(LineCollection(split_map_segs, colors="#8e44ad", linewidths=2.1, zorder=5, label=f"Kept carrier-split ({len(split_map_segs)})"))
+        ax_alt.add_collection(LineCollection(split_alt_segs, colors="#8e44ad", linewidths=2.1, zorder=5, label=f"Kept carrier-split ({len(split_alt_segs)})"))
+    if to_ext_segs:
+        ax_alt.add_collection(LineCollection(to_ext_segs, colors="#2ecc71", linewidths=1.4, linestyles=":", zorder=4))
+    if ld_ext_segs:
+        ax_alt.add_collection(LineCollection(ld_ext_segs, colors="#e67e22", linewidths=1.4, linestyles=":", zorder=4))
+
+    if pruned_end_ne and len(pruned_end_ne) <= 400:
+        p_ne = np.asarray(pruned_end_ne)
+        p_ta = np.asarray(pruned_end_ta)
+        ax_map.scatter(p_ne[:, 0], p_ne[:, 1], marker="x", s=28, color="#c0392b", alpha=0.55, zorder=5)
+        ax_alt.scatter(p_ta[:, 0], p_ta[:, 1], marker="x", s=28, color="#c0392b", alpha=0.55, zorder=5)
+    if to_ne:
+        arr = np.asarray(to_ne); arr_t = np.asarray(to_ta)
+        ax_map.scatter(arr[:, 0], arr[:, 1], marker="P", s=85, color="#2ecc71", edgecolors="#111", zorder=7, label="Take-off point")
+        ax_alt.scatter(arr_t[:, 0], arr_t[:, 1], marker="P", s=80, color="#2ecc71", edgecolors="#111", zorder=7, label="Take-off point")
+    if ld_ne:
+        arr = np.asarray(ld_ne); arr_t = np.asarray(ld_ta)
+        ax_map.scatter(arr[:, 0], arr[:, 1], marker="X", s=85, color="#e67e22", edgecolors="#111", zorder=7, label="Landing point")
+        ax_alt.scatter(arr_t[:, 0], arr_t[:, 1], marker="X", s=80, color="#e67e22", edgecolors="#111", zorder=7, label="Landing point")
+    if sp_ne:
+        arr = np.asarray(sp_ne); arr_t = np.asarray(sp_ta)
+        ax_map.scatter(arr[:, 0], arr[:, 1], marker="*", s=135, color="#8e44ad", edgecolors="#111", zorder=8, label="In-air split point")
+        ax_alt.scatter(arr_t[:, 0], arr_t[:, 1], marker="*", s=130, color="#8e44ad", edgecolors="#111", zorder=8, label="In-air split point")
+
+    # Annotate only top-K priority tracks so text layout stays readable and instant
+    ranked_tracks = sorted(
+        tracks,
+        key=lambda t: (
+            v_by_uid[t.track_uuid].split_link is not None,
+            v_by_uid[t.track_uuid].keep_track,
+            t.duration_s,
+        ),
+        reverse=True,
+    )[:max_annotated_tracks]
+
+    placed_b_anchors: List[Tuple[float, float, int]] = []
+    for tr in ranked_tracks:
+        v = v_by_uid[tr.track_uuid]
+        col = "#8e44ad" if (v.keep_track and v.split_link is not None) else ("#1e8449" if v.keep_track else "#c0392b")
+        short_tag = tr.track_uuid.split("-")[0][:6] if "-" in tr.track_uuid else tr.track_uuid.split("_")[0]
+        mid_k = len(tr.timestamps_s) // 2
+        agl_tr = agl_by_uid[tr.track_uuid]
         ax_map.annotate(
             short_tag,
-            (float(e_tr[mid_k]), float(n_tr[mid_k])),
+            (float(tr.states_6d[mid_k, 1]), float(tr.states_6d[mid_k, 0])),
             xytext=(4, 4),
             textcoords="offset points",
-            fontsize=8.0,
+            fontsize=7.5,
             color=col,
             fontweight="bold",
-            bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.72),
         )
-        # Stagger Panel B label anchor along track to avoid mid-panel label collisions
         frac_anchor = 0.18 + 0.64 * ((len(placed_b_anchors) * 0.37) % 1.0)
         anc_k = min(len(tr.timestamps_s) - 1, max(0, int(round(frac_anchor * (len(tr.timestamps_s) - 1)))))
         tx_b, ty_b = float(tr.timestamps_s[anc_k]), float(agl_tr[anc_k])
@@ -1286,85 +1364,67 @@ def plot_lifecycle_and_coverage_overview(
             xytext=(0, dy_pts),
             textcoords="offset points",
             ha="center",
-            fontsize=6.8,
+            fontsize=6.6,
             color=col,
             fontweight="bold",
-            bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.78),
         )
 
-        if v.keep_track and v.takeoff_event is not None:
-            to = v.takeoff_event
-            ax_map.scatter(to.pos_neu_m[1], to.pos_neu_m[0], marker="P", s=95, color="#2ecc71", edgecolors="#111", zorder=7, label=_lbl_once("Take-off point"))
-            ax_alt.plot([to.timestamp_s, float(tr.timestamps_s[0])], [0.0, float(agl_tr[0])], ":", color="#2ecc71", lw=1.6)
-            ax_alt.scatter(to.timestamp_s, 0.0, marker="P", s=85, color="#2ecc71", edgecolors="#111", zorder=7, label=_lbl_once("Take-off point"))
-
-        if v.keep_track and v.landing_event is not None:
-            ld = v.landing_event
-            ax_map.scatter(ld.pos_neu_m[1], ld.pos_neu_m[0], marker="X", s=95, color="#e67e22", edgecolors="#111", zorder=7, label=_lbl_once("Landing point"))
-            ax_alt.plot([float(tr.timestamps_s[-1]), ld.timestamp_s], [float(agl_tr[-1]), 0.0], ":", color="#e67e22", lw=1.6)
-            ax_alt.scatter(ld.timestamp_s, 0.0, marker="X", s=85, color="#e67e22", edgecolors="#111", zorder=7, label=_lbl_once("Landing point"))
-
-        if v.split_link is not None:
-            ax_map.scatter(e_tr[0], n_tr[0], marker="*", s=145, color="#8e44ad", edgecolors="#111", zorder=8, label=_lbl_once("In-air split point"))
-            ax_alt.scatter(float(tr.timestamps_s[0]), float(agl_tr[0]), marker="*", s=135, color="#8e44ad", edgecolors="#111", zorder=8, label=_lbl_once("In-air split point"))
-
-        if not v.keep_track:
-            ax_map.scatter([e_tr[0], e_tr[-1]], [n_tr[0], n_tr[-1]], marker="x", s=55, color="#c0392b", zorder=6)
-            ax_alt.scatter([float(tr.timestamps_s[0]), float(tr.timestamps_s[-1])], [float(agl_tr[0]), float(agl_tr[-1])], marker="x", s=55, color="#c0392b", zorder=6)
-
-    for st in sites:
+    for st in sites[:20]:
         circle = plt.Circle(
             (float(st["center_e_m"]), float(st["center_n_m"])),
             region.cfg.pad_cluster_radius_m,
             fill=False,
             ec="#d35400",
             ls=":",
-            lw=1.5,
+            lw=1.4,
         )
         ax_map.add_patch(circle)
         ax_map.annotate(
             f"{st['site_id']} (TO={st['takeoff_count']}, LDG={st['landing_count']})",
             (float(st["center_e_m"]), float(st["center_n_m"])),
-            xytext=(6, 8),
+            xytext=(5, 6),
             textcoords="offset points",
-            fontsize=7.5,
+            fontsize=7.2,
             fontweight="bold",
             color="#a04000",
         )
 
+    ax_map.set_xlim(e_min, e_max)
+    ax_map.set_ylim(n_min, n_max)
     ax_map.set_xlabel("East (m)")
     ax_map.set_ylabel("North (m)")
     ax_map.set_title("A. Spatial Detectable Proxy $P_{\\mathrm{cov}}$, Lifecycle Endpoints & Pads")
     ax_map.set_aspect("equal", adjustable="box")
     ax_map.grid(alpha=0.28)
-    ax_map.legend(fontsize=7.6, loc="lower right")
+    ax_map.legend(fontsize=7.5, loc="lower right")
 
+    ax_alt.set_xlim(region.ep_start_s - 15.0, region.ep_end_s + 15.0)
     ax_alt.axhline(0.0, color="#5d4037", lw=1.6, label="Ground surface (0 m AGL)")
-    ax_alt.axhspan(0.0, region.cfg.direct_surface_agl_m, color="#a5d6a7", alpha=0.22, label=f"Direct surface band (<={region.cfg.direct_surface_agl_m:.0f}m)")
+    ax_alt.axhspan(0.0, region.cfg.direct_surface_agl_m, color="#a5d6a7", alpha=0.22, label=f"Direct surface (<={region.cfg.direct_surface_agl_m:.0f}m)")
+    used_turn_lbls: Set[str] = set()
     for env in region.envelopes.values():
         for t_on, _ in env.active_intervals_s:
             if t_on > region.ep_start_s + region.cfg.episode_boundary_tol_s:
-                ax_alt.axvline(t_on, color="#2980b9", ls=":", lw=1.4, label=_lbl_once(f"{env.sensor_key} turn-on ({t_on:.0f}s)"))
+                lbl = f"{env.sensor_key} turn-on ({t_on:.0f}s)"
+                ax_alt.axvline(t_on, color="#2980b9", ls=":", lw=1.3, label=None if lbl in used_turn_lbls else lbl)
+                used_turn_lbls.add(lbl)
 
     ax_alt.set_xlabel("Episode Time (s)")
     ax_alt.set_ylabel("Height Above Ground Level — AGL (m)")
     ax_alt.set_title("B. Altitude-Time Lifecycle, Surface Extrapolations & Mid-Air Pruning")
     ax_alt.grid(alpha=0.3)
-    ax_alt.legend(fontsize=7.6, loc="upper right")
+    ax_alt.legend(fontsize=7.5, loc="upper right")
 
-    fig.suptitle(title, fontsize=13, fontweight="bold")
+    fig.suptitle(title, fontsize=12.5, fontweight="bold")
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.95])
     fig.savefig(out_path, dpi=180)
     plt.close(fig)
 
 
-def verdicts_to_dataframe(
-    verdicts: Sequence[TrackLifecycleVerdict],
-) -> pd.DataFrame:
+def verdicts_to_dataframe(verdicts: Sequence[TrackLifecycleVerdict]) -> pd.DataFrame:
     rows: List[Dict[str, Any]] = []
     for v in verdicts:
-        to = v.takeoff_event
-        ld = v.landing_event
-        sp = v.split_link
+        to, ld, sp = v.takeoff_event, v.landing_event, v.split_link
         rows.append({
             "track_uuid": v.track_uuid,
             "keep_track": v.keep_track,
@@ -1416,141 +1476,393 @@ def _project_meas_3d_for_coverage(m: Any) -> Optional[np.ndarray]:
     return None
 
 
-def _run_on_campaign_dataset(input_path: str, out_dir: Path, cfg: LifecycleConfig) -> None:
+def _auto_find_model_params(explicit_path: Optional[str]) -> Optional[Path]:
+    if explicit_path:
+        p = Path(explicit_path)
+        return p if p.is_file() else None
+    search_roots = [Path.cwd(), _ROOT, _ROOT.parent]
+    rel_candidates = [
+        "trained_model_params.json",
+        "output_both/trained_model_params.json",
+        "output_pre/trained_model_params.json",
+        "output/trained_model_params.json",
+    ]
+    for base in search_roots:
+        for rel in rel_candidates:
+            cand = base / rel
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _load_cal_map_for_scenario(raw_artifact_json: Optional[Mapping[str, Any]], scenario_id: int) -> Dict[str, Any]:
+    if not raw_artifact_json:
+        return {}
+    g_cal = raw_artifact_json.get("global_cal_params") or raw_artifact_json.get("cal_params") or {}
+    ps_cal = raw_artifact_json.get("per_scenario_cal_params") or {}
+    return resolve_episode_cal_params(g_cal, ps_cal, scenario_id=scenario_id)
+
+
+def _load_candidates_from_csv(
+    csv_path: Path,
+    frame: Any,
+    t0_ns: int,
+    friendly_serials: Set[str],
+    min_uas_conf: float,
+) -> List[TrackCandidate]:
+    """Reconstruct TrackCandidates directly from run_pipeline.py's exported .candidates.csv / .csv."""
+    df = pd.read_csv(csv_path)
+    if df.empty or "track_id" not in df.columns:
+        return []
+
+    if "timestamp_ns" in df.columns:
+        ts_ns_all = df["timestamp_ns"].to_numpy(dtype=np.int64)
+    elif "unix_timestamp" in df.columns:
+        ts_ns_all = np.round(df["unix_timestamp"].to_numpy(dtype=np.float64) * 1e6).astype(np.int64)
+    else:
+        ts_ns_all = pd.to_datetime(df["timestamp"], utc=True).dt.as_unit("ns").astype("int64").to_numpy()
+    df = df.assign(_ts_ns=ts_ns_all)
+
+    cands: List[TrackCandidate] = []
+    for uid, grp in df.groupby("track_id", sort=False):
+        g = grp.sort_values("_ts_ns").drop_duplicates(subset=["_ts_ns"], keep="last")
+        if len(g) < 2:
+            continue
+        uas_c = float(g["uas_confidence"].iloc[-1]) if "uas_confidence" in g.columns else float(g["classification_confidence"].iloc[-1])
+        if uas_c < min_uas_conf:
+            continue
+
+        ts_s = (g["_ts_ns"].to_numpy(dtype=np.int64) - t0_ns) * 1e-9
+        if all(c in g.columns for c in ("n_m", "e_m", "u_m")):
+            pos = g[["n_m", "e_m", "u_m"]].to_numpy(dtype=np.float64)
+        else:
+            lla = g[["latitude", "longitude", "altitude_m"]].to_numpy(dtype=np.float64)
+            pos = np.asarray(frame.lla_to_neu(lla), dtype=np.float64).reshape(-1, 3)
+
+        if all(c in g.columns for c in ("vn_mps", "ve_mps", "vu_mps")):
+            vel = g[["vn_mps", "ve_mps", "vu_mps"]].to_numpy(dtype=np.float64)
+        else:
+            vel = np.zeros_like(pos)
+            dt = np.diff(ts_s)
+            valid_dt = np.maximum(dt, 1e-2)[:, None]
+            seg_v = np.diff(pos, axis=0) / valid_dt
+            vel[0] = seg_v[0]
+            vel[-1] = seg_v[-1]
+            if len(pos) > 2:
+                vel[1:-1] = 0.5 * (seg_v[:-1] + seg_v[1:])
+
+        covs_6d = np.tile(np.diag([25.0, 25.0, 36.0, 4.0, 4.0, 4.0]), (len(ts_s), 1, 1))
+        if all(c in g.columns for c in ("C_nn", "C_ee", "C_uu")):
+            covs_6d[:, 0, 0] = np.maximum(g["C_nn"].to_numpy(dtype=np.float64), 1.0)
+            covs_6d[:, 1, 1] = np.maximum(g["C_ee"].to_numpy(dtype=np.float64), 1.0)
+            covs_6d[:, 2, 2] = np.maximum(g["C_uu"].to_numpy(dtype=np.float64), 1.0)
+
+        sn = str(g["serial_number"].iloc[-1]) if "serial_number" in g.columns else "Unknown"
+        cls_name = str(g["classification"].iloc[-1]) if "classification" in g.columns else "Unknown"
+        id_name = str(g["identity"].iloc[-1]) if "identity" in g.columns else "Unknown"
+        is_coop = (sn.strip().upper() in friendly_serials) or (id_name.strip() == "Friendly" and sn.strip().lower() not in ("", "unknown", "not applicable", "nan"))
+
+        cands.append(
+            TrackCandidate(
+                track_uuid=str(uid),
+                timestamps_s=ts_s,
+                states_6d=np.hstack([pos, vel]),
+                covs_6d=covs_6d,
+                hit_count=len(ts_s),
+                is_cooperative=is_coop,
+                has_friendly_serial=(sn.strip().upper() in friendly_serials),
+                uas_confidence=uas_c,
+                classification=cls_name,
+                serial_number=sn,
+            )
+        )
+    return cands
+
+
+def _run_on_campaign_dataset(
+    input_path: str,
+    out_dir: Path,
+    cfg: LifecycleConfig,
+    *,
+    model_params_path: Optional[str] = None,
+    candidates_dir: Optional[str] = None,
+    episodes_filter: Optional[Set[str]] = None,
+    min_uas_conf: float = 0.0,
+    skip_calibration: bool = False,
+) -> None:
     if not _PIPELINE_OK:
         raise RuntimeError("Project Meridian stage1/stage2/stage3 packages are required for --input dataset audit.")
     out_dir.mkdir(parents=True, exist_ok=True)
-    descs = discover_episodes(input_path, allow_single_episode_fallback=False)
+    t_ global_start = time.perf_counter()
+
+    descs = discover_episodes(input_path, allow_single_episode_fallback=True)
     labeled = [d for d in descs if d.has_ground_truth]
     target_descs = labeled if labeled else descs
+    if episodes_filter:
+        target_descs = [d for d in target_descs if d.episode_id in episodes_filter]
+        if not target_descs:
+            raise ValueError(f"No episodes matched --episodes={sorted(episodes_filter)}")
 
-    episodes = [ingest_episode(d, mode="train" if d.has_ground_truth else "test") for d in target_descs]
     pre_cfg = PreprocessConfig(enable_domain_gate=True, enable_utility_pruning=True)
     trk_cfg = TrackerConfig(smoothing_mode="none")
-    artifact = train_model_on_episodes([e for e in episodes if e.non_empty_gt_tracks], pre_cfg, trk_cfg) if labeled else None
 
+    resolved_mp = _auto_find_model_params(model_params_path)
+    raw_art_json: Optional[Dict[str, Any]] = None
+    if resolved_mp is not None:
+        print(f"[Cal] Loaded existing calibration parameters from {resolved_mp} (0.0s, skipped re-training!)", flush=True)
+        raw_art_json = json.loads(resolved_mp.read_text(encoding="utf-8"))
+
+    cand_root = Path(candidates_dir) if candidates_dir else None
     summary_rows: List[Dict[str, Any]] = []
-    for ep in episodes:
-        cal = artifact.cal_params_for_scenario(ep.scenario_id) if artifact is not None else {}
-        meas, rep = sanitize_and_harmonize(ep.measurements, ep.frame, cfg=pre_cfg)
-        if cal:
-            apply_calibration_to_measurements(meas, cal, only_significant=True, fill_missing_R=True)
-        meas, rep = score_and_mask_clutter(meas, cfg=pre_cfg, report=rep)
-        friendly_serials = {
-            normalize_friendly_serial(sn).strip().upper()
-            for sn in (getattr(getattr(ep, "friend_priors", None), "serial_numbers", ()) or ())
-            if normalize_friendly_serial(sn).strip()
-        }
-        meas, _ = prune_low_utility_outliers(meas, frame=ep.frame, friendly_serials=friendly_serials)
 
-        if not meas:
-            continue
-        t0_ns = min(m.timestamp_ns for m in meas)
-        t_end_s = (max(m.timestamp_ns for m in meas) - t0_ns) * 1e-9
-
-        det_rows: List[Tuple[str, str, float, np.ndarray, np.ndarray]] = []
-        home_pts: List[np.ndarray] = []
-        for m in meas:
-            if m.is_quarantined:
-                continue
-            p3 = _project_meas_3d_for_coverage(m)
-            if p3 is None:
-                continue
-            if "home_ground_station" in (m.preprocess_flags or ()):
-                home_pts.append(p3)
-                continue
-            skey = f"{(m.team or '').strip().upper()}_{(m.canonical_sensor_id or m.sensor_id or '').strip().upper()}"
-            det_rows.append((skey, str(m.modality or ""), (m.timestamp_ns - t0_ns) * 1e-9, m.sensor_neu, p3))
-
-        region = fit_detectable_region_from_detections(
-            det_rows,
-            t0_ns=t0_ns,
-            ep_start_s=0.0,
-            ep_end_s=t_end_s,
-            home_pts_neu=np.vstack(home_pts) if home_pts else None,
-            cfg=cfg,
+    with ExitStack() as stack:
+        shared_zf = (
+            stack.enter_context(zipfile.ZipFile(target_descs[0].root_path, "r"))
+            if (target_descs and target_descs[0].is_zip)
+            else None
         )
 
-        trk = MultiTargetTracker(cfg=trk_cfg, cal_params=cal, friendly_priors=ep.friend_priors)
-        for _, batch in group_measurements_into_scans(meas, scan_window_ns=trk_cfg.scan_window_ns):
-            trk.process_scan(batch)
-        raw_frags = trk.finish()
+        # Lightweight NLLS-only calibration fallback (NO Stage 3 / Stage 3.5 threshold-sweep pass!)
+        learned_per_scen: Dict[int, Dict[str, Any]] = {}
+        learned_global: Dict[str, Any] = {}
+        if raw_art_json is None and (not skip_calibration) and labeled and cand_root is None:
+            t_cal0 = time.perf_counter()
+            split = split_labeled_episodes(labeled, val_ratio=0.25 if len(labeled) >= 4 else 0.0)
+            print(f"[Cal] No trained_model_params.json found; fitting fast NLLS sensor calibration on {[d.episode_id for d in split.train_descriptors]} ...", flush=True)
+            per_ep_cals = []
+            by_scen_cals: Dict[int, List[Dict[str, Any]]] = {}
+            for td in split.train_descriptors:
+                ep_tr = ingest_episode(td, mode="train", zf=shared_zf) if shared_zf is not None else ingest_episode(td, mode="train")
+                san_tr, _ = sanitize_and_harmonize(ep_tr.measurements, ep_tr.frame, cfg=pre_cfg)
+                c_dict = calibrate_sensors_against_gt(san_tr, ep_tr.non_empty_gt_tracks, ep_tr.frame)
+                per_ep_cals.append(c_dict)
+                by_scen_cals.setdefault(td.scenario_id, []).append(c_dict)
+            learned_global = pool_calibration_dicts(per_ep_cals)
+            learned_per_scen = {sid: pool_calibration_dicts(c_list) for sid, c_list in by_scen_cals.items()}
+            print(f"[Cal] Finished fast NLLS calibration in {time.perf_counter() - t_cal0:.1f}s", flush=True)
 
-        cands: List[TrackCandidate] = []
-        for f in raw_frags:
-            if not bool(getattr(f, "confirmed", True)):
+        for ep_idx, desc in enumerate(target_descs, 1):
+            t_ep0 = time.perf_counter()
+            print(f"\n[{ep_idx}/{len(target_descs)}] Auditing {desc.episode_id} ...", flush=True)
+
+            ep = (
+                ingest_episode(desc, mode="train" if desc.has_ground_truth else "test", zf=shared_zf)
+                if shared_zf is not None
+                else ingest_episode(desc, mode="train" if desc.has_ground_truth else "test")
+            )
+            t_ing = time.perf_counter()
+
+            if raw_art_json is not None:
+                cal = _load_cal_map_for_scenario(raw_art_json, ep.scenario_id)
+            elif learned_global or learned_per_scen:
+                cal = resolve_episode_cal_params(learned_global, learned_per_scen, scenario_id=ep.scenario_id)
+            else:
+                cal = {}
+
+            meas, rep = sanitize_and_harmonize(ep.measurements, ep.frame, cfg=pre_cfg)
+            if cal:
+                apply_calibration_to_measurements(meas, cal, only_significant=True, fill_missing_R=True)
+            meas, rep = score_and_mask_clutter(meas, cfg=pre_cfg, report=rep)
+            friendly_serials = {
+                normalize_friendly_serial(sn).strip().upper()
+                for sn in (getattr(getattr(ep, "friend_priors", None), "serial_numbers", ()) or ())
+                if normalize_friendly_serial(sn).strip()
+            }
+            meas, _ = prune_low_utility_outliers(
+                meas,
+                frame=ep.frame,
+                k_nn=pre_cfg.utility_k_nn,
+                v_ref_mps=pre_cfg.utility_v_ref_mps,
+                iso_min_dist_m=pre_cfg.utility_iso_min_dist_m,
+                iso_quantile=pre_cfg.utility_iso_quantile,
+                corridor_dt_s=pre_cfg.utility_corridor_dt_s,
+                corridor_vmax_mps=pre_cfg.utility_corridor_vmax_mps,
+                corridor_vu_max_mps=pre_cfg.utility_corridor_vu_max_mps,
+                corridor_d0_m=pre_cfg.utility_corridor_d0_m,
+                corridor_u0_m=pre_cfg.utility_corridor_u0_m,
+                min_corridor_neighbors=pre_cfg.utility_min_corridor_neighbors,
+                friendly_serials=friendly_serials,
+            )
+            t_s2 = time.perf_counter()
+            if not meas:
+                print(f"  [Skip] No post-Stage-2 measurements in {ep.episode_id}", flush=True)
                 continue
-            ts_f = (np.asarray(f.timestamps_ns, dtype=np.int64) - t0_ns) * 1e-9
-            st_f = np.asarray(f.states_7d, dtype=np.float64)[:, :6]
-            cv_f = np.asarray(f.covs_7d, dtype=np.float64)[:, :6, :6]
-            attrs = getattr(f, "attrs", None)
-            sn = str(getattr(attrs, "serial_number", "Unknown")) if attrs is not None else "Unknown"
-            n_hits = sum(1 for m in (getattr(f, "measurements", []) or []) if "is_frozen_hold" not in getattr(m, "preprocess_flags", ()))
-            cands.append(
-                TrackCandidate(
-                    track_uuid=str(f.track_uuid),
-                    timestamps_s=ts_f,
-                    states_6d=st_f,
-                    covs_6d=cv_f,
-                    hit_count=max(n_hits, len(ts_f)),
-                    is_cooperative=bool(getattr(f, "is_cooperative", False)),
-                    has_friendly_serial=(sn.strip().upper() in friendly_serials),
-                    uas_confidence=float(getattr(f, "uas_confidence", 0.85)),
-                    sensor_keys=set(getattr(f, "sensor_keys", ()) or ()),
-                    classification=str(getattr(attrs, "classification", "Unknown")) if attrs is not None else "Unknown",
-                    serial_number=sn,
-                )
+
+            t0_ns = min(m.timestamp_ns for m in meas)
+            t_end_s = (max(m.timestamp_ns for m in meas) - t0_ns) * 1e-9
+
+            det_rows: List[Tuple[str, str, float, np.ndarray, np.ndarray]] = []
+            home_pts: List[np.ndarray] = []
+            for m in meas:
+                if m.is_quarantined:
+                    continue
+                p3 = _project_meas_3d_for_coverage(m)
+                if p3 is None:
+                    continue
+                if "home_ground_station" in (m.preprocess_flags or ()):
+                    home_pts.append(p3)
+                    continue
+                skey = f"{(m.team or '').strip().upper()}_{(m.canonical_sensor_id or m.sensor_id or '').strip().upper()}"
+                det_rows.append((skey, str(m.modality or ""), (m.timestamp_ns - t0_ns) * 1e-9, m.sensor_neu, p3))
+
+            region = fit_detectable_region_from_detections(
+                det_rows,
+                t0_ns=t0_ns,
+                ep_start_s=0.0,
+                ep_end_s=t_end_s,
+                home_pts_neu=np.vstack(home_pts) if home_pts else None,
+                cfg=cfg,
+            )
+            t_cov = time.perf_counter()
+            print(
+                f"  Stage 1+2: {len(meas):,} kept meas ({t_s2 - t_ep0:.1f}s) | "
+                f"Fitted {len(region.envelopes)} physical sensor envelopes ({t_cov - t_s2:.2f}s)",
+                flush=True,
             )
 
-        verdicts, sites = evaluate_topological_lifecycle_and_pruning(cands, region, frame=ep.frame)
-        v_df = verdicts_to_dataframe(verdicts)
-        v_df.to_csv(out_dir / f"{ep.episode_id}.lifecycle_events.csv", index=False)
-        (out_dir / f"{ep.episode_id}.sites.json").write_text(json.dumps(sites, indent=2), encoding="utf-8")
+            # Fast path: load pre-computed tracks from --candidates-dir if available
+            cand_csv: Optional[Path] = None
+            if cand_root is not None:
+                for pat in (
+                    f"{ep.episode_id}.candidates.csv",
+                    f"{ep.episode_id}_both.candidates.csv",
+                    f"{ep.episode_id}_pre.candidates.csv",
+                    f"{ep.episode_id}.csv",
+                ):
+                    p_try = cand_root / pat
+                    if p_try.is_file():
+                        cand_csv = p_try
+                        break
 
-        gt_val = validate_coverage_proxy_against_gt(ep.non_empty_gt_tracks, det_rows, region) if ep.non_empty_gt_tracks else {}
-        (out_dir / f"{ep.episode_id}.coverage_validation.json").write_text(json.dumps(gt_val, indent=2), encoding="utf-8")
+            cands: List[TrackCandidate] = []
+            if cand_csv is not None:
+                cands = _load_candidates_from_csv(cand_csv, ep.frame, t0_ns, friendly_serials, min_uas_conf)
+                t_trk = time.perf_counter()
+                print(f"  Loaded {len(cands)} tracks from {cand_csv.name} ({t_trk - t_cov:.2f}s)", flush=True)
+            else:
+                trk = MultiTargetTracker(cfg=trk_cfg, cal_params=cal, friendly_priors=ep.friend_priors)
+                scans = group_measurements_into_scans(meas, scan_window_ns=trk_cfg.scan_window_ns)
+                n_scans = len(scans)
+                step_log = max(1, n_scans // 5)
+                for s_idx, (_, batch) in enumerate(scans, 1):
+                    trk.process_scan(batch)
+                    if s_idx % step_log == 0 or s_idx == n_scans:
+                        print(
+                            f"    Stage 3 scan {s_idx:,}/{n_scans:,} ({100.0 * s_idx / max(n_scans, 1):.0f}%) "
+                            f"| active_tracks={len(trk.tracks)} | elapsed={time.perf_counter() - t_cov:.1f}s",
+                            flush=True,
+                        )
+                raw_frags = trk.finish()
+                for f in raw_frags:
+                    if not bool(getattr(f, "confirmed", True)):
+                        continue
+                    u_conf = float(getattr(f, "uas_confidence", 0.85))
+                    if u_conf < min_uas_conf:
+                        continue
+                    ts_f = (np.asarray(f.timestamps_ns, dtype=np.int64) - t0_ns) * 1e-9
+                    if ts_f.size < 2:
+                        continue
+                    st_f = np.asarray(f.states_7d, dtype=np.float64)[:, :6]
+                    cv_f = np.asarray(f.covs_7d, dtype=np.float64)[:, :6, :6]
+                    attrs = getattr(f, "attrs", None)
+                    sn = str(getattr(attrs, "serial_number", "Unknown")) if attrs is not None else "Unknown"
+                    n_hits = sum(
+                        1 for m in (getattr(f, "measurements", []) or [])
+                        if "is_frozen_hold" not in getattr(m, "preprocess_flags", ())
+                    )
+                    cands.append(
+                        TrackCandidate(
+                            track_uuid=str(f.track_uuid),
+                            timestamps_s=ts_f,
+                            states_6d=st_f,
+                            covs_6d=cv_f,
+                            hit_count=max(n_hits, len(ts_f)),
+                            is_cooperative=bool(getattr(f, "is_cooperative", False)),
+                            has_friendly_serial=(sn.strip().upper() in friendly_serials),
+                            uas_confidence=u_conf,
+                            sensor_keys=set(getattr(f, "sensor_keys", ()) or ()),
+                            classification=str(getattr(attrs, "classification", "Unknown")) if attrs is not None else "Unknown",
+                            serial_number=sn,
+                        )
+                    )
+                t_trk = time.perf_counter()
 
-        plot_lifecycle_and_coverage_overview(
-            region,
-            cands,
-            verdicts,
-            sites,
-            out_dir / f"{ep.episode_id}.lifecycle_overview.png",
-            f"{ep.display_name} — Detectable Proxy, Splits, Take-Off/Landing & Topological Pruning",
-        )
-        n_kept = sum(1 for v in verdicts if v.keep_track)
-        n_to = sum(1 for v in verdicts if v.keep_track and v.takeoff_event is not None)
-        n_ld = sum(1 for v in verdicts if v.keep_track and v.landing_event is not None)
-        n_sp = sum(1 for v in verdicts if v.keep_track and v.split_link is not None)
-        summary_rows.append({
-            "episode_id": ep.episode_id,
-            "physical_sensors_modeled": len(region.envelopes),
-            "confirmed_tracks_in": len(verdicts),
-            "tracks_kept": n_kept,
-            "tracks_pruned": len(verdicts) - n_kept,
-            "takeoffs_reported": n_to,
-            "landings_reported": n_ld,
-            "air_splits_detected": n_sp,
-            "clustered_pads": len(sites),
-            "gt_tracks": gt_val.get("gt_tracks_evaluated", 0),
-            "gt_midair_false_anomalies": gt_val.get("gt_tracks_with_both_ends_midair_anomaly", 0),
-        })
+            verdicts, sites = evaluate_topological_lifecycle_and_pruning(cands, region, frame=ep.frame)
+            v_df = verdicts_to_dataframe(verdicts)
+            v_df.to_csv(out_dir / f"{ep.episode_id}.lifecycle_events.csv", index=False)
+            (out_dir / f"{ep.episode_id}.sites.json").write_text(json.dumps(sites, indent=2), encoding="utf-8")
+
+            gt_val = validate_coverage_proxy_against_gt(ep.non_empty_gt_tracks, det_rows, region) if ep.non_empty_gt_tracks else {}
+            (out_dir / f"{ep.episode_id}.coverage_validation.json").write_text(json.dumps(gt_val, indent=2), encoding="utf-8")
+            t_eval = time.perf_counter()
+
+            plot_lifecycle_and_coverage_overview(
+                region,
+                cands,
+                verdicts,
+                sites,
+                out_dir / f"{ep.episode_id}.lifecycle_overview.png",
+                f"{ep.display_name} — Detectable Proxy, Splits, Take-Off/Landing & Topological Pruning",
+            )
+            t_plt = time.perf_counter()
+
+            n_kept = sum(1 for v in verdicts if v.keep_track)
+            n_to = sum(1 for v in verdicts if v.keep_track and v.takeoff_event is not None)
+            n_ld = sum(1 for v in verdicts if v.keep_track and v.landing_event is not None)
+            n_sp = sum(1 for v in verdicts if v.keep_track and v.split_link is not None)
+            print(
+                f"  Lifecycle ({t_eval - t_trk:.2f}s) + Plot ({t_plt - t_eval:.2f}s): "
+                f"in={len(verdicts)} -> kept={n_kept}, pruned={len(verdicts) - n_kept} | "
+                f"TO={n_to}, LDG={n_ld}, splits={n_sp}, pads={len(sites)} | "
+                f"GT_midair_false_anom={gt_val.get('gt_tracks_with_both_ends_midair_anomaly', 0)}/{gt_val.get('gt_tracks_evaluated', 0)}",
+                flush=True,
+            )
+            summary_rows.append({
+                "episode_id": ep.episode_id,
+                "physical_sensors_modeled": len(region.envelopes),
+                "confirmed_tracks_in": len(verdicts),
+                "tracks_kept": n_kept,
+                "tracks_pruned": len(verdicts) - n_kept,
+                "takeoffs_reported": n_to,
+                "landings_reported": n_ld,
+                "air_splits_detected": n_sp,
+                "clustered_pads": len(sites),
+                "gt_tracks": gt_val.get("gt_tracks_evaluated", 0),
+                "gt_midair_false_anomalies": gt_val.get("gt_tracks_with_both_ends_midair_anomaly", 0),
+                "wall_time_s": round(t_plt - t_ep0, 2),
+            })
 
     if summary_rows:
         sum_df = pd.DataFrame(summary_rows)
         sum_df.to_csv(out_dir / "lifecycle_campaign_summary.csv", index=False)
-        print("\n=== Topological Lifecycle & Coverage Audit Summary ===")
-        print(sum_df.to_string(index=False))
+        print(f"\n=== Topological Lifecycle & Coverage Audit Summary (total={time.perf_counter() - t_global_start:.1f}s) ===", flush=True)
+        print(sum_df.to_string(index=False), flush=True)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser(
-        description="Audit detectable space-time region proxy, carrier air-splits, take-off/landing sites, and topological track pruning."
+        description="Fast audit of detectable space-time coverage proxy, carrier air-splits, take-off/landing sites, and topological pruning."
     )
     parser.add_argument("--input", default="Testing datasets", help="Campaign folder or .zip archive")
     parser.add_argument("--out-dir", default="lifecycle_audit", help="Output directory for CSV/JSON/PNG reports")
+    parser.add_argument("--model-params", default=None, help="Optional path to trained_model_params.json (auto-detected if omitted)")
+    parser.add_argument("--candidates-dir", default=None, help="Optional run_pipeline output dir with <episode>.candidates.csv to skip Stage 3 tracking")
+    parser.add_argument("--episodes", default=None, help="Optional comma-separated episode IDs (e.g. scenario_3_iteration_1,scenario_3_iteration_2)")
+    parser.add_argument("--min-uas-conf", type=float, default=0.0, help="Minimum uas_confidence filter on tracks (e.g. 0.85)")
+    parser.add_argument("--skip-calibration", action="store_true", default=False, help="Skip sensor calibration when no trained_model_params.json exists")
     args = parser.parse_args(argv)
-    _run_on_campaign_dataset(args.input, Path(args.out_dir), LifecycleConfig())
+
+    ep_filter = {e.strip() for e in args.episodes.split(",") if e.strip()} if args.episodes else None
+    _run_on_campaign_dataset(
+        args.input,
+        Path(args.out_dir),
+        LifecycleConfig(),
+        model_params_path=args.model_params,
+        candidates_dir=args.candidates_dir,
+        episodes_filter=ep_filter,
+        min_uas_conf=float(args.min_uas_conf),
+        skip_calibration=bool(args.skip_calibration),
+    )
 
 
 if __name__ == "__main__":

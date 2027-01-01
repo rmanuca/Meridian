@@ -1007,11 +1007,19 @@ class AttributeFusionState:
         is_bearing_1d = mt_val == "bearing_1d"
         is_metadata_only = mt_val == "metadata_only"
 
-        p_c = float(np.clip(getattr(meas, "clutter_prior", 0.30), 0.01, 0.99))
+        # Detect EGOI's auto-stamped SAPIENT 'Air Vehicle -> subClass: UAV Fixed Wing' wrapper
+        raw_cls_text = (meas.raw_classification or "").strip()
+        raw_cls_low = raw_cls_text.lower()
+        is_egoi_auto_fw_subclass = bool(
+            sid_upper == "EGOI"
+            and "air vehicle" in raw_cls_low
+            and "subclass" in raw_cls_low
+            and "uav fixed wing" in raw_cls_low
+        )
+        p_c_raw = float(np.clip(getattr(meas, "clutter_prior", 0.30), 0.01, 0.99))
+        p_c = max(p_c_raw, 0.24) if is_egoi_auto_fw_subclass else p_c_raw
 
         if is_quarantined:
-            # Quarantined fusion nodes (e.g. LJJX) contribute soft taxonomy/ID votes only;
-            # never count them as independent physical sensors or persistence updates.
             if is_frozen and self._quarantined_hits.get(s_key, 0) > 0:
                 self._quarantined_last_ts_ns[s_key] = max(
                     self._quarantined_last_ts_ns.get(s_key, meas.timestamp_ns),
@@ -1104,7 +1112,7 @@ class AttributeFusionState:
             self._sensor_last_ts_ns[s_key] = meas.timestamp_ns
             self.total_updates += 1
             self._clutter_prior_sum += p_c
-            source_weight_mult = 1.0
+            source_weight_mult = 0.65 if is_egoi_auto_fw_subclass else 1.0
 
             rebuilt_hits: Dict[str, int] = defaultdict(int)
             for s_k, cnt in self._loc_sensor_hits.items():
@@ -1128,8 +1136,14 @@ class AttributeFusionState:
         c_norm = _normalize_confidence(meas.detection_confidence)
         det_conf = float(np.clip(c_norm if c_norm is not None else 0.85, 0.15, 0.99))
 
-        # 1. Stage-2-aligned Bayesian taxonomic update (penalize toward Clutter only when p_c >= 0.65)
+        # 1. Stage-2-aligned Bayesian taxonomic update (neutralizing EGOI's auto Fixed-Wing subClass bias)
         weighted_classes = _extract_weighted_classes(meas.raw_classification, meas.metadata)
+        if is_egoi_auto_fw_subclass and weighted_classes:
+            weighted_classes = [
+                ("air vehicle" if lbl in {"uav fixed wing", "fixed_wing"} else lbl, w)
+                for lbl, w in weighted_classes
+            ]
+
         non_unk: List[Tuple[str, float]] = []
         has_transmitter_label = False
         if weighted_classes:
@@ -1162,7 +1176,7 @@ class AttributeFusionState:
             self.class_log_probs -= float(np.max(self.class_log_probs))
 
         # 2. Gather metadata blob for structured & regex extraction (strip whitespace on values)
-        parts = [(meas.raw_classification or "").strip()]
+        parts = [raw_cls_text]
         for key in (
             "objectInfo", "trackInfo", "signal", "additionalInformation", "behaviour",
             "serialNumber", "serial_number", "Serial Number", "drone_id", "uas_id",
@@ -1181,7 +1195,11 @@ class AttributeFusionState:
         if is_utm:
             self.has_utm_obs = True
             self.has_specific_uas_evidence = True
-        if not is_quarantined and (not is_bearing_1d or self._bearing_sensor_hits.get(s_key, 0) >= 3):
+        if (
+            not is_quarantined
+            and not is_egoi_auto_fw_subclass
+            and (not is_bearing_1d or self._bearing_sensor_hits.get(s_key, 0) >= 3)
+        ):
             if any(
                 lbl in {"uav fixed wing", "fixed_wing", "uav rotary wing", "uav transmitter", "em transmitter", "uav"}
                 for lbl, _ in non_unk
@@ -1269,7 +1287,6 @@ class AttributeFusionState:
                     ):
                         self.serial_votes[enum_sn] += eff_w
 
-        # Direct metadata key inspection (handles keys with trailing spaces like 'Serial Number ')
         for raw_mk, raw_mv in meas.metadata.items():
             if raw_mv is None:
                 continue
@@ -1321,7 +1338,7 @@ class AttributeFusionState:
         ):
             self.has_specific_uas_evidence = True
 
-        # 4. NATO 1241 Identity cues (UTM, explicit affiliation tags, FriendDroneList priors, and non-UTM Hostile)
+        # 4. NATO 1241 Identity cues
         explicit_friendly = bool(FRIENDLY_ID_RE.search(blob))
         explicit_hostile = bool(HOSTILE_ID_RE.search(blob))
 

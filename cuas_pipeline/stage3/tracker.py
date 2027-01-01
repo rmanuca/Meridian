@@ -673,7 +673,24 @@ class MultiTargetTracker:
             floor_var = default_var * 0.25
 
         is_frozen = _is_frozen_hold(meas)
-        kappa_hold = float(self.cfg.frozen_hold_r_inflation) if (is_frozen and self.cfg.frozen_hold_r_inflation > 1.0) else 1.0
+        kappa_hold = (
+            float(self.cfg.frozen_hold_r_inflation)
+            if (is_frozen and self.cfg.frozen_hold_r_inflation > 1.0)
+            else 1.0
+        )
+
+        # Upper sanity ceiling for placeholder LLA radian/degree reported errors (e.g. EGOI 116-138 m std)
+        is_cartesian_pos = meas.meas_type in (
+            MeasurementType.POS_3D,
+            MeasurementType.POS_3D_VEL_3D,
+            MeasurementType.POS_3D_VEL_2D,
+            MeasurementType.POS_2D,
+        )
+        pos_dim = 2 if meas.meas_type == MeasurementType.POS_2D else (3 if is_cartesian_pos else 0)
+        if has_reliable_cal:
+            ceil_var = np.maximum(base_var * 2.25, default_var * 1.50)
+        else:
+            ceil_var = default_var * 2.56
 
         if meas.R is not None and meas.R.shape == (meas.z.size, meas.z.size):
             R_out = meas.R.copy()
@@ -685,13 +702,29 @@ class MultiTargetTracker:
             diag_idx = np.arange(meas.z.size)
             eff_floor = floor_var * kappa_hold if r_from_prescaled_pass_a else floor_var
             R_out[diag_idx, diag_idx] = np.maximum(R_out[diag_idx, diag_idx], eff_floor)
+
+            if not is_frozen and (has_reliable_cal or is_cartesian_pos):
+                eff_ceil = ceil_var
+                if pos_dim > 0:
+                    pos_ratios = np.diag(R_out)[:pos_dim] / np.maximum(eff_ceil[:pos_dim], 1e-6)
+                    max_ratio = float(np.max(pos_ratios))
+                    if max_ratio > 1.0:
+                        # Scale positional block smoothly to preserve rotated target-NEU correlations
+                        scale_vec = np.ones(meas.z.size, dtype=np.float64)
+                        scale_vec[:pos_dim] = np.minimum(1.0, 1.0 / np.sqrt(np.maximum(pos_ratios, 1.0)))
+                        R_out = (R_out * scale_vec[:, None]) * scale_vec[None, :]
+                if has_reliable_cal:
+                    for d_i in range(pos_dim, meas.z.size):
+                        if R_out[d_i, d_i] > eff_ceil[d_i]:
+                            s_d = math.sqrt(float(eff_ceil[d_i]) / float(R_out[d_i, d_i]))
+                            R_out[d_i, :] *= s_d
+                            R_out[:, d_i] *= s_d
+
             R_out = ensure_spd(R_out)
             if is_frozen and not r_from_prescaled_pass_a and kappa_hold > 1.0:
                 R_out = R_out * kappa_hold
         elif meas.reported_stds is not None and meas.reported_stds.shape == (meas.z.size,):
             has_rep = np.isfinite(meas.reported_stds) & (meas.reported_stds > 0.0)
-            # Note: tag_frozen_holds already multiplied finite reported_stds by sqrt(r_inflation),
-            # while missing dimensions fall back to unscaled base_var and need kappa_hold once.
             stds_prescaled = bool(
                 is_frozen
                 and isinstance(getattr(meas, "metadata", None), dict)
@@ -700,6 +733,11 @@ class MultiTargetTracker:
             rep_floor = floor_var * kappa_hold if stds_prescaled else floor_var
             unrep_base = base_var * kappa_hold if is_frozen else base_var
             rep_var = np.maximum(meas.reported_stds ** 2, rep_floor)
+            if not is_frozen and (has_reliable_cal or is_cartesian_pos):
+                if has_reliable_cal:
+                    rep_var = np.minimum(rep_var, ceil_var)
+                elif pos_dim > 0:
+                    rep_var[:pos_dim] = np.minimum(rep_var[:pos_dim], ceil_var[:pos_dim])
             if is_frozen and not stds_prescaled:
                 rep_var = rep_var * kappa_hold
             merged_var = np.where(has_rep, rep_var, unrep_base)
@@ -1542,13 +1580,22 @@ class MultiTargetTracker:
 
         if mt in (MeasurementType.POS_3D, MeasurementType.POS_3D_VEL_3D, MeasurementType.POS_3D_VEL_2D):
             pos_init = meas.z[:3].copy()
-            p_pos = np.maximum(r_diag[:3] * 1.5, np.array([10.0**2, 10.0**2, 15.0**2]))
+            p_pos = np.minimum(
+                np.maximum(r_diag[:3] * 1.5, np.array([10.0**2, 10.0**2, 15.0**2])),
+                np.array([35.0**2, 35.0**2, 45.0**2]),
+            )
             if mt == MeasurementType.POS_3D_VEL_3D:
                 vel_init = meas.z[3:6].copy()
-                p_vel = np.maximum(r_diag[3:6] * 1.5, np.array([3.0**2, 3.0**2, 3.0**2]))
+                p_vel = np.minimum(
+                    np.maximum(r_diag[3:6] * 1.5, np.array([3.0**2, 3.0**2, 3.0**2])),
+                    np.array([18.0**2, 18.0**2, 10.0**2]),
+                )
             elif mt == MeasurementType.POS_3D_VEL_2D:
                 vel_init[:2] = meas.z[3:5].copy()
-                p_vel[:2] = np.maximum(r_diag[3:5] * 1.5, np.array([3.0**2, 3.0**2]))
+                p_vel[:2] = np.minimum(
+                    np.maximum(r_diag[3:5] * 1.5, np.array([3.0**2, 3.0**2])),
+                    np.array([18.0**2, 18.0**2]),
+                )
         elif mt == MeasurementType.POS_2D:
             base_u = (
                 float(meas.sensor_neu[2])
@@ -1560,7 +1607,11 @@ class MultiTargetTracker:
             else:
                 u_init = max(base_u + 80.0, alt_prior_rel_m)
             pos_init = np.array([meas.z[0], meas.z[1], u_init], dtype=np.float64)
-            p_pos = np.array([max(r_diag[0] * 1.5, 25.0**2), max(r_diag[1] * 1.5, 25.0**2), 85.0**2])
+            p_pos = np.array([
+                min(max(r_diag[0] * 1.5, 25.0**2), 50.0**2),
+                min(max(r_diag[1] * 1.5, 25.0**2), 50.0**2),
+                85.0**2,
+            ])
         elif mt == MeasurementType.SPHERICAL_3D:
             r, az, el = float(meas.z[0]), float(meas.z[1]), float(meas.z[2])
             r_h = r * np.cos(el)
@@ -1630,8 +1681,6 @@ class MultiTargetTracker:
             dh = float(np.hypot(pos_init[0] - ex_x[0], pos_init[1] - ex_x[1]))
             du = abs(float(pos_init[2] - ex_x[2]))
             if dh <= self.cfg.duplicate_birth_horiz_m and (has_2d_only or du <= self.cfg.duplicate_birth_vert_m):
-                # Suppress duplicate shadow birth; only fold attributes if `meas` is a nearby
-                # authenticated primary Cyber/UTM anchor (never from JPDA-rejected radar/bearing hits).
                 if (
                     not is_bearing_birth
                     and not meas.is_quarantined
