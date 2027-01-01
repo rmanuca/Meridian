@@ -7,6 +7,7 @@ import dataclasses
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, cast
 import uuid
+import math
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 from scipy.special import gammaln

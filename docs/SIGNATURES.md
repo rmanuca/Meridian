@@ -1,0 +1,818 @@
+# Project Function Signatures
+
+## `benchmark_track_stitching.py`
+- `def _wrap_angle(rad: float) -> float` *(L112)*
+- `def _ensure_spd(mat: np.ndarray, floor: float=1e-06) -> np.ndarray` *(L116)*
+- `def _safe_cholesky_solve(S: np.ndarray, rhs: np.ndarray) -> Tuple[np.ndarray, float]` *(L124)* — Solve S x = rhs and return (x, log_det_S) with SPD stabilization.
+- `def _meas_type_str(m: Any) -> str` *(L133)*
+- `def _is_frozen_hold(m: Any) -> bool` *(L138)*
+- `def _trusts_velocity(m: Any) -> bool` *(L146)*
+- `def _effective_obs_and_R(m: Any, frozen_r_inflation: float=9.0) -> Optional[Tuple[str, np.ndarray, np.ndarray, np.ndarray]]` *(L154)* — Extract (meas_type_str, z_vec, R_mat, sensor_neu) for kinematic smoothing, masking untrusted
+- `def _cv_F_Q(dt: float, sigma_a_h: float, sigma_a_v: float) -> Tuple[np.ndarray, np.ndarray]` *(L209)* — 6D constant-velocity transition matrix F(dt) and white-noise acceleration Q(dt).
+- `def _linearize_meas(x: np.ndarray, mt: str, z: np.ndarray, s_neu: np.ndarray) -> Tuple[np.ndarray, np.ndarray]` *(L229)* — Return (innovation y = z - h(x), Jacobian H) for 6D state [n, e, u, vn, ve, vu].
+- **class `StitchConfig`** *(L296)*
+- **class `SimpleFragment`** *(L335)*
+  - `  def t_start_ns(self) -> int` *(L356)*
+  - `  def t_end_ns(self) -> int` *(L360)*
+  - `  def duration_s(self) -> float` *(L364)*
+  - `  def effective_hits(self) -> int` *(L368)*
+- `def _convert_stage3_fragment(tf: Any) -> SimpleFragment` *(L374)* — Convert a stage3.postprocess.TrackFragment into a picklable SimpleFragment.
+- `def _get_parsed_obs(frag: SimpleFragment, frozen_r_inflation: float=9.0) -> List[Tuple[int, str, np.ndarray, np.ndarray, np.ndarray]]` *(L410)* — Extract sorted kinematic observations from a fragment's raw measurements; if a fragment
+- **class `SmoothFitResult`** *(L447)*
+- `def _run_cv_kf_rts(obs_list: Sequence[Tuple[int, str, np.ndarray, np.ndarray, np.ndarray]], x0: np.ndarray, P0: np.ndarray, *, sigma_a_h: float=3.0, sigma_a_v: float=1.5, skip_first_ll: bool=False) -> SmoothFitResult` *(L460)* — Fast exact 6D constant-velocity Kalman-EKF forward filter + RTS backward smoother
+- `def _init_prior_from_fragment(frag: SimpleFragment) -> Tuple[np.ndarray, np.ndarray]` *(L610)*
+- `def _reverse_init_prior_from_fragment(frag: SimpleFragment) -> Tuple[np.ndarray, np.ndarray]` *(L621)*
+- `def _two_filter_backward_start_state(frag: SimpleFragment, cfg: StitchConfig) -> Tuple[np.ndarray, np.ndarray]` *(L631)* — Estimate backward-filtered 6D state (x_B^-, P_B^-) at t_{B,0} by running the CV filter
+- `def _hard_attribute_veto(a: SimpleFragment, b: SimpleFragment, cfg: StitchConfig) -> bool` *(L672)* — Return True if fragments A and B are incompatible by identity/serial/class/clutter.
+- `def _two_filter_midpoint_d2(x_a_end: np.ndarray, P_a_end: np.ndarray, x_b_beg: np.ndarray, P_b_beg: np.ndarray, dt_gap_s: float, cfg: StitchConfig) -> float` *(L703)* — Exact 6D Mahalanobis distance between forward A and backward B propagated to gap midpoint.
+- `def _baseline_cv_bridge_rmse(a: SimpleFragment, b: SimpleFragment, cfg: StitchConfig) -> Tuple[bool, float, float]` *(L725)* — Current v3.2-style baseline: hard spatial gate + constant-velocity bridge RMSE.
+- `def _score_aposteriori_pair(a: SimpleFragment, b: SimpleFragment, cfg: StitchConfig, indiv_tail_ll_b: float, indiv_total_ll_a: float) -> Tuple[bool, float, SmoothFitResult, float]` *(L750)* — Fit joint 6D Kalman-RTS smoother across raw measurements of A union B and test
+- `def _solve_dag_path_cover_bipartite(n_nodes: int, edges: Sequence[Tuple[int, int, float]]) -> List[Tuple[int, int]]` *(L816)* — Find the globally maximum-total-score disjoint path cover on a DAG using exact
+- `def _build_chains_from_edges(n_nodes: int, edges: Sequence[Tuple[int, int]]) -> List[List[int]]` *(L844)*
+- `def _merge_fragment_chain(frags: Sequence[SimpleFragment], chain_idx: Sequence[int], cfg: StitchConfig, *, fit_override: Optional[SmoothFitResult]=None) -> SimpleFragment` *(L865)* — Merge an ordered chain of fragments into a single smoothed SimpleFragment.
+- `def _verify_and_split_chain(frags: Sequence[SimpleFragment], chain_idx: List[int], cfg: StitchConfig) -> Tuple[List[List[int]], int]` *(L957)* — A-posteriori full-chain RTS verification: if a multi-hop chain exhibits an inconsistent
+- `def _enumerate_positive_time_gap_pairs(frags: Sequence[SimpleFragment], cfg: StitchConfig, *, allow_small_overlap: bool=False) -> List[Tuple[int, int, float]]` *(L1005)* — Enumerate ALL pairs (i, j) separated by small positive time gaps:
+- `def _apply_short_track_pruning(chains: Sequence[SimpleFragment], min_duration_s: float, min_hits: int, *, coop_min_duration_s: float=1.0, coop_min_hits: int=2, friendly_serials: Optional[Set[str]]=None) -> Tuple[List[SimpleFragment], List[SimpleFragment]]` *(L1043)* — Split chains into (surviving, pruned_short).
+- `def run_stitching_algorithm(fragments: Sequence[SimpleFragment], algorithm: str, cfg: StitchConfig, *, friendly_serials: Optional[Set[str]]=None) -> Tuple[List[SimpleFragment], Dict[str, Any]]` *(L1067)* — Execute one of the 4 track-connection algorithms WITHOUT short-track pruning (so callers
+- `def compute_inverse_cdf(values: Sequence[float], grid: Sequence[float]) -> pd.DataFrame` *(L1261)* — Compute empirical Inverse CDF (Survival / CCDF) at every threshold tau in `grid`:
+- `def evaluate_chains_against_gt_fast(surviving_chains: Sequence[SimpleFragment], gt_tracks: Sequence[Any], *, gate_m: float=50.0, epoch_tol_s: float=0.55, conf_threshold: float=0.0) -> Dict[str, Any]` *(L1291)* — Fast 1 Hz GT-epoch evaluator mirroring Project Meridian's native evaluation rules:
+- `def plot_inverse_cdf(icdf_map: Mapping[str, pd.DataFrame], gt_durations_s: Sequence[float], out_path: Path, title: str, *, selected_threshold_s: Optional[float]=None) -> None` *(L1438)* — Plot empirical Inverse CDF (CCDF: P(Duration >= tau) and count >= tau).
+- `def plot_algorithm_comparison(bench_df: pd.DataFrame, out_path: Path, title: str) -> None` *(L1493)* — Plot 3-panel comparison of track-connection algorithms across min_track_duration_s.
+- `def benchmark_episodes(episode_bundles: Mapping[str, Tuple[List[SimpleFragment], List[Any]]], *, algorithms: Sequence[str]=ALL_ALGORITHMS, dur_sweep_s: Sequence[float]=(0.0, 4.0, 10.0, 20.0, 30.0, 60.0, 90.0, 120.0), icdf_grid_s: Sequence[float]=DEFAULT_DUR_GRID_S, stitch_cfg: Optional[StitchConfig]=None, out_dir: Path=Path('stitch_bench')) -> Tuple[pd.DataFrame, pd.DataFrame]` *(L1536)* — Run all selected track-connection algorithms across all episodes & duration thresholds,
+- `def _collect_episode_bundles_from_dataset(input_path: str, *, max_range_m: float=5000.0, min_alt_m: float=-50.0, max_alt_m: float=1000.0, max_speed_mps: float=60.0, val_episodes: Optional[Sequence[str]]=None) -> Dict[str, Tuple[List[SimpleFragment], List[Any]]]` *(L1705)* — Run Stage 1 -> Stage 2 -> Stage 3 to capture real TrackFragments + GT tracks per labeled episode.
+- `def main(argv: Optional[Sequence[str]]=None) -> None` *(L1775)*
+
+## `explore_spacetime_outliers.py`
+- `def resolve_target_xy_cols(columns: Sequence[str]) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]` *(L122)* — Return (x_col, y_col, z_col, hint) where hint is one of:
+- `def find_col(columns: Sequence[str], key: str, *, required: bool=False) -> Optional[str]` *(L200)*
+- `def strip_float_zero_suffix(series: pd.Series) -> pd.Series` *(L213)*
+- `def parse_timestamps_to_ns(series: pd.Series) -> np.ndarray` *(L221)* — Convert ISO-8601 strings or Unix s/ms/us/ns numbers into int64 epoch ns.
+- `def lla_to_ecef(lat_deg: np.ndarray, lon_deg: np.ndarray, h_m: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]` *(L253)*
+- `def ecef_to_lla(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]` *(L264)* — Pole-safe Bowring inversion from ECEF (m) to WGS 84 degrees & ellipsoidal m.
+- `def lla_to_neu(lat_deg: np.ndarray, lon_deg: np.ndarray, h_m: np.ndarray, lat0_deg: float, lon0_deg: float, h0_m: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]` *(L284)* — Project WGS 84 LLA into local tangent North-East-Up (m).
+- `def detect_azimuth_to_rad(az: np.ndarray) -> np.ndarray` *(L305)* — Detect degree vs radian bearing scale (handles negative degree bearings < -pi).
+- `def valid_lla_mask(lat: np.ndarray, lon: np.ndarray) -> np.ndarray` *(L315)*
+- `def convert_polar_angles_to_rad(az: np.ndarray, el: np.ndarray, coord_sys: str) -> Tuple[np.ndarray, np.ndarray]` *(L323)* — Convert full-column azimuth and elevation arrays to radians.
+- `def resolve_xy_to_lat_lon(x: np.ndarray, y: np.ndarray, z: np.ndarray, coord_sys: Optional[str], utm_zone: Optional[str]) -> Tuple[np.ndarray, np.ndarray, np.ndarray, str]` *(L345)* — Map raw x, y, z into WGS 84 (lat_deg, lon_deg, h_m) and return mode tag.
+- **class `EpisodeEntry`** *(L388)*
+- **class `DataSource`** *(L395)*
+  - `  def __init__(self, path: Path) -> None` *(L398)*
+  - `  def close(self) -> None` *(L403)*
+  - `  def list_csv_entries(self) -> List[Tuple[str, int]]` *(L407)*
+  - `  def read_csv(self, entry_name: str) -> pd.DataFrame` *(L427)*
+- `def discover_episodes(ds: DataSource) -> Dict[Tuple[int, int], EpisodeEntry]` *(L454)*
+- `def _backfill_sensor_pose(df: pd.DataFrame, sx_c: Optional[str], sy_c: Optional[str], sz_c: Optional[str], scs_c: Optional[str], utm_zone: Optional[str]=None) -> Tuple[np.ndarray, np.ndarray, np.ndarray]` *(L481)*
+- `def load_episode(ds: DataSource, ep: EpisodeEntry, *, include_quarantined: bool=False, geofence_m: float=15000.0, swap_lat_lon: bool=False) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, Tuple[float, float, float]]` *(L506)* — Returns (sensor_df, gt_df, inventory_df, origin_lla).
+- `def apply_domain_gate(df: pd.DataFrame, *, max_range_m: Optional[float]=5000.0, min_alt_m: Optional[float]=-50.0, max_alt_m: Optional[float]=1000.0, max_speed_mps: Optional[float]=60.0) -> Tuple[pd.DataFrame, Dict[str, int]]` *(L867)* — Filter non-UAS far-field / airliner / underground glitch detections using
+- `def collapse_consecutive_frozen(df: pd.DataFrame, *, eps_m: float=0.05) -> Tuple[pd.DataFrame, int]` *(L917)* — Collapse consecutive held/frozen positions per (sensor_key, object_id) sorted
+- `def tag_static_radar_clutter(df: pd.DataFrame, *, cell_xy_m: float=15.0, cell_z_m: float=25.0, max_speed_mps: float=1.2, min_hits: int=25, min_span_s: float=30.0) -> pd.Series` *(L970)* — Flag recurring low-speed radar voxels matching Stage 2 Pass B thresholds.
+- `def compute_outlier_scores(pts: np.ndarray, method: str='knn', k_nn: int=10, seed: int=42) -> np.ndarray` *(L1013)*
+- `def hopkins_statistic(pts: np.ndarray, rng: np.random.Generator, *, max_m: int=250, bounds: Optional[Tuple[np.ndarray, np.ndarray]]=None, n_trials: int=5, tree: Optional[cKDTree]=None) -> float` *(L1039)* — Scale-safe Hopkins statistic (H~0.5 random, H->1.0 strongly clustered).
+- `def clark_evans_knn(pts: np.ndarray, *, m_nn: int=5, max_queries: Optional[int]=None, bounds: Optional[Tuple[np.ndarray, np.ndarray]]=None, rng: Optional[np.random.Generator]=None, tree: Optional[cKDTree]=None) -> float` *(L1079)* — Generalized d-D m-NN Clark-Evans index (R<1 clustered, R=1 CSR, R>1 dispersed).
+- `def compute_gt_match_mask(sensor_df: pd.DataFrame, gt_df: pd.DataFrame, gate_m: float=50.0, gate_s: float=0.55) -> np.ndarray` *(L1114)* — Exact temporal-window (+/-gate_s) + 3D spatial-radius (gate_m) match against GT.
+- `def find_elbow_index(xs: np.ndarray, ys: np.ndarray) -> Optional[int]` *(L1137)* — Kneedle chord-distance elbow finder (for decreasing curves like median k-NN dist).
+- `def sweep_clustering_vs_removed(pts: np.ndarray, *, method: str='knn', k_nn: int=10, max_remove_frac: float=0.6, n_steps: int=40, iterative: bool=False, dbscan_eps: float=120.0, dbscan_min_samples: int=8, max_dbscan_pts: int=3500, gt_matched: Optional[np.ndarray]=None, seed: int=42, label: str='real') -> Tuple[pd.DataFrame, np.ndarray]` *(L1164)* — Evaluate clustering metrics on the remaining points after removing k outliers.
+- `def plot_clustering_curve(curve_real: pd.DataFrame, curve_csr: pd.DataFrame, elbow_idx: Optional[int], out_path: Path, title_prefix: str, *, dbscan_eps: Optional[float]=None) -> None` *(L1292)*
+- `def plot_spacetime_views(df: pd.DataFrame, is_outlier: np.ndarray, gt_df: pd.DataFrame, out_path: Path, title_prefix: str) -> None` *(L1391)*
+- `def plot_sensor_timeline_and_outliers(df: pd.DataFrame, is_outlier: np.ndarray, out_path: Path, title_prefix: str) -> None` *(L1457)*
+- `def plot_outlier_scores(scores: np.ndarray, df: pd.DataFrame, threshold: float, method: str, out_path: Path, title_prefix: str) -> None` *(L1500)*
+- `def main() -> None` *(L1547)*
+
+## `explore_spacetime_outliers1.py`
+- `def resolve_target_xy_cols(columns: Sequence[str]) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]` *(L122)* — Return (x_col, y_col, z_col, hint) where hint is one of:
+- `def find_col(columns: Sequence[str], key: str, *, required: bool=False) -> Optional[str]` *(L200)*
+- `def strip_float_zero_suffix(series: pd.Series) -> pd.Series` *(L213)*
+- `def parse_timestamps_to_ns(series: pd.Series) -> np.ndarray` *(L221)* — Convert ISO-8601 strings or Unix s/ms/us/ns numbers into int64 epoch ns.
+- `def lla_to_ecef(lat_deg: np.ndarray, lon_deg: np.ndarray, h_m: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]` *(L253)*
+- `def ecef_to_lla(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]` *(L264)* — Pole-safe Bowring inversion from ECEF (m) to WGS 84 degrees & ellipsoidal m.
+- `def lla_to_neu(lat_deg: np.ndarray, lon_deg: np.ndarray, h_m: np.ndarray, lat0_deg: float, lon0_deg: float, h0_m: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]` *(L284)* — Project WGS 84 LLA into local tangent North-East-Up (m).
+- `def detect_azimuth_to_rad(az: np.ndarray) -> np.ndarray` *(L305)* — Detect degree vs radian bearing scale (handles negative degree bearings < -pi).
+- `def valid_lla_mask(lat: np.ndarray, lon: np.ndarray) -> np.ndarray` *(L315)*
+- `def convert_polar_angles_to_rad(az: np.ndarray, el: np.ndarray, coord_sys: str) -> Tuple[np.ndarray, np.ndarray]` *(L323)* — Convert full-column azimuth and elevation arrays to radians.
+- `def resolve_xy_to_lat_lon(x: np.ndarray, y: np.ndarray, z: np.ndarray, coord_sys: Optional[str], utm_zone: Optional[str]) -> Tuple[np.ndarray, np.ndarray, np.ndarray, str]` *(L345)* — Map raw x, y, z into WGS 84 (lat_deg, lon_deg, h_m) and return mode tag.
+- **class `EpisodeEntry`** *(L388)*
+- **class `DataSource`** *(L395)*
+  - `  def __init__(self, path: Path) -> None` *(L398)*
+  - `  def close(self) -> None` *(L403)*
+  - `  def list_csv_entries(self) -> List[Tuple[str, int]]` *(L407)*
+  - `  def read_csv(self, entry_name: str) -> pd.DataFrame` *(L427)*
+- `def discover_episodes(ds: DataSource) -> Dict[Tuple[int, int], EpisodeEntry]` *(L454)*
+- `def _backfill_sensor_pose(df: pd.DataFrame, sx_c: Optional[str], sy_c: Optional[str], sz_c: Optional[str], scs_c: Optional[str], utm_zone: Optional[str]=None) -> Tuple[np.ndarray, np.ndarray, np.ndarray]` *(L481)*
+- `def load_episode(ds: DataSource, ep: EpisodeEntry, *, include_quarantined: bool=False, geofence_m: float=15000.0, swap_lat_lon: bool=False) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, Tuple[float, float, float]]` *(L506)* — Returns (sensor_df, gt_df, inventory_df, origin_lla).
+- `def apply_domain_gate(df: pd.DataFrame, *, max_range_m: Optional[float]=5000.0, min_alt_m: Optional[float]=-50.0, max_alt_m: Optional[float]=1000.0, max_speed_mps: Optional[float]=60.0) -> Tuple[pd.DataFrame, Dict[str, int]]` *(L867)* — Filter non-UAS far-field / airliner / underground glitch detections using
+- `def collapse_consecutive_frozen(df: pd.DataFrame, *, eps_m: float=0.05) -> Tuple[pd.DataFrame, int]` *(L917)* — Collapse consecutive held/frozen positions per (sensor_key, object_id) sorted
+- `def tag_static_radar_clutter(df: pd.DataFrame, *, cell_xy_m: float=15.0, cell_z_m: float=25.0, max_speed_mps: float=1.2, min_hits: int=25, min_span_s: float=30.0) -> pd.Series` *(L970)* — Flag recurring low-speed radar voxels matching Stage 2 Pass B thresholds.
+- `def compute_outlier_scores(pts: np.ndarray, method: str='knn', k_nn: int=10, seed: int=42) -> np.ndarray` *(L1013)*
+- `def hopkins_statistic(pts: np.ndarray, rng: np.random.Generator, *, max_m: int=250, bounds: Optional[Tuple[np.ndarray, np.ndarray]]=None, n_trials: int=5, tree: Optional[cKDTree]=None) -> float` *(L1039)* — Scale-safe Hopkins statistic (H~0.5 random, H->1.0 strongly clustered).
+- `def clark_evans_knn(pts: np.ndarray, *, m_nn: int=5, max_queries: Optional[int]=None, bounds: Optional[Tuple[np.ndarray, np.ndarray]]=None, rng: Optional[np.random.Generator]=None, tree: Optional[cKDTree]=None) -> float` *(L1079)* — Generalized d-D m-NN Clark-Evans index (R<1 clustered, R=1 CSR, R>1 dispersed).
+- `def compute_gt_match_mask(sensor_df: pd.DataFrame, gt_df: pd.DataFrame, gate_m: float=50.0, gate_s: float=0.55) -> np.ndarray` *(L1114)* — Exact temporal-window (+/-gate_s) + 3D spatial-radius (gate_m) match against GT.
+- `def find_elbow_index(xs: np.ndarray, ys: np.ndarray) -> Optional[int]` *(L1137)* — Kneedle chord-distance elbow finder (for decreasing curves like median k-NN dist).
+- `def sweep_clustering_vs_removed(pts: np.ndarray, *, method: str='knn', k_nn: int=10, max_remove_frac: float=0.6, n_steps: int=40, iterative: bool=False, dbscan_eps: float=120.0, dbscan_min_samples: int=8, max_dbscan_pts: int=3500, gt_matched: Optional[np.ndarray]=None, seed: int=42, label: str='real') -> Tuple[pd.DataFrame, np.ndarray]` *(L1164)* — Evaluate clustering metrics on the remaining points after removing k outliers.
+- `def plot_clustering_curve(curve_real: pd.DataFrame, curve_csr: pd.DataFrame, elbow_idx: Optional[int], out_path: Path, title_prefix: str, *, dbscan_eps: Optional[float]=None) -> None` *(L1292)*
+- `def plot_spacetime_views(df: pd.DataFrame, is_outlier: np.ndarray, gt_df: pd.DataFrame, out_path: Path, title_prefix: str) -> None` *(L1391)*
+- `def plot_sensor_timeline_and_outliers(df: pd.DataFrame, is_outlier: np.ndarray, out_path: Path, title_prefix: str) -> None` *(L1457)*
+- `def plot_outlier_scores(scores: np.ndarray, df: pd.DataFrame, threshold: float, method: str, out_path: Path, title_prefix: str) -> None` *(L1500)*
+- `def main() -> None` *(L1547)*
+
+## `explore_track_lifecycle_and_coverage.py`
+- **class `LifecycleConfig`** *(L68)*
+- **class `SensorPolarEnvelope`** *(L115)*
+- **class `GroundSurfaceModel`** *(L132)*
+  - `  def ground_u_at(self, n_m: float, e_m: float) -> float` *(L137)*
+  - `  def ground_u_grid(self, nn: np.ndarray, ee: np.ndarray) -> np.ndarray` *(L146)*
+  - `  def agl_m(self, pos_neu: np.ndarray) -> float` *(L158)*
+  - `  def agl_batch(self, pts_neu: np.ndarray) -> np.ndarray` *(L161)*
+  - `  def nearest_home_dist_m(self, n_m: float, e_m: float) -> Optional[float]` *(L164)*
+- **class `DetectableRegionModel`** *(L172)*
+  - `  def query_coverage(self, pos_neu: np.ndarray, t_rel_s: float) -> Dict[str, Any]` *(L180)* — Evaluate multi-sensor union D(t) = Union_s C_s(t) at (pos_neu, t_rel_s).
+  - `  def query_p_cov_grid_2d(self, nn: np.ndarray, ee: np.ndarray, slice_agl_m: float, t_rel_s: float) -> np.ndarray` *(L312)* — Vectorized 2D horizontal grid evaluation of P_cov(n, e) at fixed slice_agl_m and t_rel_s.
+- **class `SurfaceEndpointEvent`** *(L367)*
+- **class `SplitMergeLink`** *(L384)*
+- **class `TrackCandidate`** *(L396)*
+  - `  def duration_s(self) -> float` *(L411)*
+  - `  def net_displacement_m(self) -> float` *(L415)*
+- **class `TrackLifecycleVerdict`** *(L422)*
+- `def _build_active_intervals(ts_sorted: np.ndarray, min_gap_s: float) -> List[Tuple[float, float]]` *(L443)*
+- `def fit_detectable_region_from_detections(det_rows: Sequence[Tuple[str, str, float, np.ndarray, np.ndarray]], *, t0_ns: int=0, ep_start_s: Optional[float]=None, ep_end_s: Optional[float]=None, home_pts_neu: Optional[np.ndarray]=None, fallback_ground_u_m: float=0.0, cfg: Optional[LifecycleConfig]=None) -> DetectableRegionModel` *(L458)*
+- `def _interp_track_pos_only(tr: TrackCandidate, t_query_s: float) -> np.ndarray` *(L593)*
+- `def _interp_track_6d(tr: TrackCandidate, t_query_s: float) -> Tuple[np.ndarray, np.ndarray]` *(L607)*
+- `def _detect_air_split_for_child(child_idx: int, all_tracks: Sequence[TrackCandidate], t0_arr: np.ndarray, t1_arr: np.ndarray, cfg: LifecycleConfig) -> Optional[SplitMergeLink]` *(L631)*
+- `def _detect_air_merge_for_child(child_idx: int, all_tracks: Sequence[TrackCandidate], t0_arr: np.ndarray, t1_arr: np.ndarray, cfg: LifecycleConfig) -> Optional[SplitMergeLink]` *(L709)*
+- `def _estimate_takeoff_event(tr: TrackCandidate, region: DetectableRegionModel, frame: Optional[Any]=None) -> Optional[SurfaceEndpointEvent]` *(L787)*
+- `def _estimate_landing_event(tr: TrackCandidate, region: DetectableRegionModel, frame: Optional[Any]=None) -> Optional[SurfaceEndpointEvent]` *(L855)*
+- `def _cluster_takeoff_and_landing_sites(verdicts: Sequence[TrackLifecycleVerdict], cluster_radius_m: float) -> List[Dict[str, Any]]` *(L923)*
+- `def evaluate_topological_lifecycle_and_pruning(tracks: Sequence[TrackCandidate], region: DetectableRegionModel, *, frame: Optional[Any]=None) -> Tuple[List[TrackLifecycleVerdict], List[Dict[str, Any]]]` *(L984)*
+- `def validate_coverage_proxy_against_gt(gt_tracks: Sequence[Any], det_rows: Sequence[Tuple[str, str, float, np.ndarray, np.ndarray]], region: DetectableRegionModel, *, hit_time_tol_s: float=1.25) -> Dict[str, Any]` *(L1108)*
+- `def plot_lifecycle_and_coverage_overview(region: DetectableRegionModel, tracks: Sequence[TrackCandidate], verdicts: Sequence[TrackLifecycleVerdict], sites: Sequence[Mapping[str, Any]], out_path: Path, title: str, *, slice_agl_m: float=120.0, slice_time_s: Optional[float]=None, max_annotated_tracks: int=18) -> None` *(L1182)* — Fast LineCollection-batched 2-panel diagnostic figure (sub-second even for 2,500+ tracks).
+- `def verdicts_to_dataframe(verdicts: Sequence[TrackLifecycleVerdict]) -> pd.DataFrame` *(L1424)*
+- `def _project_meas_3d_for_coverage(m: Any) -> Optional[np.ndarray]` *(L1462)*
+- `def _auto_find_model_params(explicit_path: Optional[str]) -> Optional[Path]` *(L1479)*
+- `def _load_cal_map_for_scenario(raw_artifact_json: Optional[Mapping[str, Any]], scenario_id: int) -> Dict[str, Any]` *(L1498)*
+- `def _load_candidates_from_csv(csv_path: Path, frame: Any, t0_ns: int, friendly_serials: Set[str], min_uas_conf: float) -> List[TrackCandidate]` *(L1506)* — Reconstruct TrackCandidates directly from run_pipeline.py's exported .candidates.csv / .csv.
+- `def _run_on_campaign_dataset(input_path: str, out_dir: Path, cfg: LifecycleConfig, *, model_params_path: Optional[str]=None, candidates_dir: Optional[str]=None, episodes_filter: Optional[Set[str]]=None, min_uas_conf: float=0.0, skip_calibration: bool=False) -> None` *(L1582)*
+- `def main(argv: Optional[Sequence[str]]=None) -> None` *(L1842)*
+
+## `extract_signatures.py`
+- `def format_function(node: ast.FunctionDef | ast.AsyncFunctionDef, prefix: str='') -> str` *(L7)*
+- `def collect_file_signatures(path: Path) -> list[str]` *(L17)*
+- `def build_signatures_doc(root: Path, output: Path=Path('docs') / 'SIGNATURES.md') -> None` *(L35)*
+
+## `run_pipeline.py`
+- `def _sanitize_for_json(obj: Any) -> Any` *(L86)* — Recursively convert NumPy scalars/arrays, Paths, and non-finite floats for strict JSON output.
+- `def _json_dumps(payload: Any) -> str` *(L115)*
+- `def _clone_measurements(measurements: Sequence[CanonicalMeasurement]) -> List[CanonicalMeasurement]` *(L119)* — Deep-copy mutable arrays, metadata dicts, and flag lists on CanonicalMeasurement before Stage 2 mutation.
+- `def _is_pre_cleaning_enabled(args: argparse.Namespace) -> bool` *(L140)* — Resolve master Stage 2 preprocessing data-cleaning state from CLI flags.
+- `def _is_post_cleaning_enabled(args: argparse.Namespace) -> bool` *(L147)* — Resolve master Stage 3.5 postprocessing track-cleaning state from CLI flags.
+- `def _sensor_channel_key(team: str, sensor_id: str) -> str` *(L156)*
+- `def _measurement_sensor_key(meas: CanonicalMeasurement) -> str` *(L163)*
+- `def _project_measurement_to_3d_neu(meas: CanonicalMeasurement) -> Optional[Tuple[float, float, float]]` *(L167)* — Project spatial CanonicalMeasurement into (n_m, e_m, u_m) for 4D space-time clustering metrics.
+- `def _compute_spacetime_clustering_metrics(measurements: Sequence[CanonicalMeasurement], *, k_nn: int=10, v_ref_mps: float=12.0, cluster_eps_m: float=120.0, cluster_min_samples: int=8, max_eval_pts: int=20000, seed: int=42) -> Dict[str, Any]` *(L212)* — Compute 4D space-time [n_m, e_m, u_m, v_ref * t_rel_s] clustering metrics before vs. after
+- `def _summarize_sensor_cleaning_effect(episode: IngestedEpisode, raw_measurements: Sequence[CanonicalMeasurement], cleaned_measurements: Sequence[CanonicalMeasurement], trk_cfg: TrackerConfig) -> Dict[str, Any]` *(L313)* — Compare discovered/ingested input sensor channels against active kinematic sensor channels
+- `def _extract_friendly_serials(friendly_priors: Optional[Any]) -> Set[str]` *(L394)* — Extract whitespace-normalized uppercase serial strings from FriendlyUASPriors / FriendDroneList.
+- `def _partition_scans_homogeneous(raw_scans: Sequence[Tuple[int, List[CanonicalMeasurement]]], boundary_timestamps_ns: Optional[Sequence[int]]=None) -> List[Tuple[int, List[CanonicalMeasurement]]]` *(L450)* — Functional Spec §3 Algorithm 3 & Tech Suite §4.4:
+- `def _extract_inherited_geoid_undulation_same_scenario(cal_params: Dict[str, SensorCalibrationParams], is_same_scenario: bool) -> Optional[float]` *(L542)*
+- `def _validate_loaded_cal_msl_consistency(cal_params: Dict[str, SensorCalibrationParams], apply_msl_to_wgs84: bool, geoid_undulation_used_m: float, *, same_scenario_cal: bool=True, geoid_resolution_source: str='') -> None` *(L556)*
+- `def _gt_grid_bounds(gt_tracks: Sequence[GroundTruthTrack]) -> Optional[Tuple[int, int]]` *(L594)*
+- `def _coerce_cal_dict(raw_map: Any) -> Dict[str, SensorCalibrationParams]` *(L609)*
+- `def _select_calibration_for_scenario(artifact: TrainedModelArtifact, scenario_id: int) -> Tuple[Dict[str, SensorCalibrationParams], bool]` *(L621)*
+- `def _extract_dataclass_overrides(artifact: Optional[TrainedModelArtifact], attr_names: Sequence[str], cls: Any) -> Dict[str, Any]` *(L652)*
+- `def _set_first_matching_field(kw: Dict[str, Any], valid_fields: Set[str], candidates: Sequence[str], value: Any) -> None` *(L673)*
+- `def _build_preprocess_config(artifact: Optional[TrainedModelArtifact], args: argparse.Namespace, eff_geoid_m: Optional[float]) -> PreprocessConfig` *(L685)* — Construct v3.2 PreprocessConfig for CLI runs:
+- `def _build_tracker_config(artifact: Optional[TrainedModelArtifact], args: argparse.Namespace, conf_threshold: float, is_labeled_split: bool) -> TrackerConfig` *(L750)*
+- `def _build_postprocess_config(artifact: Optional[TrainedModelArtifact], args: argparse.Namespace, trk_cfg: Optional[TrackerConfig]=None, friendly_serials: Iterable[str]=()) -> PostprocessConfig` *(L801)* — Build Stage 3.5 PostprocessConfig from artifact defaults + v3.2 CLI flags + FriendDroneList serials.
+- `def _compute_campaign_origin_prior(episodes: Sequence[IngestedEpisode]) -> Optional[Tuple[float, float, float]]` *(L878)*
+- `def _extract_origin_prior_from_artifact(artifact: Optional[TrainedModelArtifact]) -> Optional[Tuple[float, float, float]]` *(L904)*
+- `def _attach_origin_prior_to_artifact(artifact: TrainedModelArtifact, origin_prior: Optional[Tuple[float, float, float]]) -> TrainedModelArtifact` *(L923)*
+- `def _invoke_prune_low_utility_outliers(measurements: List[CanonicalMeasurement], *, pre_cfg: PreprocessConfig, pre_report: Any, frame: LocalNEUFrame, friendly_serials: Set[str]) -> Tuple[List[CanonicalMeasurement], Any, Dict[str, Any]]` *(L939)* — Invoke Stage 2 Pass C (`prune_low_utility_outliers`) forwarding all `utility_*` thresholds
+- `def _invoke_postprocess_tracks(fragments: Sequence[TrackFragment], *, post_cfg: PostprocessConfig, trk_cfg: TrackerConfig, cal_params: Dict[str, SensorCalibrationParams], friendly_priors: Optional[FriendlyUASPriors], friendly_serials: Set[str], frame: LocalNEUFrame, time_interpolation: bool, grid_timestamps_ns: Optional[Sequence[int]]) -> Tuple[List[TrackFragment], Any]` *(L1012)* — Invoke Stage 3.5 `postprocess_tracks(...)` matching its declared parameter signature and
+- `def _write_postprocess_sidecar(report: Any, out_post_path: Path, fallback_payload: Dict[str, Any]) -> None` *(L1101)*
+- `def _sample_passes_export_hygiene(sample: Any, trk_cfg: TrackerConfig) -> bool` *(L1122)* — Enforce v3.1/v3.2 positional covariance trace and clutter suppression bounds on emitted samples.
+- `def _fragments_to_native_emissions(fragments: Sequence[Any], trk_cfg: TrackerConfig) -> List[Any]` *(L1140)* — Convert consolidated Stage 3.5 TrackFragments into sorted, trace-bounded native emissions.
+- `def _fragments_to_grid_samples_by_slot(fragments: Sequence[Any], slot_ts: Sequence[int], trk_cfg: TrackerConfig) -> Dict[int, List[Any]]` *(L1169)* — Convert consolidated Stage 3.5 TrackFragments onto 100 ms UTC grid slots.
+- `def _materialize_template_for_episode(desc: EpisodeDescriptor, template_dir: Optional[str], shared_zf: Optional[zipfile.ZipFile], scratch_dir: Path) -> Optional[Path]` *(L1201)*
+- `def _load_friendly_priors_if_needed(episode: IngestedEpisode, shared_zf: Optional[zipfile.ZipFile]) -> Optional[FriendlyUASPriors]` *(L1238)*
+- `def _save_trained_artifact(artifact: TrainedModelArtifact, out_path: Path, *, origin_lla_prior: Optional[Tuple[float, float, float]]=None) -> None` *(L1264)*
+- `def _load_trained_artifact(model_path: Path) -> Tuple[TrainedModelArtifact, Optional[Tuple[float, float, float]]]` *(L1294)*
+- `def _write_dataframe_csv_and_md(df: pd.DataFrame, stem_path: Path) -> Tuple[Path, Path]` *(L1333)*
+- `def _extract_sample_vel_neu(sample: Any) -> Optional[np.ndarray]` *(L1362)*
+- `def _to_eval_track_sample(sample: Any, ts_ns: int, frame: LocalNEUFrame, allowed_enums: Optional[Dict[int, Sequence[str]]]=None) -> Optional[Any]` *(L1375)*
+- `def _build_native_eval_samples(native_samples: Sequence[Any], frame: LocalNEUFrame) -> List[Any]` *(L1451)*
+- `def _build_grid_eval_samples(slots: Sequence[s4_export.GridSlot], samples_by_slot: Mapping[int, Sequence[Any]], frame: LocalNEUFrame, allowed_enums: Optional[Dict[int, Sequence[str]]]=None) -> List[Any]` *(L1477)*
+- `def _invoke_plot_pr(plot_pr_fn: Any, sweep_df: pd.DataFrame, out_dir: Path, title_prefix: str, operating_conf_threshold: float, show: bool) -> None` *(L1500)*
+- `def _emit_pruning_and_cleaning_summaries(pruning_records: Sequence[Dict[str, Any]], out_root_dir: Path, lb: str) -> Path` *(L1520)* — Write `pruning_summary<lb>.json` plus human-readable `cleaning_effect_summary<lb>.csv` and
+- `def _run_episode_inference_and_eval(episode: IngestedEpisode, split_name: str, out_xlsx_path: Path, out_root_dir: Path, lb: str, args: argparse.Namespace, artifact: Optional[TrainedModelArtifact], cal_params: Dict[str, SensorCalibrationParams], same_scenario_cal: bool, conf_threshold: float, template_path: Optional[Path], friendly_priors: Optional[FriendlyUASPriors]) -> Tuple[Dict[str, Any], Any, Dict[str, Any]]` *(L1664)* — Execute Stage 2 (Pass A -> Calibrate -> Pass B -> Pass C) -> Stage 3 -> Stage 3.5 -> Stage 4
+- `def _extract_sweep_df(obj: Any, kind: str) -> Optional[pd.DataFrame]` *(L2421)*
+- `def _extract_eval_summary_dict(eval_obj: Any) -> Dict[str, Any]` *(L2438)*
+- `def _emit_split_and_global_summaries(split_evals: Dict[str, List[Any]], episode_records: List[Dict[str, Any]], out_root_dir: Path, lb: str, no_plots: bool, *, operating_conf_threshold: float=0.3, show_plots: bool=False) -> None` *(L2458)* — Aggregate per-(Scenario, Iteration) & Global summary statistics across train and val splits,
+- `def _ingest_one_descriptor(desc: EpisodeDescriptor, mode_for_ingest: IngestionMode, shared_frame: Optional[LocalNEUFrame], shared_zf: Optional[zipfile.ZipFile], *, origin_lla_prior: Optional[Tuple[float, float, float]]=None, swap_lat_lon: bool=False) -> IngestedEpisode` *(L2628)*
+- `def _ingest_active_descriptors(active_descs: Sequence[EpisodeDescriptor], mode_for_ingest: IngestionMode, share_scenario_origin: bool, shared_zf: Optional[zipfile.ZipFile], *, origin_lla_prior: Optional[Tuple[float, float, float]]=None, swap_lat_lon: bool=False) -> Dict[str, IngestedEpisode]` *(L2670)*
+- `def _invoke_train_model_on_episodes(train_episodes: Sequence[IngestedEpisode], pre_cfg_train: PreprocessConfig, trk_cfg_train: TrackerConfig, post_cfg_train: Optional[PostprocessConfig], val_ep_ids: Sequence[str], enable_post_cleaning: bool) -> TrainedModelArtifact` *(L2700)* — Invoke `train_model_on_episodes` forwarding `postprocess_cfg` (either active Stage 3.5 config
+- `def _ignored_episode_ids(split_obj: DatasetSplit) -> List[str]` *(L2739)*
+- `def build_arg_parser() -> argparse.ArgumentParser` *(L2747)*
+- `def main(argv: Optional[Sequence[str]]=None) -> None` *(L2998)*
+
+## `run_stage1.py`
+- `def main() -> None` *(L43)*
+
+## `stage1/calibrate.py`
+- `def _is_reported_velocity_trusted(meas: CanonicalMeasurement) -> bool` *(L58)* — Check whether a measurement's reported Doppler/ENU velocity vector is trustworthy.
+- **class `SensorCalibrationParams`** *(L83)*
+  - `  def from_dict(cls, data: Dict[str, Any]) -> 'SensorCalibrationParams'` *(L107)*
+- **class `_FastGTTrack`** *(L121)*
+  - `  def __init__(self, track: GroundTruthTrack, t0_ns: int, max_gap_s: float=2.0) -> None` *(L124)*
+  - `  def interp_batch(self, query_ts_s: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]` *(L152)* — Vectorized linear interpolation at query_ts_s (seconds relative to t0_ns).
+- **class `_EpisodeSlice`** *(L184)*
+- `def _residual_labels(mtype: MeasurementType) -> List[str]` *(L194)*
+- `def _physical_variance_floor(mtype: MeasurementType, col_idx: int, label: str) -> float` *(L206)*
+- `def _predict_batch(mtype: MeasurementType, sensor_neu: np.ndarray, gt_pos_neu: np.ndarray, use_2d_ground_range: bool=False) -> np.ndarray` *(L215)* — Vectorized observation model h(x_gt) for the position/range/angle block.
+- `def _compute_residuals_batch(mtype: MeasurementType, z_pos: np.ndarray, h_pred: np.ndarray, bias: np.ndarray) -> np.ndarray` *(L244)* — Compute r = z - h(x) - bias with angular wrapping on bearing/elevation indices.
+- `def _match_scores_batch(mtype: MeasurementType, res: np.ndarray, sensor_neu: np.ndarray, gt_pos_neu: np.ndarray) -> np.ndarray` *(L257)* — Convert residual vectors to scalar gating distances (meters, or radians for BEARING_1D).
+- `def _collect_unassociated_diffs(mtype: MeasurementType, ts_s: np.ndarray, z_pos: np.ndarray, sensor_neu: np.ndarray, fast_gts: List[_FastGTTrack], dt_s: float, use_2d_ground_range: bool=False) -> List[np.ndarray]` *(L286)* — Collect candidate differences z_k - h(x_gt(t_tilde_k - dt_s)) across active GT tracks.
+- `def _histogram_mode_from_diffs(mtype: MeasurementType, b_dim: int, diffs_list: List[np.ndarray]) -> np.ndarray` *(L341)*
+- `def _estimate_unassociated_bias_mode(mtype: MeasurementType, ts_s: np.ndarray, z_pos: np.ndarray, sensor_neu: np.ndarray, fast_gts: List[_FastGTTrack], dt_s: float, use_2d_ground_range: bool=False) -> np.ndarray` *(L384)*
+- `def _estimate_unassociated_bias_mode_slices(mtype: MeasurementType, slices: List[_EpisodeSlice], b_dim: int, dt_s: float, use_2d_ground_range: bool=False) -> np.ndarray` *(L405)*
+- `def _associate_batch(mtype: MeasurementType, ts_s: np.ndarray, z_pos: np.ndarray, sensor_neu: np.ndarray, fast_gts: List[_FastGTTrack], dt_s: float, bias: np.ndarray, gate: float, use_2d_ground_range: bool=False, reject_ambiguous_bearings: bool=False) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]` *(L428)* — Match each measurement stamped at ts_s to its nearest active GT track at true time (ts_s - dt_s),
+- `def _subsample_slices(slices: List[_EpisodeSlice], max_total: int=1600) -> Tuple[List[_EpisodeSlice], int]` *(L524)* — Deterministically stride dense sensor slices for fast coarse clock-skew scanning.
+- `def _associate_slices(mtype: MeasurementType, slices: List[_EpisodeSlice], b_dim: int, dt_s: float, bias: np.ndarray, gate: float, use_2d_ground_range: bool=False, reject_ambiguous_bearings: bool=False) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]` *(L552)* — Episode-isolated association mapping matched indices back to pooled channel arrays.
+- `def _circular_median(angles_rad: np.ndarray) -> float` *(L607)* — Robust circular center for wrapped angles in (-pi, pi].
+- `def _robust_median_bias(mtype: MeasurementType, res: np.ndarray) -> np.ndarray` *(L616)* — Component-wise robust center (circular median for angles, median for linear dims).
+- `def _detect_polar_range_convention(sensor_neu: np.ndarray, gt_pos_neu: np.ndarray, measured_range: np.ndarray) -> str` *(L629)* — Compare slant-range vs ground-range MAD (invariant to constant range bias).
+- `def _coarse_clock_skew_search_with_obj(mtype: MeasurementType, slices: List[_EpisodeSlice], total_events: int, b_dim: int, nominal_gate: float, coarse_gate: float, max_skew_s: float, grid_points: int=41, use_2d_ground_range: bool=False) -> Tuple[float, np.ndarray, float]` *(L643)* — 3-tier coarse-to-fine 1D scan over dt in [-max_skew_s, +max_skew_s] (supporting +-30 s skews)
+- `def _coarse_clock_skew_search_slices(mtype: MeasurementType, slices: List[_EpisodeSlice], total_events: int, b_dim: int, nominal_gate: float, coarse_gate: float, max_skew_s: float, grid_points: int=41, use_2d_ground_range: bool=False) -> Tuple[float, np.ndarray]` *(L742)*
+- `def _coarse_clock_skew_search(mtype: MeasurementType, ts_s: np.ndarray, z_pos: np.ndarray, sensor_neu: np.ndarray, fast_gts: List[_FastGTTrack], nominal_gate: float, coarse_gate: float, max_skew_s: float, grid_points: int=41, use_2d_ground_range: bool=False) -> Tuple[float, np.ndarray]` *(L767)* — Single-slice wrapper around episode-isolated coarse clock-skew search.
+- `def _solve_joint_least_squares(mtype: MeasurementType, ts_s: np.ndarray, z_pos: np.ndarray, sensor_neu: np.ndarray, matched_gt_idx: np.ndarray, fast_gts: List[_FastGTTrack], init_dt: float, init_bias: np.ndarray, max_skew_s: float, use_2d_ground_range: bool=False) -> Tuple[float, np.ndarray, float, np.ndarray, bool]` *(L802)* — Jointly optimize [dt, bias...] on frozen matched (measurement, gt_track) pairs
+- `def _summarize_residual_matrix(mat: np.ndarray, labels: List[str], ang_indices: Tuple[int, ...]) -> Dict[str, Any]` *(L905)*
+- `def _append_velocity_residuals(mtype: MeasurementType, m_idx: np.ndarray, gt_idx: np.ndarray, pos_res: np.ndarray, ts_s: np.ndarray, z_full: np.ndarray, fast_gts: List[_FastGTTrack], dt_s: float) -> np.ndarray` *(L941)*
+- `def _resolve_measurement_episode_key(m_ep: EpisodeKey, fast_gts_by_ep: Dict[EpisodeKey, List[_FastGTTrack]]) -> Optional[EpisodeKey]` *(L963)*
+- `def calibrate_sensors_against_gt(measurements: List[CanonicalMeasurement], gt_tracks: List[GroundTruthTrack], pos_gate_m: float=150.0, bearing_gate_deg: float=15.0, optimize_bias_and_skew: bool=True, max_clock_skew_s: float=30.0, min_samples_for_opt: int=20, msl_harmonized: Optional[bool]=None, geoid_undulation_m: Optional[float]=None) -> Tuple[Dict[str, Any], Dict[str, SensorCalibrationParams]]` *(L976)* — Associate sensor detections to nearest active Dronetag UAV within the same
+- `def _weighted_valid_metric(vals: np.ndarray, weights: np.ndarray) -> float` *(L1422)*
+- `def pool_calibration_dicts(cal_dicts: Sequence[Dict[str, SensorCalibrationParams]]) -> Dict[str, SensorCalibrationParams]` *(L1433)* — Pool SensorCalibrationParams across multiple training episodes weighted by matched_events_post.
+- `def build_calibration_lookup(cal_params: Dict[str, SensorCalibrationParams]) -> Tuple[Dict[Tuple[str, str, str], SensorCalibrationParams], Dict[Tuple[str, str], List[SensorCalibrationParams]]]` *(L1603)* — Build case-insensitive exact (team, sensor_id, meas_type) and deduplicated
+- `def resolve_sensor_calibration(m: CanonicalMeasurement, exact_map: Dict[Tuple[str, str, str], SensorCalibrationParams], by_sensor_only: Dict[Tuple[str, str], List[SensorCalibrationParams]]) -> Optional[SensorCalibrationParams]` *(L1629)* — Resolve calibration parameters for a measurement with unique cross-team fallback.
+- `def apply_calibration_to_measurements(measurements: List[CanonicalMeasurement], cal_params: Dict[str, SensorCalibrationParams], only_significant: bool=True, fill_missing_R: bool=True, reported_r_floor_ratio: float=0.25) -> List[CanonicalMeasurement]` *(L1657)* — Apply learned clock offsets (t_corr = t_tilde - dt_s) and spatial/angular biases
+- `def _clone_measurement_for_training(m: CanonicalMeasurement) -> CanonicalMeasurement` *(L1748)*
+- `def _partition_homogeneous_scans(raw_scans: Sequence[Tuple[int, List[CanonicalMeasurement]]]) -> List[Tuple[int, List[CanonicalMeasurement]]]` *(L1759)* — Partition 25 ms scans strictly by (scenario_id, iteration_id, team_upper,
+- `def _extract_sample_uas_confidence(sample: Any) -> float` *(L1812)* — Extract s_UAS = 1 - P(Clutter | Z) in [0, 1] from a NativeTrackSample, PostprocessedNativeSample, or SampledTrackState.
+- `def _extract_sample_pos_neu(sample: Any, frame: LocalNEUFrame) -> Optional[np.ndarray]` *(L1835)*
+- `def _extract_friendly_serials_from_episode(ep: IngestedEpisode) -> Set[str]` *(L1850)*
+- `def _sweep_optimal_confidence_threshold_native(episode_emissions: Sequence[Tuple[List[Tuple[int, float, np.ndarray]], List[_FastGTTrack]]], threshold_grid: Sequence[float], gate_m: float=50.0, recall_match_window_s: float=0.55) -> float` *(L1858)* — Evaluate global micro-F1 across E_train over threshold_grid counting BOTH TP and FN
+- `def train_model_on_episodes(train_episodes: Sequence[IngestedEpisode], preprocess_cfg: Any, tracker_cfg: Any, *, postprocess_cfg: Optional[Any]=None, enable_track_postprocess: Optional[bool]=None, val_episode_ids: Sequence[str]=(), threshold_grid: Sequence[float]=DEFAULT_CONF_THRESHOLD_GRID) -> TrainedModelArtifact` *(L1996)* — Fit pooled global and per-scenario sensor calibrations across E_train (preventing
+
+## `stage1/geo.py`
+- `def wrap_angle_rad(angle: np.ndarray | float) -> np.ndarray | float` *(L14)* — Wrap radians strictly to (-pi, pi].
+- `def ecef_to_neu_matrix(lat_rad: float, lon_rad: float) -> np.ndarray` *(L25)* — Orthonormal rotation matrix R_ECEF->NEU at reference (lat_rad, lon_rad).
+- `def lla_to_ecef(lat_deg: np.ndarray | float, lon_deg: np.ndarray | float, alt_m: np.ndarray | float) -> np.ndarray` *(L42)* — Convert WGS 84 (lat_deg, lon_deg, alt_m above ellipsoid) to ECEF [..., 3] in meters.
+- `def ecef_to_lla(ecef: np.ndarray) -> np.ndarray` *(L65)* — Convert ECEF [..., 3] meters to WGS 84 [lat_deg, lon_deg, alt_m]
+- `def enu_vel_to_neu_vel(v_east: np.ndarray | float, v_north: np.ndarray | float, v_up: np.ndarray | float) -> np.ndarray` *(L96)* — Permute ENU velocity (E, N, U) to NEU velocity (N, E, U).
+- **class `LocalNEUFrame`** *(L111)*
+  - `  def __post_init__(self) -> None` *(L119)*
+  - `  def origin_ecef(self) -> np.ndarray` *(L132)*
+  - `  def rot_ecef_to_neu(self) -> np.ndarray` *(L136)*
+  - `  def lla_to_neu(self, lat_deg: np.ndarray | float, lon_deg: np.ndarray | float, alt_m: np.ndarray | float) -> np.ndarray` *(L139)*
+  - `  def neu_to_lla(self, neu: np.ndarray) -> np.ndarray` *(L149)*
+  - `  def rotate_cov_to_target_neu(self, cov_origin_neu: np.ndarray, target_lat_deg: float, target_lon_deg: float) -> np.ndarray` *(L153)* — Rotate 3x3 positional covariance from scenario-origin NEU to target-centered NEU.
+- `def meters_per_degree(lat_deg: float) -> tuple[float, float]` *(L166)* — Return approximate (meters_per_deg_lat, meters_per_deg_lon) on WGS 84 ellipsoid.
+
+## `stage1/ingest.py`
+- `def _read_csv_bytes_robust(raw_bytes: bytes) -> pd.DataFrame` *(L73)* — UTF-8-SIG BOM-safe CSV reader with automatic ',' / ';' / '\t' delimiter fallback.
+- `def _read_csv_path_robust(csv_path: Path) -> pd.DataFrame` *(L113)*
+- `def _is_ground_truth_member(rel_parent_str: str, basename: str) -> bool` *(L122)*
+- `def _is_ignored_path_parts(parts: Sequence[str], basename: str) -> bool` *(L126)*
+- `def _select_preferred_template(candidates: Sequence[str], scenario_id: int, iteration_id: int) -> Optional[str]` *(L134)*
+- `def _find_episode_subdirs(iter_dir: Path) -> Tuple[Optional[Path], Optional[Path], Optional[Path], Optional[Path]]` *(L148)*
+- `def _collect_dir_files_rel(target_dir: Path, root_dir: Path, suffixes: Tuple[str, ...]) -> Tuple[str, ...]` *(L170)*
+- `def _find_scenario_dirs_recursive(curr_dir: Path) -> List[Tuple[int, Path]]` *(L189)*
+- `def _discover_episodes_in_dir(root_dir: Path) -> List[EpisodeDescriptor]` *(L202)*
+- `def _discover_episodes_in_zip(zip_path: Path) -> List[EpisodeDescriptor]` *(L276)*
+- `def _build_single_episode_fallback(path: Path) -> EpisodeDescriptor` *(L355)*
+- `def discover_episodes(input_path: str | Path, *, allow_single_episode_fallback: bool=False) -> List[EpisodeDescriptor]` *(L434)* — Discover episodes organized under 'Scenario <N>/Iteration <M>' folders (or inside a .zip archive),
+- `def _normalize_episode_id_token(token: str) -> str` *(L474)*
+- `def split_labeled_episodes(descriptors: Sequence[EpisodeDescriptor], *, val_ratio: float=0.25, val_episodes: Optional[Sequence[str] | str]=None, seed: int=42) -> DatasetSplit` *(L485)* — Partition labeled episodes disjointly by atomic (scenario_id, iteration_id) pairs into
+- `def select_test_episodes(descriptors: Sequence[EpisodeDescriptor]) -> DatasetSplit` *(L580)* — Select exclusively unlabeled episodes (has_ground_truth == False) for test-mode inference,
+- `def _canonicalize_freq_band(freq_hz: float) -> Optional[str]` *(L596)*
+- `def _parse_friend_dataframe(df: pd.DataFrame, serials: Set[str], models: Set[str], freqs_hz: List[float], freq_bands: Set[str], records: List[Dict[str, Any]]) -> None` *(L611)*
+- `def parse_friend_drone_list(source: pd.DataFrame | str | Path | bytes) -> FriendlyUASPriors` *(L690)* — Parse a standalone FriendDroneList DataFrame, CSV/XLSX path, or raw bytes buffer
+- `def load_friend_drone_priors(descriptor: EpisodeDescriptor, *, _open_zf: Optional[zipfile.ZipFile]=None) -> FriendlyUASPriors` *(L734)* — Parse optional FriendDroneList/*.xlsx or *.csv registries attached to an episode
+- `def _iter_zip_episode_members(zf: zipfile.ZipFile, descriptor: EpisodeDescriptor, include_ground_truth: bool) -> Iterator[Tuple[str, str, pd.DataFrame]]` *(L789)*
+- `def iter_episode_csv_sources(descriptor: EpisodeDescriptor, *, include_ground_truth: bool=True, _open_zf: Optional[zipfile.ZipFile]=None) -> Iterator[Tuple[str, str, pd.DataFrame]]` *(L812)* — Yield (category, basename, DataFrame) for a single EpisodeDescriptor.
+- `def compute_episode_origin(descriptor: EpisodeDescriptor, *, include_ground_truth: bool=True, origin_lla_prior: Optional[Sequence[float]]=None, swap_lat_lon: bool=False, _open_zf: Optional[zipfile.ZipFile]=None) -> LocalNEUFrame` *(L843)* — Compute the GT-preferred LocalNEUFrame origin for an episode without building CanonicalMeasurements.
+- `def ingest_episode(descriptor: EpisodeDescriptor, *, mode: IngestionMode='auto', frame: Optional[LocalNEUFrame]=None, origin_lla_prior: Optional[Sequence[float]]=None, swap_lat_lon: bool=False, _open_zf: Optional[zipfile.ZipFile]=None) -> IngestedEpisode` *(L862)* — Ingest a single 'Scenario <N>/Iteration <M>' episode into normalized Stage 1 structures.
+- `def iter_ingested_episodes(input_path: str | Path, *, mode: IngestionMode='auto', scenarios: Optional[Sequence[int]]=None, iterations: Optional[Sequence[int]]=None, share_scenario_origin: bool=False, skip_missing_gt_in_train: bool=False, only_unlabeled_in_extrapolate: bool=False, allow_single_episode_fallback: bool=False, origin_lla_prior: Optional[Sequence[float]]=None, swap_lat_lon: bool=False) -> Iterator[IngestedEpisode]` *(L954)* — Lazily stream normalized IngestedEpisode objects in numeric (scenario_id, iteration_id) order.
+- `def ingest_all_episodes(input_path: str | Path, *, mode: IngestionMode='auto', scenarios: Optional[Sequence[int]]=None, iterations: Optional[Sequence[int]]=None, share_scenario_origin: bool=False, skip_missing_gt_in_train: bool=False, only_unlabeled_in_extrapolate: bool=False, allow_single_episode_fallback: bool=False, origin_lla_prior: Optional[Sequence[float]]=None, swap_lat_lon: bool=False) -> List[IngestedEpisode]` *(L1028)* — Eagerly load and return all matching 'Scenario <N>/Iteration <M>' episodes.
+- `def iter_csv_sources(input_path: str | Path, *, include_ground_truth: bool=True) -> Iterator[Tuple[str, str, pd.DataFrame]]` *(L1058)* — Yield (category, basename, DataFrame) for every CSV inside a single-episode .zip archive or folder.
+- `def parse_sensor_filename(basename: str) -> SensorFileMeta` *(L1120)*
+- `def _dt_series_to_ns(dt: pd.Series) -> Tuple[np.ndarray, np.ndarray]` *(L1141)*
+- `def _parse_exact_numeric_epoch_ns(series: pd.Series, exp10: int, num_vals: np.ndarray) -> np.ndarray` *(L1151)*
+- `def parse_timestamps_ns(series: pd.Series) -> np.ndarray` *(L1188)*
+- `def normalize_columns(df: pd.DataFrame) -> Dict[str, str]` *(L1225)*
+- `def _get_col(df: pd.DataFrame, col_map: Dict[str, str], *candidates: str) -> Optional[pd.Series]` *(L1229)*
+- `def _numeric(series: Optional[pd.Series], n: int) -> np.ndarray` *(L1237)*
+- `def _valid_geodetic_mask(lat: np.ndarray, lon: np.ndarray) -> np.ndarray` *(L1243)*
+- `def _is_null_island_mask(lat: np.ndarray, lon: np.ndarray) -> np.ndarray` *(L1253)*
+- `def _velocity_unit_scales(series: Optional[pd.Series], n: int) -> np.ndarray` *(L1257)*
+- `def detect_azimuth_scale_to_rad(values: np.ndarray, coord_sys: Optional[pd.Series]=None, err_values: Optional[np.ndarray]=None) -> float` *(L1269)* — Column-wide azimuth unit detector: converts whole column from degrees to radians
+- `def detect_elevation_scale_to_rad(values: np.ndarray, az_scale: float, coord_sys: Optional[pd.Series]=None) -> float` *(L1306)* — Column-wide elevation unit detector: converts whole column from degrees to radians
+- `def detect_error_is_degrees(err_x: np.ndarray, err_y: np.ndarray, canonical_sensor_id: str, coord_sys: Optional[pd.Series]=None) -> bool` *(L1329)*
+- `def _detect_error_is_degrees(err_vals: np.ndarray, sensor_id: str) -> bool` *(L1358)*
+- `def _coord_sys_implies_lat_lng_in_xy(cs_series: Optional[pd.Series]) -> bool` *(L1362)* — Detect explicit LAT_LNG / LAT_LON coordinateSystem tags where sensor CSV writers
+- `def _coord_sys_implies_radians(cs_series: Optional[pd.Series]) -> bool` *(L1373)* — Return True when coordinateSystem explicitly specifies radians for Cartesian LLA
+- `def _convert_lla_radians_to_degrees(raw_lat: np.ndarray, raw_lon: np.ndarray, coord_sys: Optional[pd.Series]=None, fallback_coord_sys: Optional[pd.Series]=None, *, origin_lat_deg: Optional[float]=None, origin_lon_deg: Optional[float]=None) -> Tuple[np.ndarray, np.ndarray, np.ndarray]` *(L1395)* — Convert LLA (lat, lon) arrays from radians to degrees when coordinateSystem
+- `def _resolve_file_latlon_orientation(raw_lat: np.ndarray, raw_lon: np.ndarray, origin_lat_deg: float, origin_lon_deg: float, *, force_swap: bool=False) -> Tuple[np.ndarray, np.ndarray, np.ndarray]` *(L1501)* — Per-file mirror-swap consensus + wide-radius row fallback:
+- `def _validate_unlabeled_origin_against_prior(cand_lat: float, cand_lon: float, *, origin_lla_prior: Optional[Sequence[float]]=None, swap_lat_lon: bool=False) -> Tuple[float, float]` *(L1572)* — Validate unlabeled episode origin (e.g. Scenario 2 / Iteration 1) against training-campaign
+- `def _geometric_medoid_2d(lats: Sequence[float], lons: Sequence[float]) -> Tuple[float, float]` *(L1605)*
+- `def compute_scenario_origin(raw_datasets: List[Tuple[str, str, pd.DataFrame]], *, origin_lla_prior: Optional[Sequence[float]]=None, swap_lat_lon: bool=False) -> LocalNEUFrame` *(L1617)* — GT-Preferred 3-Tier origin estimator for the episode LocalNEUFrame:
+- `def load_ground_truth(basename: str, df: pd.DataFrame, frame: LocalNEUFrame, *, scenario_id: Optional[int]=None, iteration_id: Optional[int]=None) -> GroundTruthTrack` *(L1768)*
+- `def _finalize_noise(stds: np.ndarray) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]` *(L1848)*
+- `def _pick_str(primary: Optional[pd.Series], secondary: Optional[pd.Series], idx: int) -> Optional[str]` *(L1857)*
+- `def ingest_sensor_dataframe(meta: SensorFileMeta, df: pd.DataFrame, frame: LocalNEUFrame, *, scenario_id: Optional[int]=None, iteration_id: Optional[int]=None, force_swap_lat_lon: bool=False) -> List[CanonicalMeasurement]` *(L1869)*
+
+## `stage1/models.py`
+- `def _coerce_origin_lla_prior(raw: Any) -> Optional[Tuple[float, float, float]]` *(L34)* — Normalize an optional (lat_deg, lon_deg[, alt_m]) prior from tuple/list/dict into a 3-float tuple.
+- `def _to_json_compatible(obj: Any) -> Any` *(L66)* — Recursively convert frozenset/set, NumPy scalars/arrays, Enums, Paths, and non-finite floats for JSON.
+- **class `MeasurementType((str, Enum))`** *(L98)*
+- **class `SensorFileMeta`** *(L110)*
+- **class `CanonicalMeasurement`** *(L124)*
+- **class `GroundTruthTrack`** *(L156)*
+- **class `EpisodeDescriptor`** *(L171)*
+  - `  def episode_key(self) -> Tuple[int, int]` *(L187)*
+  - `  def episode_id(self) -> str` *(L191)*
+  - `  def display_name(self) -> str` *(L195)*
+  - `  def submission_filename(self) -> str` *(L199)*
+  - `  def has_ground_truth(self) -> bool` *(L203)*
+- **class `FriendlyUASPriors`** *(L208)*
+  - `  def __post_init__(self) -> None` *(L219)*
+  - `  def is_empty(self) -> bool` *(L240)*
+  - `  def matches_serial(self, serial: Optional[str]) -> bool` *(L248)*
+  - `  def matches_model(self, model: Optional[str]) -> bool` *(L261)*
+  - `  def to_dict(self) -> Dict[str, Any]` *(L273)*
+  - `  def from_dict(cls, data: Dict[str, Any]) -> 'FriendlyUASPriors'` *(L283)*
+- **class `IngestedEpisode`** *(L298)*
+  - `  def friendly_uas_priors(self) -> FriendlyUASPriors` *(L311)*
+  - `  def scenario_id(self) -> int` *(L315)*
+  - `  def iteration_id(self) -> int` *(L319)*
+  - `  def episode_id(self) -> str` *(L323)*
+  - `  def display_name(self) -> str` *(L327)*
+  - `  def submission_filename(self) -> str` *(L331)*
+  - `  def is_training(self) -> bool` *(L335)*
+  - `  def is_validation(self) -> bool` *(L339)*
+  - `  def is_test(self) -> bool` *(L343)*
+  - `  def is_labeled(self) -> bool` *(L347)*
+  - `  def non_empty_gt_tracks(self) -> List[GroundTruthTrack]` *(L351)*
+- **class `DatasetSplit`** *(L356)*
+  - `  def ignored_unlabeled_descriptors(self) -> Tuple[EpisodeDescriptor, ...]` *(L366)*
+  - `  def ignored_labeled_descriptors(self) -> Tuple[EpisodeDescriptor, ...]` *(L370)*
+- **class `SensorCalibrationParams`** *(L375)*
+  - `  def from_dict(cls, data: Dict[str, Any]) -> 'SensorCalibrationParams'` *(L399)*
+- **class `ScenarioCalMap((dict,))`** *(L409)*
+  - `  def __init__(self, mapping: Optional[Dict[Any, Dict[str, SensorCalibrationParams]]]=None) -> None` *(L414)*
+  - `  def __getitem__(self, key: Any) -> Dict[str, SensorCalibrationParams]` *(L420)*
+  - `  def __setitem__(self, key: Any, value: Dict[str, SensorCalibrationParams]) -> None` *(L423)*
+  - `  def __contains__(self, key: object) -> bool` *(L426)*
+  - `  def get(self, key: Any, default: Any=None) -> Any` *(L429)*
+- **class `TrainedModelArtifact`** *(L434)*
+  - `  def __post_init__(self) -> None` *(L455)*
+  - `  def cal_params_for_scenario(self, scenario_id: Optional[int]) -> Dict[str, SensorCalibrationParams]` *(L460)* — Return global calibration merged with scenario-specific pooled calibration when available.
+  - `  def to_dict(self) -> Dict[str, Any]` *(L469)*
+  - `  def from_dict(cls, data: Dict[str, Any]) -> 'TrainedModelArtifact'` *(L504)*
+  - `  def to_json(self, path: Optional[str | Path]=None) -> str` *(L545)*
+  - `  def from_json(cls, path_or_json: str | Path) -> 'TrainedModelArtifact'` *(L554)*
+
+## `stage1/profiler.py`
+- `def profile_archive(raw_datasets: Iterable[Tuple[str, str, pd.DataFrame]]) -> Dict[str, Any]` *(L26)* — Produce a structured diagnostic report for ground-truth and sensor CSV streams.
+- `def profile_episode(descriptor: EpisodeDescriptor, *, mode: IngestionMode='train_val', split_role: Optional[str]=None, _open_zf: Optional[zipfile.ZipFile]=None) -> Dict[str, Any]` *(L150)* — Profile a single discovered episode while enforcing v3.0 train_val/train/test data isolation
+- `def profile_dataset(input_path: str | Path, *, mode: IngestionMode='train_val', val_ratio: float=0.25, val_episodes: Optional[Sequence[str]]=None, split_seed: int=42, scenarios: Optional[Sequence[int]]=None, iterations: Optional[Sequence[int]]=None, allow_single_episode_fallback: bool=False) -> Dict[str, Any]` *(L211)* — Profile active episodes in a multi-episode campaign folder or .zip archive
+- `def main() -> None` *(L341)*
+- `def cast_mode(val: str) -> IngestionMode` *(L377)*
+
+## `stage2/preprocess.py`
+- **class `PreprocessConfig`** *(L151)*
+- **class `PreprocessReport`** *(L225)*
+  - `  def to_dict(self) -> Dict[str, Any]` *(L245)*
+- `def _clone_measurement(m: CanonicalMeasurement) -> CanonicalMeasurement` *(L249)* — Copy CanonicalMeasurement while cloning mutable numeric arrays, flags, and top-level metadata dict.
+- `def _sort_measurements_episode_chronological(events: List[CanonicalMeasurement]) -> None` *(L262)* — Sort chronologically while preserving episode isolation when episode provenance is present.
+- `def normalize_friendly_serial(val: Any) -> str` *(L279)* — Trim leading/trailing whitespace, quotes, and float .0 artifacts from FriendDroneList serials.
+- `def _stage2_normalize_friendly_serial(val: Any) -> Optional[str]` *(L292)* — Stage 2 -> Stage 3 bridge helper returning uppercase normalized serial (or None for
+- `def normalize_friend_drone_rows(rows_or_df: Any) -> List[Dict[str, str]]` *(L312)* — Normalize FriendDroneList Excel/dict records by stripping header and cell whitespace
+- `def trust_reported_velocity(meas: CanonicalMeasurement) -> bool` *(L361)* — Return False for sensors with verified bogus velocity fields (such as Charlie_VKYY
+- `def _is_null_island_lla(lla: np.ndarray) -> bool` *(L373)*
+- `def _handle_null_sensor_pose_on_absolute_target(meas: CanonicalMeasurement) -> None` *(L379)* — Preserve valid target LLA/NEU rows on sensors that report (0, 0, 0) sensor_location
+- `def resolve_measurement_alt_m(meas: CanonicalMeasurement, frame: Optional[LocalNEUFrame]=None) -> Optional[float]` *(L405)* — Compute origin-invariant WGS 84 ellipsoidal target altitude alt_m (meters).
+- `def _is_cyber_or_rf_for_alt0(meas: CanonicalMeasurement) -> bool` *(L461)*
+- `def _maybe_downcast_alt0_cyber_rf_in_place(meas: CanonicalMeasurement, frame: Optional[LocalNEUFrame], alt0_abs_tol_m: float=0.05) -> bool` *(L470)* — Downcast 2D-effective Cyber/RF detections with location_z == 0.0 (MMJJ, IKJX, partial STUG)
+- `def _rescue_radians_lla_in_place(measurements: Sequence[CanonicalMeasurement], frame: Optional[LocalNEUFrame]) -> int` *(L519)* — Detect and repair LLA measurements whose coord_system specifies radians
+- `def rescue_mirror_swap_by_file(measurements: Sequence[CanonicalMeasurement], frame: Optional[LocalNEUFrame], *, force_swap: bool=False) -> int` *(L657)* — Per-file mirror-swap consensus repair (v3.2):
+- `def _downgrade_placeholder_const_range_cameras_in_place(measurements: Sequence[CanonicalMeasurement], cfg: PreprocessConfig) -> int` *(L767)* — Detect placeholder constant-range camera/polar streams (e.g. Alpha_NJQL @ 1.00 m,
+- `def _measurement_attribute_richness(meas: CanonicalMeasurement) -> Tuple[int, float]` *(L825)* — Score attribute completeness so exact deduplication retains the richest row.
+- `def deduplicate_exact_measurements(measurements: Sequence[CanonicalMeasurement], *, pos_decimals: int=2, angle_decimals: int=4, time_decimals: int=3) -> Tuple[List[CanonicalMeasurement], int]` *(L843)* — Remove exact/near-exact repeat detections (default 0.01 m, 0.0001 rad = 0.0057 deg, 1 ms)
+- `def apply_domain_gate(measurements: Sequence[CanonicalMeasurement], *, frame: Optional[LocalNEUFrame]=None, max_range_m: Optional[float]=5000.0, min_alt_m: Optional[float]=-50.0, max_alt_m: Optional[float]=1000.0, max_speed_mps: Optional[float]=60.0, downcast_alt0_cyber_rf: bool=True, alt0_abs_tol_m: float=0.05) -> Tuple[List[CanonicalMeasurement], Dict[str, int]]` *(L911)* — Origin-invariant C-UAS physical domain gate (v3.2):
+- `def tag_frozen_holds(measurements: Sequence[CanonicalMeasurement], *, eps_m: float=0.05, r_inflation: float=9.0, require_object_id: bool=True) -> Tuple[List[CanonicalMeasurement], int]` *(L993)* — Tag consecutive held/frozen positions (within eps_m = 0.05 m in 3D/2D NEU) per
+- `def _resolve_geoid_undulation(frame: LocalNEUFrame, cfg: PreprocessConfig) -> Tuple[float, str]` *(L1063)* — Determine geoid undulation N = h_WGS84 - H_MSL at scenario origin.
+- `def _resolve_geoid_undulation_m(frame: LocalNEUFrame, cfg: PreprocessConfig) -> float` *(L1143)*
+- `def _is_msl_datum(datum: Optional[str]) -> bool` *(L1148)*
+- `def _normalize_label_text(text: str) -> str` *(L1167)*
+- `def _match_canonical_label(text: str) -> str` *(L1171)*
+- `def _normalize_confidence(raw_conf: Any) -> Optional[float]` *(L1181)*
+- `def _collect_classification_candidates(node: Any, parent_conf: float=1.0, depth: int=0) -> List[Tuple[int, float, str]]` *(L1197)*
+- `def _parse_structured_text(text: str) -> Any` *(L1244)*
+- `def _extract_primary_classification(raw_cls: Optional[str], metadata: Optional[Dict[str, Any]]=None) -> Tuple[str, Optional[float]]` *(L1255)*
+- `def _has_flag_prefix(flags: Iterable[str], prefix: str) -> bool` *(L1324)*
+- `def _apply_msl_harmonization_in_place(meas: CanonicalMeasurement, frame: LocalNEUFrame, undulation_m: float) -> Tuple[bool, bool]` *(L1328)*
+- `def _compute_episode_ground_ref_u_m(events: List[CanonicalMeasurement], frame: LocalNEUFrame) -> Dict[EpisodeKey, float]` *(L1368)*
+- `def _sanitize_noise_fields(meas: CanonicalMeasurement) -> None` *(L1402)*
+- `def _try_repair_swapped_lat_lon_in_place(meas: CanonicalMeasurement, frame: Optional[LocalNEUFrame], max_radius_m: float) -> bool` *(L1448)*
+- `def _check_physical_sanity(meas: CanonicalMeasurement, cfg: PreprocessConfig, ground_ref_u_m: float=0.0, frame: Optional[LocalNEUFrame]=None) -> Optional[str]` *(L1492)*
+- `def _is_primary_cyber_or_utm(meas: CanonicalMeasurement) -> bool` *(L1594)*
+- `def _project_for_whitelist(meas: CanonicalMeasurement) -> Optional[Tuple[float, float, Optional[float]]]` *(L1603)*
+- `def _measured_speed(meas: CanonicalMeasurement) -> Optional[float]` *(L1631)*
+- `def _estimate_finite_diff_speeds(events: Sequence[CanonicalMeasurement]) -> Dict[int, float]` *(L1641)* — Estimate finite-difference 3D/2D speed along (episode, sensor_key, raw_object_id) streams
+- `def _radar_voxel(meas: CanonicalMeasurement, cell_size: float, alt_cell_size: float) -> RadarVoxelKey` *(L1678)*
+- `def _is_high_conf_uas_cluster_item(item: Sequence[Any], min_conf: float) -> bool` *(L1689)*
+- `def _has_uas_taxonomy_exemption(items: Sequence[Sequence[Any]], cfg: PreprocessConfig) -> bool` *(L1697)*
+- `def _evaluate_radar_cluster_is_static_clutter(items: Sequence[Sequence[Any]], cfg: PreprocessConfig) -> bool` *(L1707)*
+- `def _build_static_clutter_voxels(events: List[CanonicalMeasurement], cfg: PreprocessConfig, fd_speeds: Optional[Dict[int, float]]=None) -> Set[RadarVoxelKey]` *(L1734)*
+- `def _score_clutter_and_initiation(meas: CanonicalMeasurement, in_static_clutter_cell: bool, cfg: PreprocessConfig) -> Tuple[float, bool]` *(L1833)*
+- `def _has_identification_utility(meas: CanonicalMeasurement, friendly_serial_set: FrozenSet[str]) -> bool` *(L1899)* — Identification Utility U_id(z_l) in {0, 1}:
+- `def _gates_active_track_states(pos_neu: Tuple[float, float, Optional[float]], meas: CanonicalMeasurement, active_track_states: Optional[Sequence[Any]]) -> bool` *(L1951)* — Check whether measurement gates onto any provided active/tentative track state (chi2_{m,0.99}).
+- `def prune_low_utility_outliers(measurements: Sequence[CanonicalMeasurement], active_track_states: Optional[Sequence[Any]]=None, *, cfg: Optional[PreprocessConfig]=None, config: Optional[PreprocessConfig]=None, report: Optional[PreprocessReport]=None, frame: Optional[LocalNEUFrame]=None, k_nn: Optional[int]=None, v_ref_mps: Optional[float]=None, iso_min_dist_m: Optional[float]=None, iso_quantile: Optional[float]=None, corridor_dt_s: Optional[float]=None, corridor_vmax_mps: Optional[float]=None, corridor_vu_max_mps: Optional[float]=None, corridor_d0_m: Optional[float]=None, corridor_u0_m: Optional[float]=None, min_corridor_neighbors: Optional[int]=None, friendly_serials: Optional[Iterable[str]]=None) -> Tuple[List[CanonicalMeasurement], Dict[str, int]]` *(L2012)* — Stage 2 Pass C — Dual-Criterion Utility-Aware Outlier Pruning (v3.2):
+- `def sanitize_and_harmonize(measurements: List[CanonicalMeasurement], frame: LocalNEUFrame, cfg: Optional[PreprocessConfig]=None) -> Tuple[List[CanonicalMeasurement], PreprocessReport]` *(L2246)* — Stage 2 Pass A (non-mutating): radian-LLA rescue (LAT_LNG_RAD_M), MSL-to-WGS 84
+- `def score_and_mask_clutter(measurements: List[CanonicalMeasurement], cfg: Optional[PreprocessConfig]=None, report: Optional[PreprocessReport]=None) -> Tuple[List[CanonicalMeasurement], PreprocessReport]` *(L2371)* — Stage 2 Pass B: 3D static radar clutter map + per-detection clutter prior & initiation scoring.
+- `def preprocess_measurements(measurements: List[CanonicalMeasurement], frame: LocalNEUFrame, cfg: Optional[PreprocessConfig]=None, *, active_track_states: Optional[Sequence[Any]]=None, friendly_serials: Optional[Iterable[str]]=None) -> Tuple[List[CanonicalMeasurement], PreprocessReport]` *(L2424)* — Combined Stage 2 convenience wrapper (Pass A + Pass B + optional Pass C utility pruning).
+
+## `stage3/attributes.py`
+- `def normalize_friendly_serial(raw_serial: Any) -> Optional[str]` *(L214)* — Strip surrounding whitespace/quotes and normalize a UAS serial token to uppercase.
+- `def _is_frozen_hold_measurement(meas: CanonicalMeasurement) -> bool` *(L227)* — Return True if Stage 2 flagged this detection as a frozen/held repeat frame.
+- `def _measurement_trusts_reported_velocity(meas: CanonicalMeasurement) -> bool` *(L239)* — Check whether a measurement's reported velocity is trustworthy (False for Charlie_VKYY
+- **class `TrackAttributesSnapshot`** *(L259)*
+  - `  def __post_init__(self) -> None` *(L271)*
+- **class `_NormalizedFriendlyPriors`** *(L279)*
+  - `  def is_empty(self) -> bool` *(L289)*
+- `def _normalize_confidence(raw_conf: Any) -> Optional[float]` *(L301)* — Normalize SAPIENT confidence in (0, 1] or (0, 100], treating 0.0 protobuf defaults as unset.
+- `def _modality_weight(modality: str, canonical_sensor_id: str='') -> float` *(L318)*
+- `def _match_canonical_label(text: str) -> str` *(L343)*
+- `def _parse_structured(text: str) -> Any` *(L353)*
+- `def _collect_weighted_labels(node: Any, parent_w: float=1.0, depth: int=0) -> List[Tuple[str, float]]` *(L364)*
+- `def _extract_weighted_classes(raw_cls: Optional[str], metadata: Optional[Dict[str, Any]]=None) -> List[Tuple[str, float]]` *(L401)* — Extract [(canonical_label, weight), ...] from SAPIENT classification strings,
+- `def _extract_raw_class_tokens(raw_cls: Optional[str]) -> List[str]` *(L448)* — Backward-compatible helper returning canonical label strings sorted by confidence weight.
+- `def _freq_mhz_to_band(f_mhz: float, bw_mhz: float=0.0) -> Optional[str]` *(L461)*
+- `def _numeric_to_mhz(val: float) -> Optional[float]` *(L474)*
+- `def _extract_freq_details(text: str, signal_meta: Any=None) -> Tuple[Optional[str], bool, List[float]]` *(L488)* — Extract (canonical_band, has_any_rf_freq_evidence, observed_frequencies_mhz) from
+- `def _extract_freq_band_with_evidence(text: str, signal_meta: Any=None) -> Tuple[Optional[str], bool]` *(L573)* — Extract canonical Table C.4 frequency band and whether ANY explicit RF frequency
+- `def _extract_freq_band(text: str) -> Optional[str]` *(L582)* — Backward-compatible wrapper returning matched canonical frequency band or None.
+- `def _iter_scalar_items(val: Any) -> Iterable[Any]` *(L588)*
+- `def _normalize_friendly_priors(priors: Optional[Any]) -> Optional[_NormalizedFriendlyPriors]` *(L598)* — Normalize Stage 1 `FriendlyUASPriors` (or dict equivalent) into fast lookup sets/patterns
+- `def _serial_matches_friendly(obs_serial_raw: str, friendly_serials: FrozenSet[str]) -> bool` *(L787)*
+- **class `AttributeFusionState`** *(L804)*
+  - `  def __init__(self, friendly_priors: Optional[FriendlyUASPriors]=None) -> None` *(L807)*
+  - `  def sensor_keys(self) -> Set[str]` *(L849)* — Distinct normalized TEAM:SENSOR keys that contributed non-frozen updates to this track.
+  - `  def mean_clutter_prior(self) -> float` *(L854)* — Running mean Stage 2 clutter prior across detections associated to this track.
+  - `  def merge_from(self, other: 'AttributeFusionState') -> None` *(L858)* — Fold categorical votes, sensor diversity, hit counts, time span, UTM flags,
+  - `  def set_friendly_priors(self, friendly_priors: Optional[FriendlyUASPriors]) -> None` *(L961)*
+  - `  def posterior_probs(self) -> np.ndarray` *(L964)*
+  - `  def compatibility_log_likelihood(self, meas: CanonicalMeasurement) -> float` *(L968)* — Evaluate soft attribute compatibility ln P(attr_meas | track_posterior) in [-3.5, 0.0]
+  - `  def update(self, meas: CanonicalMeasurement, assoc_weight: float=1.0) -> None` *(L990)* — Incorporate rate-discounted, Stage-2-aligned classification, identity, and RF/cyber metadata.
+  - `  def _apply_friendly_priors_update(self, *, blob: str, eff_w: float, assoc_weight: float, observed_serials: Set[str], matched_canon_model: Optional[str], matched_protocol: Optional[str], matched_band: Optional[str], observed_mhz: Sequence[float]) -> None` *(L1398)*
+  - `  def apply_kinematic_hint(self, speed_horiz: float, alt_agl_proxy: float, mode_probs: np.ndarray, dt_s: float=1.0, *, trust_reported_velocity: Optional[bool]=None, is_frozen_hold: Optional[bool]=None) -> None` *(L1469)* — Time-normalized kinematic likelihood update for cruise, agile/hover, and stationary radar ghosts.
+  - `  def snapshot(self, class_conf_threshold: float=0.4, id_conf_threshold: float=0.65) -> TrackAttributesSnapshot` *(L1512)* — Produce standardized dropdown values and multi-sensor-corroborated s_UAS confidence:
+
+## `stage3/imm_ukf.py`
+- **class `IMMConfig`** *(L22)*
+- **class `ModeMeasurementStats`** *(L55)*
+- **class `PredictionTransition`** *(L65)*
+- **class `SmoothingCheckpoint`** *(L73)*
+- `def ensure_spd(P: np.ndarray, min_eig: float=1e-09) -> np.ndarray` *(L85)* — Symmetrize and clamp eigenvalues to guarantee symmetric positive-definiteness.
+- `def safe_cholesky(P: np.ndarray) -> np.ndarray` *(L98)* — Lower-triangular Cholesky factor with SPD fallback.
+- `def _ut_weights(n: int, cfg: IMMConfig) -> Tuple[float, np.ndarray, np.ndarray]` *(L107)*
+- `def _generate_sigma_points(x: np.ndarray, P: np.ndarray, scale: float) -> np.ndarray` *(L122)* — Return sigma points with shape (2n + 1, n).
+- `def _build_cv_matrices(dt: float, cfg: IMMConfig) -> Tuple[np.ndarray, np.ndarray]` *(L134)*
+- `def _build_stat_matrices(dt: float, cfg: IMMConfig) -> Tuple[np.ndarray, np.ndarray]` *(L150)*
+- `def _f_ct(pts: np.ndarray, dt: float, cfg: IMMConfig) -> np.ndarray` *(L180)* — Vectorized horizontal coordinated turn + vertical CV propagation for (K, 7) sigma points.
+- `def _q_ct(dt: float, cfg: IMMConfig) -> np.ndarray` *(L207)*
+- `def _linear_H(mtype: MeasurementType) -> Optional[np.ndarray]` *(L219)*
+- `def _h_nonlinear(pts: np.ndarray, mtype: MeasurementType, sensor_neu: np.ndarray, use_2d_ground_range: bool=False) -> np.ndarray` *(L234)* — Evaluate nonlinear measurement model h(X; s) on (K, 7) sigma points.
+- `def _circular_weighted_mean(Z: np.ndarray, wm: np.ndarray, ang_idx: Tuple[int, ...]) -> np.ndarray` *(L258)*
+- `def _wrap_vec(v: np.ndarray, ang_idx: Tuple[int, ...]) -> np.ndarray` *(L267)*
+- **class `IMMUKF`** *(L274)*
+  - `  def __init__(self, x0: np.ndarray, P0: np.ndarray, init_mode_probs: Optional[np.ndarray]=None, cfg: Optional[IMMConfig]=None) -> None` *(L277)*
+  - `  def _transition_matrix(self, dt: float) -> np.ndarray` *(L316)* — Compute continuous-time Markov transition matrix exp(Lambda * dt) via cached 3x3 eigendecomposition.
+  - `  def combined_state(self) -> Tuple[np.ndarray, np.ndarray]` *(L334)* — Step 4: Moment-matched combined IMM state vector and 7x7 covariance.
+  - `  def _mix_and_predict(self, dt: float) -> Tuple[List[np.ndarray], List[np.ndarray], np.ndarray]` *(L343)* — Non-mutating Step 1 (IMM Mixing) + Step 3A (Mode-Matched Prediction).
+  - `  def predict(self, dt: float) -> None` *(L391)* — Advance internal filter state forward by dt seconds.
+  - `  def predict_clone(self, dt: float) -> 'IMMUKF'` *(L399)* — Return a non-mutating mode-preserving predicted clone at +dt seconds.
+  - `  def predict_only(self, dt: float) -> Tuple[np.ndarray, np.ndarray]` *(L418)* — Non-mutating prediction used for sampling onto the 100 ms submission grid.
+  - `  def predict_with_cross_cov(self, dt: float) -> PredictionTransition` *(L428)* — Advance the IMM forward by dt seconds and return exact combined moments
+  - `  def measurement_prediction(self, mtype: MeasurementType, R: np.ndarray, sensor_neu: np.ndarray, use_2d_ground_range: bool=False) -> List[ModeMeasurementStats]` *(L504)* — Compute predicted measurement moments (z_hat, S, L_S, K) for all 3 modes.
+  - `  def innovation_likelihood(self, z: np.ndarray, mtype: MeasurementType, mode_stats: List[ModeMeasurementStats]) -> Tuple[float, float, List[np.ndarray], np.ndarray]` *(L538)* — Evaluate mode-matched innovations, minimum Mahalanobis d^2, and mixture log-likelihood.
+  - `  def update_jpda(self, z_list: List[np.ndarray], betas: np.ndarray, beta_0: float, mtype: MeasurementType, R: Optional[np.ndarray]=None, mode_stats: Optional[List[ModeMeasurementStats]]=None, p_d: float=0.85, p_g: float=0.99, clutter_density: float=1e-05, R_list: Optional[List[np.ndarray]]=None, mode_stats_list: Optional[List[List[ModeMeasurementStats]]]=None) -> None` *(L570)* — Perform heterogeneous-covariance JPDA Gaussian-mixture moment-matching update across
+- `def run_imm_urts_smoother(checkpoints: List[SmoothingCheckpoint]) -> List[Tuple[np.ndarray, np.ndarray]]` *(L664)* — Execute an O(K) backward URTS pass over a chronologically ordered sequence of
+
+## `stage3/postprocess.py`
+- **class `PostprocessConfig`** *(L35)*
+- **class `PostprocessedNativeSample`** *(L71)*
+- **class `TrackFragment`** *(L83)*
+  - `  def __post_init__(self) -> None` *(L105)*
+  - `  def start_ts_ns(self) -> int` *(L146)*
+  - `  def end_ts_ns(self) -> int` *(L150)*
+  - `  def mid_ts_ns(self) -> float` *(L154)*
+  - `  def duration_s(self) -> float` *(L160)*
+  - `  def effective_hits(self) -> int` *(L166)*
+  - `  def to_native_emissions(self) -> List[PostprocessedNativeSample]` *(L175)* — Convert consolidated track into deduplicated native event-timestamp emission samples.
+  - `  def to_grid_samples_by_slot(self, slot_timestamps_ns: Sequence[int]) -> Dict[int, List[Any]]` *(L191)* — Map grid-resampled TrackFragment states onto 100 ms slot indices for write_submission_workbook.
+  - `  def from_native_samples(cls, samples: Sequence[Any]) -> List['TrackFragment']` *(L224)* — Group NativeTrackSample-like objects by track_uuid into TrackFragment instances.
+- **class `PostprocessReport`** *(L287)*
+  - `  def to_dict(self) -> Dict[str, Any]` *(L304)*
+- `def _ensure_spd_3x3(P: np.ndarray, min_eig: float=0.0001) -> np.ndarray` *(L308)*
+- `def _ensure_spd_7x7(P: np.ndarray, min_eig: float=1e-05) -> np.ndarray` *(L316)*
+- `def _normalize_serial(val: Optional[str]) -> str` *(L324)*
+- **class `_Joint7DIMMSmoother`** *(L336)*
+  - `  def __init__(self, imm_params: Optional[Any]=None) -> None` *(L342)*
+  - `  def transition_matrix(self, dt: float) -> np.ndarray` *(L372)*
+  - `  def _cv_F_Q(dt: float, qh: float=1.5, qu: float=0.4, qw: float=0.02, tau_w: float=1.0) -> Tuple[np.ndarray, np.ndarray]` *(L388)*
+  - `  def _stat_F_Q(dt: float, qs_h: float=0.12, qs_u: float=0.08, qw: float=0.01, tau_v: float=1.0, tau_w: float=1.0) -> Tuple[np.ndarray, np.ndarray]` *(L411)*
+  - `  def _ct_propagate_sigma(sig: np.ndarray, dt: float, tau_w: float=6.0) -> np.ndarray` *(L444)*
+  - `  def _sigma_points(self, x: np.ndarray, P: np.ndarray) -> np.ndarray` *(L473)*
+  - `  def predict_mode(self, mode_idx: int, x: np.ndarray, P: np.ndarray, dt: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]` *(L483)* — Return (x_pred, P_pred, cross_cov_C_x_xpred) for mode_idx in {0=CV, 1=CT, 2=STAT}.
+  - `  def predict_combined_forward(self, x: np.ndarray, P: np.ndarray, dt: float, mu: Optional[np.ndarray]=None) -> Tuple[np.ndarray, np.ndarray, np.ndarray]` *(L512)* — Propagate combined 7D state forward by dt and return (x_pred, P_pred, C_cross).
+  - `  def predict_reverse_cv(self, x: np.ndarray, P: np.ndarray, dt_back: float) -> Tuple[np.ndarray, np.ndarray]` *(L540)* — Propagate boundary state backward in time by dt_back >= 0 via reverse CV kinematics.
+  - `  def _project_sigmas_to_obs(sig: np.ndarray, mtype: MeasurementType, sensor_neu: np.ndarray) -> Tuple[np.ndarray, Tuple[int, ...]]` *(L555)*
+  - `  def _resolve_meas_R(meas: CanonicalMeasurement) -> np.ndarray` *(L587)*
+  - `  def _ukf_update_single_mode(self, x: np.ndarray, P: np.ndarray, meas: CanonicalMeasurement, R: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float]` *(L607)*
+  - `  def fit_and_smooth(self, measurements: Sequence[CanonicalMeasurement], x0: np.ndarray, P0: np.ndarray, *, eval_timestamps_ns: np.ndarray, do_rts_smooth: bool=True) -> Tuple[np.ndarray, np.ndarray]` *(L656)* — Run forward 3-Mode 7D IMM-UKF + optional exact backward IMM-URTS smoothing over
+- `def _has_hard_attribute_conflict(a: TrackFragment, b: TrackFragment) -> bool` *(L766)* — Veto merges when confirmed serial numbers differ or confirmed Friendly vs Hostile IFF conflicts.
+- `def _attribute_disagreement_penalty(a: TrackFragment, b: TrackFragment) -> float` *(L780)*
+- `def _interp_fragment_state(frag: TrackFragment, ts_ns: int) -> Tuple[np.ndarray, np.ndarray]` *(L798)*
+- `def _merge_fragment_attributes(chain: Sequence[TrackFragment], total_hits: int, duration_s: float, sensor_keys: Set[str], is_coop: bool) -> Tuple[TrackAttributesSnapshot, Optional[AttributeFusionState], float]` *(L814)* — Merge AttributeFusionState (preserving provenance-tiered uas_confidence) or weighted snapshots.
+- `def _collect_chain_measurements(chain: Sequence[TrackFragment], raw_measurements: Optional[Sequence[CanonicalMeasurement]]) -> List[CanonicalMeasurement]` *(L884)* — Gather constituent raw calibrated measurements, synthesizing inflated pseudo-measurements for uncovered fragments.
+- `def _evaluate_edge_cost(a: TrackFragment, b: TrackFragment, smoother: _Joint7DIMMSmoother, cfg: PostprocessConfig) -> Optional[float]` *(L931)* — Return directed edge assignment cost c(a -> b) if feasible, else None.
+- `def _build_eval_timestamps(native_timestamps_ns: np.ndarray, *, time_interpolation: bool, grid_timestamps_ns: Optional[Sequence[int]], step_ms: int) -> np.ndarray` *(L1035)*
+- `def _reconstruct_and_validate_chain(chain: List[TrackFragment], edge_costs: List[float], raw_measurements: Optional[Sequence[CanonicalMeasurement]], smoother: _Joint7DIMMSmoother, cfg: PostprocessConfig, report: PostprocessReport, *, time_interpolation: bool, grid_timestamps_ns: Optional[Sequence[int]]) -> List[TrackFragment]` *(L1060)* — Jointly refit a candidate stitched chain via forward 7D IMM-UKF + backward IMM-URTS.
+- `def _is_cooperative_track(frag: TrackFragment, friendly_set: FrozenSet[str]) -> bool` *(L1254)*
+- `def postprocess_tracks(fragments: Sequence[TrackFragment], raw_measurements: Optional[Sequence[CanonicalMeasurement]]=None, *, cfg: PostprocessConfig=PostprocessConfig(), imm_params: Optional[Any]=None, time_interpolation: bool=False, grid_timestamps_ns: Optional[Sequence[int]]=None) -> Tuple[List[TrackFragment], PostprocessReport]` *(L1274)* — Stage 3.5 Post-Tracking Consolidation:
+- `def write_postprocess_report(report: PostprocessReport, out_json: Path) -> Path` *(L1440)* — Serialize Stage 3.5 PostprocessReport sidecar (<stem>.postprocess.json).
+
+## `stage3/tracker.py`
+- `def _chi2_ppf_cached(gate_prob: float, df: int) -> float` *(L64)* — Memoized chi-square quantile lookup to avoid per-detection scipy.stats.chi2.ppf overhead.
+- `def _canonical_id(meas: CanonicalMeasurement) -> str` *(L74)*
+- `def _is_utm_measurement(meas: CanonicalMeasurement) -> bool` *(L79)*
+- `def _is_primary_cyber_or_utm(meas: CanonicalMeasurement) -> bool` *(L90)*
+- `def _has_preprocess_tag(meas: CanonicalMeasurement, tag: str) -> bool` *(L98)*
+- `def _is_frozen_hold(meas: CanonicalMeasurement) -> bool` *(L106)*
+- `def _is_downgraded_const_range_ray(meas: CanonicalMeasurement) -> bool` *(L110)*
+- `def _is_alt0_downcast_pos2d(meas: CanonicalMeasurement) -> bool` *(L117)*
+- `def _measurement_trusts_velocity(meas: CanonicalMeasurement) -> bool` *(L121)*
+- `def _coerce_cal_param_dict(raw_map: Optional[Mapping[str, Any]]) -> Dict[str, SensorCalibrationParams]` *(L128)*
+- `def resolve_episode_cal_params(global_cal_params: Optional[Mapping[str, Any]], per_scenario_cal_params: Optional[Mapping[Any, Mapping[str, Any]]]=None, scenario_id: Optional[int]=None) -> Dict[str, SensorCalibrationParams]` *(L142)* — Merge global calibration parameters with scenario-specific overrides for `scenario_id`
+- **class `TrackerConfig`** *(L162)*
+  - `  def __post_init__(self) -> None` *(L211)* — Reconstruct nested dataclass fields that were flattened to dicts by asdict/JSON round-trip.
+- **class `Track`** *(L219)*
+  - `  def age_since_hit_s(self, ts_ns: int) -> float` *(L248)*
+- **class `NativeTrackSample`** *(L253)*
+  - `  def pos_neu(self) -> np.ndarray` *(L262)*
+  - `  def vel_neu(self) -> np.ndarray` *(L266)*
+- **class `SampledTrackState`** *(L271)*
+- `def _solve_jpda_cluster(log_lik_matrix: np.ndarray, gate_mask: np.ndarray, p_d: float, p_g: float, clutter_density: float | np.ndarray=1e-06, max_exact_edges: int=6, log_clutter_density: Optional[np.ndarray]=None) -> Tuple[np.ndarray, np.ndarray]` *(L281)* — Compute marginal association probabilities betas (n_tracks, n_meas) and beta_0 (n_tracks,)
+- `def _triangulate_bearings_with_cov(s1: np.ndarray, az1: float, var_az1: float, s2: np.ndarray, az2: float, var_az2: float, min_angle_deg: float, max_range_m: float=15000.0, min_baseline_m: float=25.0, min_range_m: float=10.0) -> Optional[Tuple[np.ndarray, np.ndarray]]` *(L375)* — 2D horizontal intersection of two BEARING_1D rays with midpoint initialization and
+- `def _triangulate_bearings(s1: np.ndarray, az1: float, s2: np.ndarray, az2: float, min_angle_deg: float, max_range_m: float=15000.0, min_baseline_m: float=25.0, min_range_m: float=10.0) -> Optional[np.ndarray]` *(L433)* — 2D horizontal intersection midpoint of two BEARING_1D rays (backward-compatible wrapper).
+- `def _grid_bucket_id(ts_ns: int, grid_step_ns: int, sorted_grid_ts: Optional[Sequence[int]]=None) -> int` *(L459)* — Assign timestamp `ts_ns` to its causal 100 ms UTC grid interval (t_{g-1}, t_g] so
+- **class `MultiTargetTracker`** *(L474)*
+  - `  def __init__(self, cfg: Optional[TrackerConfig]=None, cal_params: Optional[Mapping[str, Any]]=None, friendly_priors: Optional[FriendlyUASPriors]=None, *, per_scenario_cal_params: Optional[Mapping[Any, Mapping[str, Any]]]=None, scenario_id: Optional[int]=None) -> None` *(L482)*
+  - `  def reset(self, friendly_priors: Optional[FriendlyUASPriors]=None) -> None` *(L521)* — Clear all active, archived, retired, expired, native, and buffered tracker state between episodes.
+  - `  def set_friendly_priors(self, friendly_priors: Optional[FriendlyUASPriors]) -> None` *(L537)* — Update Blue-force FriendDroneList priors for active and future tracks in the episode.
+  - `  def _snapshot_attrs(self, attrs: AttributeFusionState) -> TrackAttributesSnapshot` *(L543)*
+  - `  def _index_cal_params(self) -> None` *(L549)*
+  - `  def _lookup_cal(self, meas: CanonicalMeasurement) -> Optional[SensorCalibrationParams]` *(L568)*
+  - `  def _is_prescaled_frozen_R(self, meas: CanonicalMeasurement, R_mat: np.ndarray, p: Optional[SensorCalibrationParams], default_var: np.ndarray, base_var: np.ndarray) -> bool` *(L585)* — Determine whether `meas.R` was already inflated by 9x in Stage 2 Pass A (`tag_frozen_holds`)
+  - `  def _resolve_R(self, meas: CanonicalMeasurement, oosm_lag_s: float=0.0, apply_assoc_inflation: bool=True) -> np.ndarray` *(L654)*
+  - `  def _use_2d_ground_range(self, meas: CanonicalMeasurement) -> bool` *(L778)*
+  - `  def _clutter_multiplier(self, meas: CanonicalMeasurement) -> float` *(L782)*
+  - `  def _effective_log_clutter_density(self, meas: CanonicalMeasurement, R: np.ndarray) -> float` *(L787)*
+  - `  def _effective_clutter_density(self, meas: CanonicalMeasurement) -> float` *(L804)*
+  - `  def _record_posterior_sample(self, tr: Track, scan_ts_ns: int) -> None` *(L808)* — Record 7D IMM posterior state & 7x7 covariance at native event timestamp (sorted, OOSM-adjusted).
+  - `  def _record_track_measurement(self, tr: Track, meas: CanonicalMeasurement) -> None` *(L841)* — Append constituent calibrated kinematic measurement and provenance tags to `tr`.
+  - `  def _handle_lost_cues(self, lost_cues: List[CanonicalMeasurement]) -> None` *(L856)*
+  - `  def _update_attributes_only(self, meas_list: List[CanonicalMeasurement], scan_ts_ns: int) -> None` *(L878)* — Spatially gate quarantined rows (e.g., LJJX fusion nodes) against existing tracks
+  - `  def _split_homogeneous_subscans(self, meas_list: List[CanonicalMeasurement]) -> List[List[CanonicalMeasurement]]` *(L936)* — Split measurements into chronological, single-(episode, team, canonical_sensor_id,
+  - `  def _validate_episode_boundary(self, scan_measurements: List[CanonicalMeasurement]) -> None` *(L997)*
+  - `  def _record_native_emissions_for_scan(self, scan_ts_ns: int, updated_internal_ids: Set[int]) -> None` *(L1022)* — Record `NativeTrackSample` posterior emissions at `scan_ts_ns` for all confirmed,
+  - `  def collect_native_scan_emissions(self, *, clear: bool=False) -> List[NativeTrackSample]` *(L1067)* — Return chronological non-interpolated target identification and tracking states at
+  - `  def process_scan(self, scan_measurements: List[CanonicalMeasurement]) -> None` *(L1078)* — Process a micro-batched scan (enforcing episode isolation and channel homogeneity).
+  - `  def _passes_coarse_pregate(self, tr_pos: np.ndarray, tr_pos_std: float, meas: CanonicalMeasurement, R_ij: np.ndarray, use_2d: bool) -> bool` *(L1115)* — Fast scalar spatial/angular pre-check to skip 3-mode UKF projections on far-away detections.
+  - `  def _process_single_type_scan(self, valid_meas: List[CanonicalMeasurement]) -> None` *(L1178)*
+  - `  def _try_stitch_expired_track(self, meas: CanonicalMeasurement, scan_ts_ns: int, x0: np.ndarray, P0: np.ndarray, corroborating_meas: Optional[CanonicalMeasurement]=None) -> Optional[Track]` *(L1455)*
+  - `  def _try_initiate(self, meas: CanonicalMeasurement, scan_ts_ns: int) -> Optional[Track]` *(L1545)*
+  - `  def _maintain_lifecycle(self, now_ts_ns: int) -> None` *(L1772)*
+  - `  def export_track_fragments(self, *, include_tentative: bool=True, include_confirmed: bool=True) -> List['TrackFragment']` *(L1869)* — Collect confirmed tracks and eligible low-clutter pre-confirmation TrackFragments
+  - `  def finish(self) -> List['TrackFragment']` *(L2090)* — Finalize episode tracking: flush any buffered URTS smoothing windows when
+  - `  def sample_active_tracks(self, grid_ts_ns: int) -> List[SampledTrackState]` *(L2102)* — Non-destructively predict confirmed, non-clutter active tracks to 100 ms grid tick.
+  - `  def _emit_smoothed_window(self, tr: Track, up_to_ts_ns: Optional[int]) -> None` *(L2137)* — Run URTS over `tr.history`, emit exportable grid ticks with ts_ns <= up_to_ts_ns,
+  - `  def step_grid_tick(self, slot_idx: int, grid_ts_ns: int) -> None` *(L2196)* — Advance all active tracks to 100 ms grid tick `grid_ts_ns`, append a grid checkpoint,
+  - `  def finalize_smoothing(self) -> Dict[int, List[SampledTrackState]]` *(L2242)* — Flush all remaining buffered checkpoints (fixed-lag tail or full-batch tracks).
+- `def group_measurements_into_scans(measurements: List[CanonicalMeasurement], scan_window_ns: int=25000000, *, time_interpolation: bool=False, grid_step_ns: int=100000000, grid_timestamps_ns: Optional[Sequence[int]]=None) -> List[Tuple[int, List[CanonicalMeasurement]]]` *(L2253)* — Group a time-sorted stream into single-modality per-sensor scans keyed by
+
+## `stage4/evaluate.py`
+- `def _norm_platform_key(name: str) -> str` *(L160)*
+- `def _resolve_platform_value(drone_name: str, mapping: Dict[str, str]) -> Optional[str]` *(L164)*
+- `def _try_float(val: Any) -> float` *(L178)*
+- `def _is_abstain(val: str) -> bool` *(L188)*
+- `def _wrap_rad(angle_rad: float | np.ndarray) -> float | np.ndarray` *(L192)*
+- `def _circular_mean_deg(angles_deg: np.ndarray) -> float` *(L196)*
+- `def _opt_round(val: Optional[float], digits: int=4) -> Optional[float]` *(L203)*
+- `def _effective_confidence(sample: 'EvalTrackSample') -> float` *(L209)*
+- **class `EvalTrackSample`** *(L225)*
+- **class `SubmissionLoadDiagnostics`** *(L246)*
+- **class `_MatchedPairMetrics`** *(L255)*
+- **class `_SweepPointAccumulator`** *(L287)*
+  - `  def add_match(self, m: _MatchedPairMetrics) -> None` *(L305)*
+  - `  def merge_from(self, other: '_SweepPointAccumulator') -> None` *(L321)*
+  - `  def to_sweep_row(self) -> Dict[str, Any]` *(L338)*
+- **class `EpisodeEvaluationResult`** *(L394)*
+  - `  def confidence_sweep_df(self) -> pd.DataFrame` *(L418)*
+  - `  def spatial_gate_sweep_df(self) -> pd.DataFrame` *(L422)*
+  - `  def metrics(self) -> Dict[str, Any]` *(L426)*
+  - `  def to_dict(self) -> Dict[str, Any]` *(L429)*
+- **class `SplitEvaluationSummary`** *(L436)*
+  - `  def confidence_sweep_df(self) -> pd.DataFrame` *(L445)*
+  - `  def spatial_gate_sweep_df(self) -> pd.DataFrame` *(L449)*
+  - `  def to_dict(self) -> Dict[str, Any]` *(L452)*
+- **class `_GTInterpolator`** *(L468)*
+  - `  def __init__(self, track: GroundTruthTrack, max_gap_ns: int=2000000000) -> None` *(L471)*
+  - `  def _compute_epoch_velocities(self) -> np.ndarray` *(L502)*
+  - `  def _bracket(self, ts_ns: int) -> Optional[Tuple[int, int, int]]` *(L524)*
+  - `  def at(self, ts_ns: int) -> Optional[Tuple[np.ndarray, np.ndarray]]` *(L539)*
+  - `  def at_with_vel(self, ts_ns: int) -> Optional[Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]]` *(L545)*
+  - `  def gap_corridor_neu(self, ts_ns: int) -> Optional[Tuple[np.ndarray, float]]` *(L574)*
+- `def _parse_submission_timestamp_ns(ts_cell: Any, unix_cell: Any) -> Optional[int]` *(L595)*
+- `def _select_eval_worksheet(wb: openpyxl.Workbook) -> Any` *(L624)*
+- `def _populate_finite_difference_velocities(by_ts: Dict[int, List[EvalTrackSample]], max_vel_gap_ns: int=3000000000) -> Dict[int, List[EvalTrackSample]]` *(L637)* — Estimate NEU finite-difference velocities per track UUID when workbook rows lack velocity columns.
+- `def _ingest_tabular_rows(rows_iter: Iterable[Sequence[Any]], frame: LocalNEUFrame) -> Tuple[List[int], Dict[int, List[EvalTrackSample]], SubmissionLoadDiagnostics]` *(L722)*
+- `def _load_submission_xlsx_with_diagnostics(xlsx_path: str | Path, frame: LocalNEUFrame) -> Tuple[List[int], Dict[int, List[EvalTrackSample]], SubmissionLoadDiagnostics]` *(L836)*
+- `def _coerce_in_memory_samples(raw_samples: Sequence[Any], frame: LocalNEUFrame) -> Tuple[List[int], Dict[int, List[EvalTrackSample]], SubmissionLoadDiagnostics]` *(L862)* — Convert NativeTrackSample / SampledTrackState / EvalTrackSample sequences into EvalTrackSample map.
+- `def load_submission_xlsx(xlsx_path: str | Path, frame: LocalNEUFrame) -> Tuple[List[int], Dict[int, List[EvalTrackSample]]]` *(L952)*
+- `def _detect_is_100ms_grid(sub_grid_ts: Sequence[int]) -> bool` *(L960)* — Heuristically detect whether timestamps align to a uniform 100 ms UTC grid.
+- `def _build_authoritative_eval_grid(sub_grid_ts: List[int], gt_tracks: Sequence[GroundTruthTrack], step_ns: int=100000000) -> Tuple[List[int], int]` *(L984)*
+- `def compute_gospa_frame(gt_positions: np.ndarray, est_positions: np.ndarray, cutoff_c: float=50.0, order_p: float=2.0) -> Tuple[float, float, float, float, List[Tuple[int, int, float]]]` *(L1047)*
+- `def _match_hungarian_frame(gt_positions: np.ndarray, est_samples: Sequence[EvalTrackSample], gate_m: float) -> List[Tuple[int, int, float]]` *(L1098)* — Minimum-cost Hungarian assignment M_f(tau) within spatial gate (Math Spec §5.1).
+- `def _match_clear_mot_frame(gt_keys: List[str], gt_positions: np.ndarray, est_samples: List[EvalTrackSample], carryover_gt_to_uuid: Dict[str, str], gate_m: float) -> List[Tuple[int, int, float]]` *(L1131)*
+- `def compute_target_neu_nees(est: EvalTrackSample, gt_ecef: np.ndarray) -> Tuple[np.ndarray, Optional[float], Optional[float], Optional[float]]` *(L1186)*
+- `def _compute_pair_metrics(gmeta: _GTInterpolator, gt_neu: np.ndarray, gt_ecef: np.ndarray, gt_vel: Optional[np.ndarray], est: EvalTrackSample, dist_3d_m: float, cls_map: Dict[str, str], model_map: Dict[str, str], meta_overrides: Dict[str, Dict[str, str]]) -> _MatchedPairMetrics` *(L1219)*
+- `def compute_average_precision(recalls: Sequence[float], precisions: Sequence[float]) -> float` *(L1308)* — Compute all-point interpolated Average Precision (Math Spec §5.1).
+- `def _macro_f1(y_true: List[str], y_pred: List[str], labels: Sequence[str]) -> Dict[str, Any]` *(L1343)*
+- `def _metadata_field_summary(values: List[str], allowed_enum: Sequence[str], ground_truth_pairs: Optional[List[Tuple[str, str]]]=None) -> Dict[str, Any]` *(L1383)*
+- `def _nees_block(vals: List[float], dof: int) -> Dict[str, Any]` *(L1414)*
+- `def _build_localization_and_angular_blocks(matches: Sequence[_MatchedPairMetrics]) -> Tuple[Dict[str, Any], Dict[str, Any]]` *(L1443)*
+- **class `_SingleEvalOutcome`** *(L1502)*
+- `def _run_grid_point_evaluation(grid_ts: Sequence[int], est_by_ts: Dict[int, List[EvalTrackSample]], unpositioned_by_ts: Dict[int, int], gt_interps: Sequence[_GTInterpolator], *, conf_threshold: float, gate_m: float, threshold_value: float, use_carryover: bool, compute_gospa: bool, gospa_c: float, gospa_p: float, cls_map: Dict[str, str], model_map: Dict[str, str], meta_overrides: Dict[str, Dict[str, str]]) -> _SingleEvalOutcome` *(L1524)*
+- `def _group_gt_reference_epochs(gt_interps: Sequence[_GTInterpolator], bucket_window_ns: int=250000000) -> List[int]` *(L1733)* — Cluster raw Dronetag telemetry epochs into ~1 Hz reference evaluation frames.
+- `def _run_native_point_evaluation(scan_ts: Sequence[int], est_by_ts: Dict[int, List[EvalTrackSample]], unpositioned_by_ts: Dict[int, int], gt_interps: Sequence[_GTInterpolator], *, conf_threshold: float, gate_m: float, threshold_value: float, use_carryover: bool, compute_gospa: bool, gospa_c: float, gospa_p: float, cls_map: Dict[str, str], model_map: Dict[str, str], meta_overrides: Dict[str, Dict[str, str]], match_window_ns: int=_NATIVE_MATCH_WINDOW_NS) -> _SingleEvalOutcome` *(L1759)* — Evaluate non-interpolated native event-timestamp track emissions (Math Spec §4.1):
+- `def _assemble_legacy_and_v3_report(outcome: _SingleEvalOutcome, gt_interps: Sequence[_GTInterpolator], *, submission_xlsx: str | Path, episode_id: Optional[str], scenario_id: Optional[int], iteration_id: Optional[int], interpolation_mode: str, operating_conf_threshold: float, ap_score: Optional[float], sub_ts_count: int, eval_ts_count: int, missing_grid_slots: int, load_diag: SubmissionLoadDiagnostics, gospa_c: float, gospa_p: float, mot_gate_m: float) -> Tuple[Dict[str, Any], Dict[str, Any]]` *(L2059)*
+- `def _discover_companion_candidates_file(tracks_path: Path) -> Optional[Path]` *(L2311)* — Locate optional unthresholded sweep candidates file written alongside an operating-point workbook.
+- `def evaluate_episode_and_sweeps(tracks_xlsx: str | Path, gt_tracks: Sequence[GroundTruthTrack], frame: LocalNEUFrame, *, time_interpolated: bool=False, conf_thresholds: Sequence[float]=DEFAULT_CONF_THRESHOLDS, gate_thresholds: Sequence[float]=DEFAULT_GATE_THRESHOLDS_M, operating_conf_threshold: float=0.3, mot_gate_m: float=50.0, gospa_c: float=50.0, gospa_p: float=2.0, platform_class_map: Optional[Dict[str, str]]=None, platform_metadata_map: Optional[Dict[str, Dict[str, str]]]=None, episode_id: Optional[str]=None, scenario_id: Optional[int]=None, iteration_id: Optional[int]=None, raw_samples: Optional[Sequence[Any]]=None, sweep_tracks_xlsx: Optional[str | Path]=None) -> EpisodeEvaluationResult` *(L2324)* — v3.0 Primary Episode Evaluator (Functional Spec §4.1, §4.2, §5.2 & Math Spec §4.1, §5):
+- `def aggregate_split_evaluations(episode_results: Sequence[EpisodeEvaluationResult], split_name: str) -> SplitEvaluationSummary` *(L2550)* — Pool micro-counts (TP, FP, FN, IDSW) and sample/squared errors across all disjoint episodes
+- `def write_sweep_or_summary_table(df: pd.DataFrame, stem_path: str | Path) -> Tuple[Path, Path]` *(L2761)* — Write a DataFrame to `<stem>.csv` and `<stem>.md` Markdown table.
+- `def resolve_episode_descriptor(descriptors: Sequence[EpisodeDescriptor], submission_xlsx: str | Path, scenario_id: Optional[int]=None, iteration_id: Optional[int]=None) -> EpisodeDescriptor` *(L2788)* — Resolve a single target EpisodeDescriptor via explicit IDs, filename stem, or sole-episode fallback.
+- `def resolve_shared_scenario_frames(descriptors: Sequence[EpisodeDescriptor], share_scenario_origin: bool, open_zf: Optional[zipfile.ZipFile]=None) -> Dict[int, LocalNEUFrame]` *(L2829)* — Compute one shared LocalNEUFrame per Scenario <N> from its lowest-numbered Iteration <M>.
+- `def evaluate_submission(submission_xlsx: str | Path, gt_tracks: List[GroundTruthTrack], frame: LocalNEUFrame, gospa_c: float=50.0, gospa_p: float=2.0, mot_gate_m: float=50.0, platform_class_map: Optional[Dict[str, str]]=None, platform_metadata_map: Optional[Dict[str, Dict[str, str]]]=None, *, scenario_id: Optional[int]=None, iteration_id: Optional[int]=None, time_interpolated: Optional[bool]=None, operating_conf_threshold: float=0.0) -> Dict[str, Any]` *(L2846)* — Evaluate a single-episode track workbook against Dronetag ground-truth tracks.
+- `def evaluate_campaign_directory(submission_dir: str | Path, input_archive: str | Path, out_dir: Optional[str | Path]=None, *, scenario_id: Optional[int]=None, iteration_id: Optional[int]=None, share_scenario_origin: bool=False, skip_missing_submissions: bool=False, time_interpolated: Optional[bool]=None, operating_conf_threshold: float=0.3, val_ratio: float=0.25, val_episodes: Optional[Sequence[str]]=None, split_seed: int=42, gospa_c: float=50.0, gospa_p: float=2.0, mot_gate_m: float=50.0, platform_class_map: Optional[Dict[str, str]]=None, platform_metadata_map: Optional[Dict[str, Dict[str, str]]]=None, print_console_summary: bool=True) -> Dict[str, Any]` *(L2888)* — Batch-evaluate a directory of scenario_<N>_iteration_<M>.xlsx workbooks across a campaign,
+- `def main() -> None` *(L3125)*
+
+## `stage4/exporter.py`
+- **class `GridSlot`** *(L72)*
+- `def _norm_header(val: Any) -> str` *(L80)*
+- `def _find_submission_worksheet(wb: Workbook) -> Worksheet` *(L86)* — Locate the 19-column submission worksheet (preferring wb.active if it matches).
+- `def _validate_template_headers(ws: Worksheet) -> None` *(L101)*
+- `def _parse_cell_timestamp_ns(ts_raw: Any, unix_val_ms: Optional[float]) -> Tuple[str, int]` *(L116)* — Parse an Excel timestamp cell (ISO string or native datetime) to (iso_str, int64_ns).
+- `def load_template_grid(template_xlsx: str | Path) -> Tuple[Workbook, List[GridSlot]]` *(L143)* — Read pre-filled (timestamp, unix_timestamp) rows from an official .xlsx template
+- `def build_synthetic_grid(start_ns: int, end_ns: int, step_ms: int=100) -> Tuple[Workbook, List[GridSlot]]` *(L214)* — Create a fresh 19-column workbook & 100 ms UTC grid when no official template .xlsx is provided.
+- `def _resolve_formula_list_options(wb: Workbook, ws: Worksheet, formula1: Optional[str]) -> Optional[Tuple[str, ...]]` *(L252)*
+- `def extract_workbook_dropdown_enums(wb: Workbook, ws: Optional[Worksheet]=None) -> Dict[int, Tuple[str, ...]]` *(L293)*
+- `def _harmonize_enum_value(val: str, allowed: Sequence[str]) -> str` *(L315)*
+- `def _round_spd_upper_triangle(C_neu: np.ndarray, decimals: int=6) -> Tuple[float, float, float, float, float, float]` *(L333)*
+- `def _safe_float(val: Any) -> Optional[float]` *(L357)*
+- `def _extract_sample_uuid(sample: TrackSampleLike) -> str` *(L367)*
+- `def _extract_sample_pos_neu(sample: TrackSampleLike) -> np.ndarray` *(L374)*
+- `def _extract_sample_cov_pos_neu(sample: TrackSampleLike) -> np.ndarray` *(L385)*
+- `def _extract_sample_attrs(sample: TrackSampleLike) -> Any` *(L404)*
+- `def _extract_sample_uas_confidence(sample: TrackSampleLike) -> float` *(L412)* — Resolve target identification confidence score s_UAS = 1 - P(Clutter | Z_{1:k})
+- `def _passes_conf_threshold(sample: TrackSampleLike, conf_threshold: Optional[float]) -> bool` *(L438)*
+- `def _format_track_row_cells(ts_cell: Any, unix_cell: Any, sample: TrackSampleLike, frame: LocalNEUFrame, allowed_enums: Optional[Dict[int, Sequence[str]]]=None, *, use_uas_conf_column: bool=False) -> List[Any]` *(L444)*
+- `def format_submission_row(slot: GridSlot, track: TrackSampleLike, frame: LocalNEUFrame, allowed_enums: Optional[Dict[int, Sequence[str]]]=None) -> List[Any]` *(L511)*
+- `def format_native_track_row(sample: TrackSampleLike, frame: LocalNEUFrame, allowed_enums: Optional[Dict[int, Sequence[str]]]=None, *, use_uas_conf_column: bool=False) -> List[Any]` *(L522)*
+- `def write_tracks_csv(rows: Sequence[Sequence[Any]], out_csv: str | Path) -> Path` *(L542)* — Serialize 19-column native or 100 ms grid track rows to a UTF-8 CSV file.
+- `def validate_submission_rows(rows: List[List[Any]], allowed_enums: Optional[Dict[int, Sequence[str]]]=None, expected_slots: Optional[Sequence[GridSlot]]=None) -> List[str]` *(L559)*
+- `def _stretch_submission_data_validations(ws: Worksheet, final_row: int) -> None` *(L689)*
+- `def _dedup_samples_by_uuid_keep_latest(samples: Sequence[TrackSampleLike]) -> List[TrackSampleLike]` *(L718)* — Ensure at most one row per track_uuid at an identical timestamp, retaining the latest update.
+- `def write_native_tracks_workbook(native_samples: Sequence[TrackSampleLike], frame: LocalNEUFrame, out_xlsx: str | Path, *, conf_threshold: float=0.3, allowed_enums: Optional[Dict[int, Sequence[str]]]=None, write_csv: bool=False, csv_path: Optional[str | Path]=None, write_candidates_sidecar: bool=True) -> Dict[str, Any]` *(L730)* — v3.0 Default Track Exporter (Functional Spec §3 Algorithm 5 & §5.2):
+- `def write_submission_workbook(wb: Workbook, slots: List[GridSlot], samples_by_slot: Dict[int, List[SampledTrackState]], frame: LocalNEUFrame, out_xlsx: str | Path, *, conf_threshold: float=0.3, allowed_enums: Optional[Dict[int, Sequence[str]]]=None, write_csv: bool=False, csv_path: Optional[str | Path]=None, write_candidates_sidecar: bool=True) -> Dict[str, Any]` *(L874)* — Write 100 ms UTC time-interpolated track states (`--time-interpolation` mode)
+
+## `stage4/plot_tracks.py`
+- `def _normalize_plot_mode(mode: str) -> IngestionMode` *(L46)*
+- `def _ingest_for_plot(desc: EpisodeDescriptor, mode: str, frame: Optional[LocalNEUFrame], open_zf: Optional[zipfile.ZipFile]) -> IngestedEpisode` *(L55)*
+- `def _detect_100ms_grid_timestamps(grid_ts: Sequence[int]) -> bool` *(L71)*
+- `def _compute_ap_from_pr(recalls: Sequence[float], precisions: Sequence[float]) -> float` *(L81)*
+- `def _resolve_plot_geoid_undulation_m(submission_xlsx: Path, explicit_geoid_m: Optional[float]) -> Optional[float]` *(L105)* — Inherit geoid_undulation_used_m from adjacent .stage2.json sidecar when not explicitly provided.
+- `def _load_static_sensor_sites(raw_datasets: Iterable[Tuple[str, str, pd.DataFrame]], frame: LocalNEUFrame, max_radius_m: float=30000.0, geoid_undulation_m: Optional[float]=None) -> Dict[str, np.ndarray]` *(L126)* — Extract median scenario-origin NEU position per canonical sensor channel,
+- `def _extract_sites_from_measurements(measurements: Sequence[CanonicalMeasurement], frame: LocalNEUFrame, max_radius_m: float=30000.0, geoid_undulation_m: Optional[float]=None) -> Dict[str, np.ndarray]` *(L192)*
+- `def _insert_gap_breaks(t_s: np.ndarray, *series: np.ndarray, max_gap_s: float=0.55) -> Tuple[np.ndarray, ...]` *(L231)*
+- `def _isolated_finite_mask(vals: np.ndarray) -> np.ndarray` *(L266)* — Identify finite points bordered on both sides by NaN or array boundaries so they render with markers.
+- `def _ts_ns_to_mpl_dates(ts_ns: np.ndarray, mdates_mod: Any) -> np.ndarray` *(L278)*
+- `def _group_submission_by_uuid(grid_ts: List[int], by_ts: Dict[int, List[EvalTrackSample]], t0_ns: int) -> Dict[str, Dict[str, Any]]` *(L285)*
+- `def _resolve_effective_gap_break_s(is_100ms_grid: bool, fused_tracks: Dict[str, Dict[str, Any]], gap_break_s: Optional[float]) -> float` *(L342)* — Prevent NaN line blanking on native ~1 Hz tracks when default 10 Hz gap_break_s=0.55 is passed,
+- `def _cov_ellipse_params_east_north(cov_target_neu: np.ndarray, lat_deg: float, lon_deg: float, frame: LocalNEUFrame, conf_prob: float=0.95) -> Optional[Tuple[float, float, float]]` *(L370)*
+- `def _build_active_track_intervals_ns(grid_ts: Sequence[int], by_ts: Dict[int, List[EvalTrackSample]], coast_horizon_ns: int=5000000000, tail_hold_ns: int=500000000) -> List[Tuple[int, int]]` *(L403)* — Construct continuous non-coasted [t_start_ns, t_end_ns] intervals per track UUID
+- `def _compute_timeseries_diagnostics(grid_ts: List[int], by_ts: Dict[int, List[EvalTrackSample]], gt_tracks: List[GroundTruthTrack], t0_ns: int, gate_m: float=50.0, *, fallback_end_ns: Optional[int]=None) -> Dict[str, np.ndarray]` *(L439)*
+- `def _safe_legend(ax: Any, **kwargs: Any) -> None` *(L586)*
+- `def plot_precision_recall_and_extensions(sweep_df: Union[pd.DataFrame, Sequence[Dict[str, Any]], str, Path], out_dir: str | Path, title_prefix: str='', *, operating_conf_threshold: Optional[float]=None, show: bool=False) -> Tuple[Path, Path]` *(L597)* — v3.0 PR & Extension Curve Renderer (Functional Spec §4.2, §5.2, §6.4):
+- `def _render_episode_trajectory_and_diagnostic_figures(tracks_xlsx: Path, episode: IngestedEpisode, sensor_sites: Dict[str, np.ndarray], out_dir: Path, *, compare_xlsx: Optional[str | Path]=None, ellipse_step_s: float=3.0, ellipse_conf: float=0.95, max_ellipse_radius_m: float=250.0, max_legend_tracks: int=10, gap_break_s: Optional[float]=None, show: bool=False) -> Tuple[Path, Path]` *(L914)*
+- `def plot_trajectories_gt_and_identified(tracks_xlsx: str | Path, episode: Union[IngestedEpisode, EpisodeDescriptor, str, Path], out_dir: str | Path, *, compare_xlsx: Optional[str | Path]=None, ellipse_step_s: float=3.0, ellipse_conf: float=0.95, max_ellipse_radius_m: float=250.0, max_legend_tracks: int=10, gap_break_s: Optional[float]=None, geoid_undulation_m: Optional[float]=None, show: bool=False) -> Tuple[Path, Path]` *(L1386)* — v3.0 Trajectory & Diagnostics Plotter (Functional Spec §4.3, §5.2, §6.5):
+- `def plot_all(submission_xlsx: str | Path, input_archive: str | Path, out_dir: str | Path, compare_xlsx: Optional[str | Path]=None, ellipse_step_s: float=3.0, ellipse_conf: float=0.95, max_ellipse_radius_m: float=250.0, max_legend_tracks: int=10, gap_break_s: Optional[float]=None, geoid_undulation_m: Optional[float]=None, show: bool=False, *, scenario_id: Optional[int]=None, iteration_id: Optional[int]=None, mode: str='auto', share_scenario_origin: bool=False, episode: Optional[IngestedEpisode]=None, _open_zf: Optional[zipfile.ZipFile]=None) -> Tuple[Path, Path]` *(L1452)*
+- `def plot_campaign_directory(submission_dir: str | Path, input_archive: str | Path, out_dir: str | Path, *, compare_dir: Optional[str | Path]=None, mode: str='auto', scenario_id: Optional[int]=None, iteration_id: Optional[int]=None, share_scenario_origin: bool=False, skip_missing_gt: bool=False, only_unlabeled: bool=False, ellipse_step_s: float=3.0, max_legend_tracks: int=10, geoid_undulation_m: Optional[float]=None, show: bool=False) -> List[str]` *(L1525)* — Batch-render trajectory and diagnostic PNGs for all matching scenario_<N>_iteration_<M> workbooks.
+- `def main() -> None` *(L1611)*
+
+## `test_meridian_pipeline.py`
+- `def _load_pipeline_module() -> Any` *(L177)* — Import the v3.0 run_pipeline orchestrator module.
+- `def _pipeline_script_path() -> Path` *(L185)*
+- **class `_DummyNativeEmission`** *(L193)*
+- `def _write_synthetic_episode(ep_dir: Path, *, include_gt: bool=True, corrupt_gt: bool=False, corrupt_sensor: bool=False, include_template: bool=False, include_friend_list: bool=False, include_nested_zip: bool=False, team_name: str='Delta', drone_name: str='Mavic_3', gt_team: str='RED', base_lat: float=44.43, base_lon: float=26.1, base_alt: float=85.0, t0_ns: int=1726471620000000000, n_steps: int=25, dt_ns: int=500000000, sensor_time_offset_ns: int=0, clock_skew_s: float=0.0, az_bias_deg: float=0.0, omit_sensor_pose: bool=False, all_lost_rows: bool=False, add_extra_rf_sensor: bool=False, submission_filename: Optional[str]=None) -> LocalNEUFrame` *(L204)* — Create a synthetic Scenario <N>/Iteration <M> directory fixture for v3.0 multi-episode tests.
+- **class `TestStage1Geo((unittest.TestCase,))`** *(L372)*
+  - `  def test_wrap_angle_rad_interval(self) -> None` *(L373)*
+  - `  def test_lla_ecef_mixed_broadcast_and_polar_stability(self) -> None` *(L380)*
+  - `  def test_enu_to_neu_velocity_and_local_frame_roundtrip(self) -> None` *(L391)*
+- **class `TestStage1IngestAndProfiler((unittest.TestCase,))`** *(L419)*
+  - `  def test_exact_nanosecond_timestamps_and_mixed_formats(self) -> None` *(L420)*
+  - `  def test_directory_and_zip_discovery_bom_sentinels_and_profiler_parity(self) -> None` *(L439)*
+- **class `TestStage1Calibrate((unittest.TestCase,))`** *(L519)*
+  - `  def test_large_angle_bias_clock_skew_partial_stds_and_idempotency(self) -> None` *(L520)*
+- **class `TestStage2Preprocess((unittest.TestCase,))`** *(L600)*
+  - `  def setUp(self) -> None` *(L601)*
+  - `  def test_taxonomy_parsing_and_msl_datum_detection(self) -> None` *(L604)*
+  - `  def test_dual_msl_harmonization_idempotency_and_psd_check(self) -> None` *(L623)*
+  - `  def test_3d_static_clutter_voxels_overhead_uav_and_polar_whitelisting(self) -> None` *(L644)*
+- **class `TestStage3Attributes((unittest.TestCase,))`** *(L699)*
+  - `  def test_frequency_units_oov_models_and_calibrated_confidence(self) -> None` *(L700)*
+- **class `TestStage3IMMUKFAndTracker((unittest.TestCase,))`** *(L731)*
+  - `  def test_ut_weight_guard_and_heterogeneous_r_jpda(self) -> None` *(L732)*
+  - `  def test_6d_radar_and_cyber_single_uuid_and_mmjj_non_autoconfirm(self) -> None` *(L752)*
+  - `  def test_multisensor_bearing_triangulation_burst_split_and_fixed_lag_retroactive(self) -> None` *(L775)*
+- **class `TestStage4ExporterEvaluatePlot((unittest.TestCase,))`** *(L821)*
+  - `  def setUp(self) -> None` *(L822)*
+  - `  def test_template_export_dropdown_sync_spd_rounding_and_evaluator_defenses(self) -> None` *(L825)*
+- **class `TestRunPipelineIntegration((unittest.TestCase,))`** *(L909)*
+  - `  def test_scan_partition_causality_and_end_to_end_cli(self) -> None` *(L910)*
+- **class `TestMultiEpisodeIngestAndProfiler((unittest.TestCase,))`** *(L996)*
+  - `  def test_discovery_variants_zip_blind_extrapolation_tier3_origin_and_profiler(self) -> None` *(L997)*
+  - `  def test_discovery_collision_and_missing_sensordata_errors(self) -> None` *(L1093)*
+- **class `TestMultiEpisodeCalibrateAndPooling((unittest.TestCase,))`** *(L1117)*
+  - `  def test_episode_isolated_calibration_and_sentinel_geoid_safe_pooling(self) -> None` *(L1118)*
+- **class `TestMultiEpisodePreprocessAndTracker((unittest.TestCase,))`** *(L1214)*
+  - `  def test_provenance_tier3_altitude_guard_and_episode_clutter_isolation(self) -> None` *(L1215)*
+  - `  def test_tracker_deduplicated_cal_lookup_scan_bucketing_and_episode_guard(self) -> None` *(L1284)*
+- **class `TestMultiEpisodeStage4AndCLI((unittest.TestCase,))`** *(L1324)*
+  - `  def test_sub_100ms_grid_snap_and_cross_episode_evaluate_guard(self) -> None` *(L1325)*
+  - `  def test_multi_episode_cli_train_val_test_and_stage4_standalone_batch(self) -> None` *(L1353)*
+- **class `TestLabeledUnlabeledRoutingAndDisjointSplit((unittest.TestCase,))`** *(L1491)*
+  - `  def test_nested_zip_hygiene_auxiliary_discovery_and_disjoint_splits(self) -> None` *(L1492)*
+- **class `TestTrainValidateDisjointWorkflow((unittest.TestCase,))`** *(L1563)*
+  - `  def test_train_artifact_bias_clock_recovery_and_disjoint_validation_f1(self) -> None` *(L1564)*
+- **class `TestDefaultNativeVsTimeInterpolationFlag((unittest.TestCase,))`** *(L1637)*
+  - `  def test_native_event_timestamps_default_vs_100ms_grid_flag_and_zero_track_workbook(self) -> None` *(L1638)*
+- **class `TestThresholdSweepPrecisionRecallAndExtensions((unittest.TestCase,))`** *(L1724)*
+  - `  def test_confidence_and_gate_sweeps_33_columns_spatial_angular_math_and_plots(self) -> None` *(L1725)*
+- **class `TestTrajectoryPlotsGTAndIdentified((unittest.TestCase,))`** *(L1939)*
+  - `  def test_labeled_1hz_native_and_unlabeled_empty_trajectory_plots(self) -> None` *(L1940)*
+- **class `TestEndToEndTestModeIgnoresLabeledData((unittest.TestCase,))`** *(L2014)*
+  - `  def test_test_mode_leaves_corrupted_labeled_episodes_unopened(self) -> None` *(L2015)*
+- **class `TestStage4ExporterNewFunctionalities((unittest.TestCase,))`** *(L2094)*
+  - `  def setUp(self) -> None` *(L2095)*
+  - `  def test_native_same_timestamp_uuid_dedup_conf_filter_csv_and_candidates_sidecar(self) -> None` *(L2099)*
+  - `  def test_grid_submission_conf_threshold_filtering_csv_and_candidates_sidecar(self) -> None` *(L2187)*
+- **class `TestStage4EvaluateNewFunctionalities((unittest.TestCase,))`** *(L2242)*
+  - `  def setUp(self) -> None` *(L2243)*
+  - `  def test_candidates_sidecar_autodiscovery_csv_eval_and_finite_diff_heading_guards(self) -> None` *(L2247)* — Verifies that when evaluate_episode_and_sweeps() runs WITHOUT in-memory raw_samples:
+  - `  def test_native_staggered_scans_epoch_window_gnss_gap_exemption_and_grid_autodetect(self) -> None` *(L2392)* — Verifies Math Spec §4.1 native timestamp evaluation:
+  - `  def test_scenario3_taxonomy_and_split_micro_vs_macro_pooling(self) -> None` *(L2533)*
+  - `  def test_evaluate_campaign_directory_disjoint_split_summaries(self) -> None` *(L2602)*
+- **class `TestStage4PlotTracksNewFunctionalities((unittest.TestCase,))`** *(L2660)*
+  - `  def setUp(self) -> None` *(L2661)*
+  - `  def test_adaptive_gap_break_isolated_markers_and_staggered_native_cardinality(self) -> None` *(L2665)*
+  - `  def test_gate_sweep_csv_cli_empty_sweep_and_campaign_mode_filtering(self) -> None` *(L2728)*
+- **class `TestPipelineHelpersAndSecondaryV3Domain((unittest.TestCase,))`** *(L2796)*
+  - `  def test_pipeline_json_sanitizer_measurement_cloning_and_eval_sample_forwarding(self) -> None` *(L2797)*
+  - `  def test_consumed_ray_ghost_prevention_uuid_stitching_and_friend_drone_list(self) -> None` *(L2880)*
+- `def _resolve_eda_module_and_script() -> Tuple[Any, Path]` *(L2989)* — Locate explore_spacetime_outliers.py in the project top folder (with test_meridian_pipeline.py).
+- **class `TestV32DataCleaningAndUtilityPruning((unittest.TestCase,))`** *(L3003)*
+  - `  def setUp(self) -> None` *(L3004)*
+  - `  def test_per_file_mirror_swap_preserves_far_field_tracks_unsplit(self) -> None` *(L3008)* — Verifies that when a sensor file mislabels (lon, lat) as (lat, lon) (all 84 archive CSVs),
+  - `  def test_placeholder_constant_range_camera_downgrade_njql_and_fgix(self) -> None` *(L3061)* — Verifies Alpha_NJQL (constant 1.00 m <= 1.01 m) and FGIX (>= 5 hits at constant 200.00 m,
+  - `  def test_domain_gate_alt0_cyber_pos2d_downcast_vkyy_quirks_and_friendlist_strip(self) -> None` *(L3142)* — Verifies on elevated origin h0 = 104.0 m:
+  - `  def test_pass_c_utility_aware_pruning_and_frozen_hold_r_inflation(self) -> None` *(L3254)* — Verifies:
+- **class `TestStage35TrackletPostprocess((unittest.TestCase,))`** *(L3365)*
+  - `  def setUp(self) -> None` *(L3366)*
+  - `  def _make_linear_fragment(self, uid: str, t_secs: Sequence[float], p0: np.ndarray, vel: np.ndarray, *, snap: Optional[TrackAttributesSnapshot]=None, noise_vec: Optional[np.ndarray]=None, confirmed: bool=True, oid: str='OBJ1', sensor_id: str='EGOI', modality: str='RADAR', is_coop: bool=False) -> TrackFragment` *(L3372)*
+  - `  def test_stitch_two_fragments_across_10s_dropout_native_timestamps(self) -> None` *(L3430)*
+  - `  def test_reject_conflicting_serial_iff_and_failed_explanation_fit(self) -> None` *(L3455)*
+  - `  def test_joint_imm_urts_raw_measurement_refit_reduces_gap_boundary_rmse(self) -> None` *(L3489)*
+  - `  def test_short_track_pruning_with_cooperative_utm_and_friendlist_exemption(self) -> None` *(L3531)*
+  - `  def test_native_vs_100ms_grid_interpolation_contract_parity(self) -> None` *(L3559)*
+- **class `TestExploreSpacetimeOutliersEDA((unittest.TestCase,))`** *(L3596)*
+  - `  def _build_synthetic_eda_zip(self, zip_path: Path) -> None` *(L3597)*
+  - `  def test_eda_zip_ingest_placeholder_camera_skip_and_monotonic_knn_curve(self) -> None` *(L3690)*
+  - `  def test_eda_cli_end_to_end_csv_and_180dpi_png_artifacts(self) -> None` *(L3733)*
