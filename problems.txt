@@ -1,36 +1,38 @@
-python -c "
-import subprocess, sys, tempfile
-from pathlib import Path
-import numpy as np, pandas as pd
-from stage1.geo import LocalNEUFrame
+C:\Users\rmanu\Python\Meridian\.venv\Scripts\python.exe C:\Users\rmanu\Python\Meridian\cuas_pipeline\explore_track_lifecycle_and_coverage.py
+Traceback (most recent call last):
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\explore_track_lifecycle_and_coverage.py", line 1557, in <module>
+    main()
+    ~~~~^^
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\explore_track_lifecycle_and_coverage.py", line 1553, in main
+    _run_on_campaign_dataset(args.input, Path(args.out_dir), LifecycleConfig())
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\explore_track_lifecycle_and_coverage.py", line 1476, in _run_on_campaign_dataset
+    trk.process_scan(batch)
+    ~~~~~~~~~~~~~~~~^^^^^^^
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\tracker.py", line 1074, in process_scan
+    self._process_single_type_scan(sub_batch)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\tracker.py", line 1173, in _process_single_type_scan
+    tr.imm.predict(dt)
+    ~~~~~~~~~~~~~~^^^^
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\imm_ukf.py", line 396, in predict
+    self.x_modes, self.P_modes, self._bar_c = self._mix_and_predict(dt)
+                                              ~~~~~~~~~~~~~~~~~~~~~^^^^
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\imm_ukf.py", line 375, in _mix_and_predict
+    P_cv = ensure_spd(F_cv @ P_mix[0] @ F_cv.T + Q_cv)
+  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\imm_ukf.py", line 89, in ensure_spd
+    np.linalg.cholesky(P_sym)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^
+  File "C:\Users\rmanu\Python\Meridian\.venv\Lib\site-packages\numpy\linalg\_linalg.py", line 885, in cholesky
+    with errstate(call=_raise_linalgerror_nonposdef, invalid='call',
+         ~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                  over='ignore', divide='ignore', under='ignore'):
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\rmanu\Python\Meridian\.venv\Lib\site-packages\numpy\_core\_ufunc_config.py", line 481, in __enter__
+    extobj = _make_extobj(
+            call=self._call,
+            all=self._all, divide=self._divide, over=self._over,
+            under=self._under, invalid=self._invalid)
+KeyboardInterrupt
 
-with tempfile.TemporaryDirectory() as td:
-    tmp = Path(td); camp = tmp / 'campaign'; out_dir = tmp / 'out_batch'
-    ep = camp / 'Scenario 1' / 'Iteration 1'
-    (ep / 'GroundTruthData').mkdir(parents=True); (ep / 'SensorData').mkdir(parents=True)
-    frame = LocalNEUFrame(44.43, 26.10, 80.0)
-    t_vec = pd.date_range('2024-09-16T07:27:00Z', periods=21, freq='500ms')
-    sec = np.arange(21) * 0.5
-    gt_lla = frame.neu_to_lla(np.column_stack([180.0 + 15.0 * sec, 60.0 + 3.0 * sec, np.full(21, 105.0)]))
-    pd.DataFrame({'timestamp': t_vec.strftime('%Y-%m-%dT%H:%M:%S.%fZ'),
-        'latitude': gt_lla[:, 0], 'longitude': gt_lla[:, 1], 'geo_altitude': gt_lla[:, 2],
-        'velocity_x': 3.0, 'velocity_y': 15.0, 'velocity_z': 0.0
-    }).to_csv(ep / 'GroundTruthData' / 'DroneTag_BLUE_240916_0727_0728_Heidrun.csv', index=False)
-    pd.DataFrame([{'timestamp': t_vec[i].strftime('%Y-%m-%dT%H:%M:%S.%fZ'), 'objectId': 'TR1',
-        'sensor_location_x': 26.10, 'sensor_location_y': 44.43, 'sensor_location_z': 80.0,
-        'location_x': gt_lla[i, 1], 'location_y': gt_lla[i, 0], 'location_z': gt_lla[i, 2],
-        'enuVelocity_eastRate': 3.0, 'enuVelocity_northRate': 15.0, 'enuVelocity_upRate': 0.0,
-        'classification': 'UAV Fixed Wing', 'detectionConfidence': 0.93} for i in range(21)
-    ]).to_csv(ep / 'SensorData' / 'Delta_EGOI_RADAR_240916_0727_0728.csv', index=False)
-
-    for label, extra in [('WITH_PLOTS', []), ('NO_PLOTS', ['--no-plots'])]:
-        od = out_dir / label
-        p = subprocess.run([sys.executable, 'run_pipeline.py', '--input', str(camp), '--out-dir', str(od),
-            '--mode', 'train', '--time-interpolation', '--smoothing', 'batch',
-            '--retroactive-confirm', '--geoid-undulation-m', '36.0', *extra],
-            capture_output=True, text=True)
-        print(f'=== {label} rc={p.returncode} ===')
-        print('FILES:', sorted(str(x.relative_to(od)) for x in od.rglob('*')) if od.exists() else 'NO DIR')
-        print('STDOUT:', p.stdout[-800:])
-        print('STDERR:', p.stderr[-800:])
-"
+Process finished with exit code -1073741510 (0xC000013A: interrupted by Ctrl+C)

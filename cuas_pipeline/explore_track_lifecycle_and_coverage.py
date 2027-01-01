@@ -39,7 +39,7 @@ import json
 import math
 from pathlib import Path
 import sys
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, cast
 
 import matplotlib
 matplotlib.use("Agg")
@@ -184,7 +184,7 @@ class DetectableRegionModel:
         """
         Evaluate physical detectability of the multi-sensor union D(t) = Union_s C_s(t) at (pos_neu, t_rel_s).
         Uses the exact set-union boundary identity:
-            partial(Union_s C_s) subseteq (Union_s partial C_s) \ (Union_s int(C_s))
+            partial(Union_s C_s) subset.eq (Union_s partial C_s) / (Union_s int(C_s))
         so a point lying near Sensor 1's outer edge while strictly inside Sensor 2's active interior
         is classified as INTERIOR (handoff), NOT as a network COVERAGE_ENTRY / COVERAGE_EXIT.
         """
@@ -477,10 +477,10 @@ def fit_detectable_region_from_detections(
             # Fallback for pose-less physical tracker (e.g. VKYY): use horizontal medoid + local ground
             pts_all = np.vstack([it[3] for it in items])
             med_ne = np.median(pts_all[:, :2], axis=0)
-            s_origin = np.array([med_ne[0], med_ne[1], ground_model.ground_u_at(med_ne[0], med_ne[1])])
+            s_origin = np.array([med_ne[0], med_ne[1], ground_model.ground_u_at(cast(float, med_ne[0]), cast(float, med_ne[1]))])
 
         ts_arr = np.sort(np.array([it[1] for it in items], dtype=np.float64))
-        intervals = _build_active_intervals(ts_arr, cfg.sensor_gap_bridge_min_s)
+        intervals = _build_active_intervals(ts_arr, cast(LifecycleConfig, cfg).sensor_gap_bridge_min_s)
 
         pts = np.vstack([it[3] for it in items])
         dp = pts - s_origin[None, :]
@@ -555,7 +555,7 @@ def fit_detectable_region_from_detections(
         ep_end_s=t_max,
         ground=ground_model,
         envelopes=envelopes,
-        cfg=cfg,
+        cfg=cast(LifecycleConfig, cfg),
     )
 
 
