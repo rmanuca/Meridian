@@ -1537,7 +1537,7 @@ def _load_candidates_from_csv(
             pos = g[["n_m", "e_m", "u_m"]].to_numpy(dtype=np.float64)
         else:
             lla = g[["latitude", "longitude", "altitude_m"]].to_numpy(dtype=np.float64)
-            pos = np.asarray(frame.lla_to_neu(lla), dtype=np.float64).reshape(-1, 3)
+            pos = np.asarray(frame.lla_to_neu(lla[:, 0], lla[:, 1], lla[:, 2]), dtype=np.float64).reshape(-1, 3)
 
         if all(c in g.columns for c in ("vn_mps", "ve_mps", "vu_mps")):
             vel = g[["vn_mps", "ve_mps", "vu_mps"]].to_numpy(dtype=np.float64)
@@ -1593,7 +1593,7 @@ def _run_on_campaign_dataset(
     if not _PIPELINE_OK:
         raise RuntimeError("Project Meridian stage1/stage2/stage3 packages are required for --input dataset audit.")
     out_dir.mkdir(parents=True, exist_ok=True)
-    t_ global_start = time.perf_counter()
+    t_global_start = time.perf_counter()
 
     descs = discover_episodes(input_path, allow_single_episode_fallback=True)
     labeled = [d for d in descs if d.has_ground_truth]
@@ -1632,7 +1632,7 @@ def _run_on_campaign_dataset(
             per_ep_cals = []
             by_scen_cals: Dict[int, List[Dict[str, Any]]] = {}
             for td in split.train_descriptors:
-                ep_tr = ingest_episode(td, mode="train", zf=shared_zf) if shared_zf is not None else ingest_episode(td, mode="train")
+                ep_tr = ingest_episode(td, mode="train", _open_zf=shared_zf) if shared_zf is not None else ingest_episode(td, mode="train")
                 san_tr, _ = sanitize_and_harmonize(ep_tr.measurements, ep_tr.frame, cfg=pre_cfg)
                 c_dict = calibrate_sensors_against_gt(san_tr, ep_tr.non_empty_gt_tracks, ep_tr.frame)
                 per_ep_cals.append(c_dict)
@@ -1646,7 +1646,7 @@ def _run_on_campaign_dataset(
             print(f"\n[{ep_idx}/{len(target_descs)}] Auditing {desc.episode_id} ...", flush=True)
 
             ep = (
-                ingest_episode(desc, mode="train" if desc.has_ground_truth else "test", zf=shared_zf)
+                ingest_episode(desc, mode="train" if desc.has_ground_truth else "test", _open_zf=shared_zf)
                 if shared_zf is not None
                 else ingest_episode(desc, mode="train" if desc.has_ground_truth else "test")
             )
@@ -1846,7 +1846,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--input", default="Testing datasets", help="Campaign folder or .zip archive")
     parser.add_argument("--out-dir", default="lifecycle_audit", help="Output directory for CSV/JSON/PNG reports")
     parser.add_argument("--model-params", default=None, help="Optional path to trained_model_params.json (auto-detected if omitted)")
-    parser.add_argument("--candidates-dir", default=None, help="Optional run_pipeline output dir with <episode>.candidates.csv to skip Stage 3 tracking")
+    parser.add_argument("--candidates-dir", default="output_pre", help="Optional run_pipeline output dir with <episode>.candidates.csv to skip Stage 3 tracking")
     parser.add_argument("--episodes", default=None, help="Optional comma-separated episode IDs (e.g. scenario_3_iteration_1,scenario_3_iteration_2)")
     parser.add_argument("--min-uas-conf", type=float, default=0.0, help="Minimum uas_confidence filter on tracks (e.g. 0.85)")
     parser.add_argument("--skip-calibration", action="store_true", default=False, help="Skip sensor calibration when no trained_model_params.json exists")

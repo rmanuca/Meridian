@@ -1,32 +1,41 @@
-python -c "
-import sys; sys.path.insert(0, 'cuas_pipeline')
-import numpy as np, pandas as pd
-from collections import Counter
-from stage1.ingest import discover_episodes, ingest_episode
-from stage2.preprocess import PreprocessConfig, sanitize_and_harmonize
+C:\Users\rmanu\Python\Meridian\.venv\Scripts\python.exe C:\Users\rmanu\Python\Meridian\cuas_pipeline\explore_track_lifecycle_and_coverage.py
+[Cal] Loaded existing calibration parameters from C:\Users\rmanu\Python\Meridian\output_both\trained_model_params.json (0.0s, skipped re-training!)
 
-for eid in ('scenario_3_iteration_1', 'scenario_2_iteration_2'):
-    d = [x for x in discover_episodes('Testing datasets') if x.episode_id == eid][0]
-    ep = ingest_episode(d, mode='train')
-    san, _ = sanitize_and_harmonize(ep.measurements, ep.frame, PreprocessConfig(enable_domain_gate=True))
-    eg = [m for m in san if (m.canonical_sensor_id or m.sensor_id).upper() == 'EGOI']
-    cls_cnt = Counter(str(m.raw_classification) for m in eg)
-    u_vals = np.array([m.z[2] for m in eg if m.z.size >= 3])
-    spds = np.array([np.linalg.norm(m.z[3:6]) for m in eg if m.z.size >= 6])
-    r_stds = np.array([np.sqrt(m.R[0,0]) for m in eg if m.R is not None])
-    print(f'=== {eid}: kept EGOI={len(eg)} ===')
-    print('  top raw_classification:', cls_cnt.most_common(6))
-    print('  u_m quantiles (5,25,50,75,95):', np.round(np.quantile(u_vals, [0.05,0.25,0.5,0.75,0.95]), 1))
-    print('  speed quantiles (5,25,50,75,95):', np.round(np.quantile(spds, [0.05,0.25,0.5,0.75,0.95]), 1))
-    print('  std_n quantiles:', np.round(np.quantile(r_stds, [0.05,0.5,0.95]), 2) if r_stds.size else 'None')
-"
-=== scenario_3_iteration_1: kept EGOI=43197 ===
-  top raw_classification: [("[{'type': 'Air Vehicle', 'confidence': 1, 'subClass': [{'type': 'UAV Fixed Wing', 'confidence': 1, 'level': 1}]}]", 399), ("[{'type': 'Air Vehicle', 'subClass': [{'type': 'Manned Rotary Wing', 'confidence': 0.9, 'level': 1}]}]", 234), ("[{'type': 'Air Vehicle', 'confidence': 0.961069822, 'subClass': [{'type': 'UAV Fixed Wing', 'confidence': 0.961069822, 'level': 1}]}]", 77), ("[{'type': 'Air Vehicle', 'subClass': [{'type': 'Manned Fixed Wing', 'confidence': 0.9, 'level': 1}]}]", 57), ("[{'type': 'Air Vehicle', 'confidence': 0.99999994, 'subClass': [{'type': 'UAV Fixed Wing', 'confidence': 0.99999994, 'level': 1}]}]", 44), ("[{'type': 'Air Vehicle', 'confidence': 0.469927877, 'subClass': [{'type': 'UAV Fixed Wing', 'confidence': 0.469927877, 'level': 1}]}]", 35)]
-  u_m quantiles (5,25,50,75,95): [-24.6  11.6  56.1 157.1 355.7]
-  speed quantiles (5,25,50,75,95): [ 3.9  8.8 11.8 15.3 20.7]
-  std_n quantiles: [137.81 137.81 137.81]
-=== scenario_2_iteration_2: kept EGOI=12201 ===
-  top raw_classification: [("[{'type': 'Air Vehicle', 'confidence': 0.999998629, 'subClass': [{'type': 'UAV Fixed Wing', 'confidence': 0.999998629, 'level': 1}]}]", 12), ("[{'type': 'Air Vehicle', 'subClass': [{'type': 'Manned Rotary Wing', 'confidence': 0.9, 'level': 1}]}]", 11), ("[{'type': 'Air Vehicle', 'confidence': 0.999999583, 'subClass': [{'type': 'UAV Fixed Wing', 'confidence': 0.999999583, 'level': 1}]}]", 10), ("[{'type': 'Air Vehicle', 'confidence': 0.999998689, 'subClass': [{'type': 'UAV Fixed Wing', 'confidence': 0.999998689, 'level': 1}]}]", 5), ("[{'type': 'Unknown', 'confidence': 0.000119850578, 'subClass': [{'type': 'Unknown', 'confidence': 0.000119850578, 'level': 1}]}]", 5), ("[{'type': 'Air Vehicle', 'confidence': 0.999999166, 'subClass': [{'type': 'UAV Fixed Wing', 'confidence': 0.999999166, 'level': 1}]}]", 5)]
-  u_m quantiles (5,25,50,75,95): [-70.3 -33.1   1.5  48.7 222.4]
-  speed quantiles (5,25,50,75,95): [ 7.  10.1 12.8 15.5 20.6]
-  std_n quantiles: [116.23 116.23 116.23]
+[1/6] Auditing scenario_1_iteration_1 ...
+  Stage 1+2: 25,954 kept meas (19.9s) | Fitted 4 physical sensor envelopes (0.14s)
+  Loaded 688 tracks from scenario_1_iteration_1.candidates.csv (0.48s)
+  Lifecycle (0.55s) + Plot (0.86s): in=688 -> kept=520, pruned=168 | TO=359, LDG=360, splits=66, pads=435 | GT_midair_false_anom=0/6
+
+[2/6] Auditing scenario_2_iteration_2 ...
+  Stage 1+2: 33,893 kept meas (15.9s) | Fitted 4 physical sensor envelopes (0.20s)
+  Loaded 814 tracks from scenario_2_iteration_2.candidates.csv (0.50s)
+  Lifecycle (0.47s) + Plot (0.72s): in=814 -> kept=321, pruned=493 | TO=132, LDG=112, splits=34, pads=186 | GT_midair_false_anom=0/5
+
+[3/6] Auditing scenario_3_iteration_1 ...
+  Stage 1+2: 64,618 kept meas (34.9s) | Fitted 3 physical sensor envelopes (0.37s)
+  Loaded 1182 tracks from scenario_3_iteration_1.candidates.csv (0.75s)
+  Lifecycle (0.68s) + Plot (0.75s): in=1182 -> kept=756, pruned=426 | TO=452, LDG=470, splits=27, pads=634 | GT_midair_false_anom=0/10
+
+[4/6] Auditing scenario_3_iteration_2 ...
+  Stage 1+2: 96,332 kept meas (52.9s) | Fitted 5 physical sensor envelopes (0.58s)
+  Loaded 2202 tracks from scenario_3_iteration_2.candidates.csv (1.23s)
+  Lifecycle (1.61s) + Plot (0.81s): in=2202 -> kept=1153, pruned=1049 | TO=646, LDG=659, splits=62, pads=880 | GT_midair_false_anom=0/6
+
+[5/6] Auditing scenario_3_iteration_3 ...
+  Stage 1+2: 81,884 kept meas (35.3s) | Fitted 7 physical sensor envelopes (0.54s)
+  Loaded 1698 tracks from scenario_3_iteration_3.candidates.csv (0.97s)
+  Lifecycle (0.85s) + Plot (0.81s): in=1698 -> kept=1170, pruned=528 | TO=797, LDG=818, splits=68, pads=734 | GT_midair_false_anom=0/5
+
+[6/6] Auditing scenario_4_iteration_4 ...
+  Stage 1+2: 21,013 kept meas (7.9s) | Fitted 4 physical sensor envelopes (0.15s)
+  Loaded 575 tracks from scenario_4_iteration_4.candidates.csv (0.46s)
+  Lifecycle (0.27s) + Plot (0.67s): in=575 -> kept=227, pruned=348 | TO=149, LDG=137, splits=25, pads=174 | GT_midair_false_anom=0/6
+
+=== Topological Lifecycle & Coverage Audit Summary (total=182.3s) ===
+            episode_id  physical_sensors_modeled  confirmed_tracks_in  tracks_kept  tracks_pruned  takeoffs_reported  landings_reported  air_splits_detected  clustered_pads  gt_tracks  gt_midair_false_anomalies  wall_time_s
+scenario_1_iteration_1                         4                  688          520            168                359                360                   66             435          6                          0        21.93
+scenario_2_iteration_2                         4                  814          321            493                132                112                   34             186          5                          0        17.84
+scenario_3_iteration_1                         3                 1182          756            426                452                470                   27             634         10                          0        37.42
+scenario_3_iteration_2                         5                 2202         1153           1049                646                659                   62             880          6                          0        57.17
+scenario_3_iteration_3                         7                 1698         1170            528                797                818                   68             734          5                          0        38.42
+scenario_4_iteration_4                         4                  575          227            348                149                137                   25             174          6                          0         9.51
