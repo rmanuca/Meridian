@@ -5,17 +5,27 @@ from dataclasses import asdict, dataclass, field
 import json
 import math
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
-from scipy.optimize import linear_sum_assignment
 from scipy.linalg import cho_solve
+from scipy.optimize import linear_sum_assignment
 
 from stage1.geo import wrap_angle_rad
 from stage1.models import CanonicalMeasurement, MeasurementType
 from stage3.attributes import AttributeFusionState, TrackAttributesSnapshot
 
-_UNSET_TOKENS = frozenset({"", "unknown", "not applicable", "none", "nan"})
+_UNSET_TOKENS = frozenset({
+    "",
+    "unknown",
+    "not applicable",
+    "n/a",
+    "na",
+    "none",
+    "null",
+    "nan",
+    "-",
+})
 
 # Default diagonal measurement variances matching Stage 3 registration floor baseline
 _DEFAULT_R_DIAG: Dict[MeasurementType, np.ndarray] = {
@@ -29,11 +39,16 @@ _DEFAULT_R_DIAG: Dict[MeasurementType, np.ndarray] = {
 }
 
 _COOP_SENSORS = frozenset({"CEQX", "STUG", "VKYY", "QTVS"})
+_PHYSICAL_SKIN_MODALITIES = ("RADAR", "CAMERA", "EO", "IR", "OPTICAL", "ACOUSTIC", "LIDAR")
+_PROTOCOL_ONLY_MODALITY_PREFIXES = ("CYBER", "PASSIVE-RF", "PASSIVE_RF", "UTM")
+_PROTOCOL_ONLY_SENSOR_IDS = frozenset({
+    "CEQX", "STUG", "VKYY", "QTVS", "ILYS", "MMJJ", "ORFH", "SMFS", "IKJX", "OEPS", "GTYT", "LJJX", "POST_FRAG",
+})
 
 
 @dataclass
 class PostprocessConfig:
-    """Configuration for Stage 3.5 global tracklet stitching, joint IMM-URTS refit, and short-track pruning."""
+    """Configuration for Stage 3.5 global tracklet stitching, joint IMM-URTS refit, and topological pruning."""
 
     enable_stitching: bool = True
     stitch_max_gap_s: float = 15.0
@@ -66,6 +81,65 @@ class PostprocessConfig:
     grid_step_ms: int = 100
     friendly_serials: FrozenSet[str] = frozenset()
 
+    # Stage 3.5 topological detectable-region, carrier air-split & surface-clutter pruning
+    enable_topological_pruning: bool = True
+    topo_min_fragments_for_gate: int = 20
+    topo_min_episode_span_s: float = 60.0
+    topo_n_az_bins: int = 24
+    topo_omni_min_occupied_frac: float = 0.62
+    topo_range_high_quantile: float = 0.95
+    topo_range_low_quantile: float = 0.02
+    topo_el_low_quantile: float = 0.03
+    topo_el_high_quantile: float = 0.98
+    topo_min_dets_per_sensor: int = 25
+    topo_sensor_gap_bridge_s: float = 35.0
+    topo_edge_range_band_frac: float = 0.08
+    topo_edge_range_band_min_m: float = 90.0
+    topo_interior_cov_threshold: float = 0.72
+    topo_boundary_cov_threshold: float = 0.25
+    topo_max_wrong_way_radial_mps: float = 3.5
+    topo_episode_boundary_tol_s: float = 15.0
+    topo_sensor_turn_on_off_tol_s: float = 15.0
+
+    topo_direct_surface_agl_m: float = 35.0
+    topo_max_surface_sigma_u_bonus_m: float = 4.0
+    topo_extrap_max_agl_m: float = 85.0
+    topo_min_observed_vert_rate_mps: float = 0.25
+    topo_extrap_min_vert_rate_mps: float = 1.3
+    topo_extrap_max_dt_s: float = 16.0
+    topo_min_surface_event_duration_s: float = 6.0
+    topo_min_takeoff_climb_m: float = 14.0
+    topo_min_landing_descent_m: float = 14.0
+    topo_min_airborne_peak_agl_m: float = 24.0
+    topo_surface_clutter_p90_agl_m: float = 12.0
+    topo_surface_clutter_peak_agl_m: float = 18.0
+    topo_surface_clutter_max_alt_span_m: float = 11.0
+    topo_surface_exempt_excursion_m: float = 120.0
+
+    topo_split_backproj_max_s: float = 4.0
+    topo_split_max_dist_m: float = 55.0
+    topo_split_max_mahal_3d: float = 11.345
+    topo_split_max_axis_pos_std_m: float = 25.0
+    topo_split_resolution_sigma_m: float = 12.0
+    topo_split_max_delta_v_mps: float = 18.0
+    topo_split_min_parent_duration_s: float = 25.0
+    topo_split_min_parent_hits: int = 15
+    topo_split_min_parent_disp_m: float = 80.0
+    topo_split_min_parent_agl_m: float = 25.0
+    topo_split_min_parent_lead_s: float = 5.0
+    topo_split_min_parent_continue_s: float = 5.0
+    topo_split_min_child_duration_s: float = 6.0
+    topo_split_min_child_hits: int = 5
+    topo_split_min_post_divergence_m: float = 45.0
+    topo_split_min_divergence_growth_m: float = 20.0
+
+    topo_edge_skim_min_disp_m: float = 25.0
+    topo_half_open_min_duration_s: float = 20.0
+    topo_half_open_min_hits: int = 12
+    topo_midair_both_min_duration_s: float = 75.0
+    topo_midair_both_min_hits: int = 35
+    topo_midair_both_min_disp_m: float = 180.0
+
 
 @dataclass(frozen=True)
 class PostprocessedNativeSample:
@@ -77,6 +151,14 @@ class PostprocessedNativeSample:
     cov_pos_neu: np.ndarray
     attrs: TrackAttributesSnapshot
     uas_confidence: float
+
+    @property
+    def pos_neu(self) -> np.ndarray:
+        return self.x_post[0:3]
+
+    @property
+    def vel_neu(self) -> np.ndarray:
+        return self.x_post[3:6]
 
 
 @dataclass
@@ -101,6 +183,10 @@ class TrackFragment:
     measurements: List[CanonicalMeasurement] = field(default_factory=list)
     attr_state: Optional[AttributeFusionState] = None
     stitched_from_uuids: List[str] = field(default_factory=list)
+    has_range_or_pos_hit: bool = True
+    has_3d_alt_hit: bool = True
+    scenario_id: Optional[int] = None
+    iteration_id: Optional[int] = None
 
     def __post_init__(self) -> None:
         self.timestamps_ns = np.asarray(self.timestamps_ns, dtype=np.int64).ravel()
@@ -202,6 +288,8 @@ class TrackFragment:
                 pos_neu: np.ndarray
                 cov_pos_neu: np.ndarray
                 attrs: TrackAttributesSnapshot
+                vel_neu: Optional[np.ndarray] = None
+                x_post: Optional[np.ndarray] = None
 
         ts_to_slot = {int(ts): idx for idx, ts in enumerate(slot_timestamps_ns)}
         by_slot: Dict[int, List[Any]] = {}
@@ -210,14 +298,24 @@ class TrackFragment:
             slot_i = ts_to_slot.get(ts_k)
             if slot_i is None:
                 continue
-            by_slot.setdefault(slot_i, []).append(
-                _SampledCls(
+            cov_3 = _ensure_spd_3x3(self.covs_7d[k, :3, :3])
+            try:
+                smp = _SampledCls(
                     track_uuid=self.track_uuid,
                     pos_neu=self.states_7d[k, :3].copy(),
-                    cov_pos_neu=_ensure_spd_3x3(self.covs_7d[k, :3, :3]),
+                    cov_pos_neu=cov_3,
+                    attrs=self.attrs,
+                    vel_neu=self.states_7d[k, 3:6].copy(),
+                    x_post=self.states_7d[k].copy(),
+                )
+            except TypeError:
+                smp = _SampledCls(
+                    track_uuid=self.track_uuid,
+                    pos_neu=self.states_7d[k, :3].copy(),
+                    cov_pos_neu=cov_3,
                     attrs=self.attrs,
                 )
-            )
+            by_slot.setdefault(slot_i, []).append(smp)
         return by_slot
 
     @classmethod
@@ -243,21 +341,26 @@ class TrackFragment:
             st_list: List[np.ndarray] = []
             cv_list: List[np.ndarray] = []
             for s in uniq_s:
-                if hasattr(s, "x_post"):
+                if hasattr(s, "x_post") and getattr(s, "x_post") is not None:
                     x = np.asarray(s.x_post, dtype=np.float64).ravel()
                 else:
                     p = np.asarray(getattr(s, "pos_neu"), dtype=np.float64).ravel()[:3]
-                    v = np.asarray(getattr(s, "vel_neu", np.zeros(3)), dtype=np.float64).ravel()[:3]
+                    v_raw = getattr(s, "vel_neu", None)
+                    v = np.asarray(v_raw if v_raw is not None else np.zeros(3), dtype=np.float64).ravel()[:3]
                     x = np.concatenate([p, v, [0.0]])
                 if x.size < 7:
                     x = np.pad(x, (0, 7 - x.size))
                 st_list.append(x[:7])
-                c3 = np.asarray(getattr(s, "cov_pos_neu", getattr(s, "cov_target_neu", np.eye(3) * 9.0)), dtype=np.float64)[:3, :3]
+                c3 = np.asarray(
+                    getattr(s, "cov_pos_neu", getattr(s, "cov_target_neu", np.eye(3) * 9.0)),
+                    dtype=np.float64,
+                )[:3, :3]
                 cv_list.append(c3)
 
             last = uniq_s[-1]
             attrs = getattr(last, "attrs", None)
             if attrs is None:
+                uas_fb = float(getattr(last, "uas_confidence", 0.85))
                 attrs = TrackAttributesSnapshot(
                     str(getattr(last, "classification", "Unknown")),
                     float(getattr(last, "classification_confidence", 0.5)),
@@ -266,9 +369,16 @@ class TrackFragment:
                     str(getattr(last, "protocol", "Unknown")),
                     str(getattr(last, "serial_number", "Unknown")),
                     str(getattr(last, "signal_frequency_band", "Unknown")),
-                    float(1.0 - float(getattr(last, "uas_confidence", 0.85))),
+                    float(1.0 - uas_fb),
+                    uas_confidence=round(uas_fb, 4),
                 )
-            uas_c = float(getattr(last, "uas_confidence", 1.0 - float(getattr(attrs, "clutter_prob", 0.15))))
+            uas_c = float(
+                getattr(
+                    last,
+                    "uas_confidence",
+                    getattr(attrs, "uas_confidence", 1.0 - float(getattr(attrs, "clutter_prob", 0.15))),
+                )
+            )
             fragments.append(
                 cls(
                     track_uuid=uid,
@@ -300,6 +410,9 @@ class PostprocessReport:
     n_samples_dropped: int = 0
     n_samples_out: int = 0
     stitched_uuid_map: Dict[str, str] = field(default_factory=dict)
+    n_topological_tracks_dropped: int = 0
+    n_surface_clutter_tracks_dropped: int = 0
+    n_physical_sensors_modeled: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -322,12 +435,14 @@ def _ensure_spd_7x7(P: np.ndarray, min_eig: float = 1e-5) -> np.ndarray:
 
 
 def _normalize_serial(val: Optional[str]) -> str:
-    if not val:
+    if val is None or isinstance(val, bool):
         return ""
-    s = str(val).strip()
+    s = str(val).strip().strip("'\"").strip()
     if s.endswith(".0") and s[:-2].isdigit():
         s = s[:-2]
-    return "" if s.lower() in _UNSET_TOKENS else s
+    if len(s) < 4 or s.lower() in _UNSET_TOKENS:
+        return ""
+    return s.upper()
 
 
 # =============================================================================
@@ -473,7 +588,7 @@ class _Joint7DIMMSmoother:
     def _sigma_points(self, x: np.ndarray, P: np.ndarray) -> np.ndarray:
         P_spd = _ensure_spd_7x7(P)
         L = np.linalg.cholesky(P_spd)
-        scaled = self._gamma * L.T  # rows are displacement vectors
+        scaled = self._gamma * L.T
         sig = np.empty((2 * self._nx + 1, self._nx), dtype=np.float64)
         sig[0] = x
         sig[1 : self._nx + 1] = x + scaled
@@ -498,7 +613,6 @@ class _Joint7DIMMSmoother:
             C = P @ F.T
             return xp, Pp, C
 
-        # Mode 1: nonlinear CT via 15-point Scaled UT
         _, Q_ct = self._cv_F_Q(dt, qh=20.0, qu=6.0, qw=0.25, tau_w=6.0)
         sig = self._sigma_points(x, P)
         sig_p = self._ct_propagate_sigma(sig, dt, tau_w=6.0)
@@ -528,7 +642,7 @@ class _Joint7DIMMSmoother:
             Pps.append(Pp_j)
             Cs.append(C_j)
 
-        x_comb = sum(w_pred[j] * xps[j] for j in range(3))
+        x_comb = w_pred[0] * xps[0] + w_pred[1] * xps[1] + w_pred[2] * xps[2]
         P_comb = np.zeros((7, 7), dtype=np.float64)
         C_comb = np.zeros((7, 7), dtype=np.float64)
         for j in range(3):
@@ -588,17 +702,36 @@ class _Joint7DIMMSmoother:
         base_diag = _DEFAULT_R_DIAG[meas.meas_type]
         reg_floor = 0.16 * base_diag
         dim = base_diag.size
+        is_frozen = ("is_frozen_hold" in meas.preprocess_flags) or bool(meas.metadata and meas.metadata.get("is_frozen_hold"))
+        is_post_frag = (meas.canonical_sensor_id or meas.sensor_id or "") == "POST_FRAG"
+        is_cartesian_pos = meas.meas_type in (
+            MeasurementType.POS_3D,
+            MeasurementType.POS_3D_VEL_3D,
+            MeasurementType.POS_3D_VEL_2D,
+            MeasurementType.POS_2D,
+        )
+        pos_dim = 2 if meas.meas_type == MeasurementType.POS_2D else (3 if is_cartesian_pos else 0)
+        ceil_var = base_diag * 4.0
+
         if meas.R is not None and meas.R.shape == (dim, dim) and np.all(np.isfinite(meas.R)):
             R_use = 0.5 * (meas.R + meas.R.T)
             diag_idx = np.arange(dim)
             R_use[diag_idx, diag_idx] = np.maximum(R_use[diag_idx, diag_idx], reg_floor)
+            if (not is_frozen) and (not is_post_frag) and pos_dim > 0:
+                pos_ratios = np.diag(R_use)[:pos_dim] / np.maximum(ceil_var[:pos_dim], 1e-6)
+                if float(np.max(pos_ratios)) > 1.0:
+                    s_vec = np.ones(dim, dtype=np.float64)
+                    s_vec[:pos_dim] = np.minimum(1.0, 1.0 / np.sqrt(np.maximum(pos_ratios, 1.0)))
+                    R_use = (R_use * s_vec[:, None]) * s_vec[None, :]
         elif meas.reported_stds is not None and meas.reported_stds.size == dim:
             v = np.where(np.isfinite(meas.reported_stds) & (meas.reported_stds > 0.0), meas.reported_stds ** 2, base_diag)
-            R_use = np.diag(np.maximum(v, 0.25 * base_diag))
+            v = np.maximum(v, 0.25 * base_diag)
+            if (not is_frozen) and pos_dim > 0:
+                v[:pos_dim] = np.minimum(v[:pos_dim], ceil_var[:pos_dim])
+            R_use = np.diag(v)
         else:
             R_use = np.diag(base_diag.copy())
 
-        is_frozen = ("is_frozen_hold" in meas.preprocess_flags) or bool(meas.metadata and meas.metadata.get("is_frozen_hold"))
         if is_frozen and meas.R is None and meas.reported_stds is None:
             kappa = float(meas.metadata.get("r_inflation_factor", 9.0)) if meas.metadata else 9.0
             R_use = R_use * max(kappa, 1.0)
@@ -623,7 +756,7 @@ class _Joint7DIMMSmoother:
 
         dZ = Z_sig - z_mean
         for ax in ang_axes:
-            dZ[:, ax] = wrap_angle_rad(dZ[:, ax])
+            dZ[:, ax] = np.asarray(wrap_angle_rad(dZ[:, ax]), dtype=np.float64)
 
         dX = sig - x
         S = (dZ.T * self._wc) @ dZ + R
@@ -632,7 +765,7 @@ class _Joint7DIMMSmoother:
 
         innov = meas.z[:m_dim] - z_mean
         for ax in ang_axes:
-            innov[ax] = float(wrap_angle_rad(innov[ax]))
+            innov[ax] = float(np.asarray(wrap_angle_rad(float(innov[ax]))).item())
 
         try:
             L_S = np.linalg.cholesky(S)
@@ -706,7 +839,7 @@ class _Joint7DIMMSmoother:
                 mixed_P: List[np.ndarray] = []
                 for j in range(3):
                     mu_ij = (mu * pi[:, j]) / c_bar[j]
-                    xj = sum(mu_ij[i] * mode_x[i] for i in range(3))
+                    xj = mu_ij[0] * mode_x[0] + mu_ij[1] * mode_x[1] + mu_ij[2] * mode_x[2]
                     Pj = np.zeros((7, 7), dtype=np.float64)
                     for i in range(3):
                         d_ij = (mode_x[i] - xj)[:, None]
@@ -728,7 +861,7 @@ class _Joint7DIMMSmoother:
                 mu = np.maximum(mu * liks, 1e-6)
                 mu = mu / np.sum(mu)
 
-            xc = sum(mu[j] * mode_x[j] for j in range(3))
+            xc = mu[0] * mode_x[0] + mu[1] * mode_x[1] + mu[2] * mode_x[2]
             Pc = np.zeros((7, 7), dtype=np.float64)
             for j in range(3):
                 diff = (mode_x[j] - xc)[:, None]
@@ -828,9 +961,11 @@ def _merge_fragment_attributes(
     if all(f.attr_state is not None for f in chain) and hasattr(chain[0].attr_state, "merge_from"):
         merged_af = copy.deepcopy(chain[0].attr_state)
         for f in chain[1:]:
-            merged_af.merge_from(f.attr_state)  # type: ignore[union-attr]
-        snap = merged_af.snapshot()  # type: ignore[union-attr]
-        return snap, merged_af, float(snap.uas_confidence)
+            if merged_af is not None and f.attr_state is not None:
+                merged_af.merge_from(f.attr_state)
+        if merged_af is not None:
+            snap = merged_af.snapshot()
+            return snap, merged_af, float(snap.uas_confidence)
 
     weights = np.array([max(1, f.effective_hits) * max(0.15, f.uas_confidence) for f in chain], dtype=np.float64)
     best_idx = int(np.argmax(weights))
@@ -851,23 +986,13 @@ def _merge_fragment_attributes(
         c_name = str(f.attrs.classification or "Unknown")
         cls_scores[c_name] = cls_scores.get(c_name, 0.0) + float(w) * max(0.2, float(f.attrs.classification_confidence))
     non_unk_cls = {k: v for k, v in cls_scores.items() if k not in ("Unknown", "Not Applicable")}
-    win_cls = max(non_unk_cls, key=non_unk_cls.get) if non_unk_cls else _pick_field("classification")
+    win_cls = max(non_unk_cls, key=lambda k: non_unk_cls[k]) if non_unk_cls else _pick_field("classification")
     win_cls_conf = float(np.clip(max(float(f.attrs.classification_confidence) for f in chain), 0.0, 0.99))
     avg_clutter = float(np.clip(
         np.average([float(getattr(f.attrs, "clutter_prob", 1.0 - f.uas_confidence)) for f in chain], weights=weights),
         0.01,
         0.99,
     ))
-    snap = TrackAttributesSnapshot(
-        win_cls,
-        round(win_cls_conf, 4),
-        _pick_field("identity"),
-        _pick_field("uav_model"),
-        _pick_field("protocol"),
-        _pick_field("serial_number"),
-        _pick_field("signal_frequency_band"),
-        round(avg_clutter, 4),
-    )
     s_bayes = max(1.0 - avg_clutter, max(f.uas_confidence for f in chain))
     rho = 1.0 - math.exp(-float(total_hits) / 8.0 - max(duration_s, 0.0) / 6.0)
     s_cnt = max(1, len(norm_skeys))
@@ -878,6 +1003,18 @@ def _merge_fragment_attributes(
         mod = float(np.clip(0.28 + 0.58 * rho, 0.15, 0.86))
         uas_conf = float(np.clip(min(max(s_bayes * mod, max(f.uas_confidence for f in chain)), 0.86), 0.01, 0.86))
 
+    eff_clutter = float(np.clip(1.0 - uas_conf, 0.01, 0.99))
+    snap = TrackAttributesSnapshot(
+        win_cls,
+        round(win_cls_conf, 4),
+        _pick_field("identity"),
+        _pick_field("uav_model"),
+        _pick_field("protocol"),
+        _pick_field("serial_number"),
+        _pick_field("signal_frequency_band"),
+        round(eff_clutter, 4),
+        uas_confidence=round(uas_conf, 4),
+    )
     return snap, None, uas_conf
 
 
@@ -906,7 +1043,6 @@ def _collect_chain_measurements(
         if frag_raw:
             collected.extend(frag_raw)
         else:
-            # Synthesize 2x-covariance-inflated 6D pseudo-measurements from fragment posteriors
             for k in range(frag.timestamps_ns.size):
                 P6 = _ensure_spd_7x7(frag.covs_7d[k])[:6, :6] * 2.0
                 collected.append(
@@ -944,7 +1080,6 @@ def _evaluate_edge_cost(
         return None
 
     same_oid = bool(a.raw_object_ids and b.raw_object_ids and (a.raw_object_ids & b.raw_object_ids))
-    # Prevent long-gap (> 8 s) chaining across low-confidence uncorroborated clutter fragments
     if dt_ab > 8.0 and not same_oid and max(a.uas_confidence, b.uas_confidence) < 0.80:
         return None
 
@@ -952,7 +1087,6 @@ def _evaluate_edge_cost(
     if dt_ab >= 0.0:
         xa_end = a.states_7d[-1]
         xb_beg = b.states_7d[0]
-        # Cap endpoint positional covariances inside stitch gate so inflated R cannot pass 400 m jumps
         Pa_end = a.covs_7d[-1].copy()
         Pb_beg = b.covs_7d[0].copy()
         for d_i in range(3):
@@ -1057,6 +1191,23 @@ def _build_eval_timestamps(
     return np.arange(first_slot, last_slot + 1, step_ns, dtype=np.int64)
 
 
+def _fragment_has_3d_alt(frag: TrackFragment) -> bool:
+    if not frag.measurements:
+        return bool(frag.has_3d_alt_hit)
+    if any(
+        m.meas_type in (
+            MeasurementType.POS_3D,
+            MeasurementType.POS_3D_VEL_3D,
+            MeasurementType.POS_3D_VEL_2D,
+            MeasurementType.SPHERICAL_3D,
+        )
+        for m in frag.measurements
+        if m.canonical_sensor_id != "POST_FRAG"
+    ):
+        return True
+    return False
+
+
 def _reconstruct_and_validate_chain(
     chain: List[TrackFragment],
     edge_costs: List[float],
@@ -1090,6 +1241,7 @@ def _reconstruct_and_validate_chain(
         single = copy.copy(f)
         if norm_single_skeys:
             single.sensor_keys = norm_single_skeys
+        single.has_3d_alt_hit = _fragment_has_3d_alt(f)
         if (has_raw and cfg.post_smooth_stitched and f.timestamps_ns.size >= 2) or (
             time_interpolation and not np.array_equal(eval_ts, f.timestamps_ns)
         ):
@@ -1198,7 +1350,6 @@ def _reconstruct_and_validate_chain(
         xs_final, Ps_final = xs_nat, Ps_nat
 
     all_oids: Set[str] = set().union(*(f.raw_object_ids for f in chain))
-    # Canonicalize sensor keys to TEAM:SENSOR and exclude quarantined & unsustained BEARING_1D hits
     all_skeys: Set[str] = {
         str(sk).strip().upper().replace("_", ":")
         for f in chain
@@ -1231,6 +1382,12 @@ def _reconstruct_and_validate_chain(
     for f in chain:
         all_meas_idxs.extend(f.measurement_indices)
 
+    clean_meas = [m for m in meas_union if m.canonical_sensor_id != "POST_FRAG"]
+    has_pos_hit = any(f.has_range_or_pos_hit for f in chain)
+    has_3d_hit = any(_fragment_has_3d_alt(f) for f in chain)
+    scen_id = next((f.scenario_id for f in chain if f.scenario_id is not None), None)
+    iter_id = next((f.iteration_id for f in chain if f.iteration_id is not None), None)
+
     stitched_track = TrackFragment(
         track_uuid=canon_uuid,
         timestamps_ns=eval_ts,
@@ -1244,9 +1401,13 @@ def _reconstruct_and_validate_chain(
         sensor_keys=all_skeys,
         is_cooperative=is_coop,
         measurement_indices=sorted(set(all_meas_idxs)),
-        measurements=[m for m in meas_union if m.canonical_sensor_id != "POST_FRAG"],
+        measurements=clean_meas,
         attr_state=merged_af,
         stitched_from_uuids=merged_uuids,
+        has_range_or_pos_hit=has_pos_hit,
+        has_3d_alt_hit=has_3d_hit,
+        scenario_id=scen_id,
+        iteration_id=iter_id,
     )
     return [stitched_track]
 
@@ -1260,25 +1421,874 @@ def _is_cooperative_track(frag: TrackFragment, friendly_set: FrozenSet[str]) -> 
     if serial and str(frag.attrs.identity or "").strip() == "Friendly":
         return True
     for sk in frag.sensor_keys:
-        parts = sk.upper().split("_")
+        parts = [p for p in sk.upper().replace(":", "_").split("_") if p]
         if any(p in _COOP_SENSORS or "UTM" in p for p in parts):
             return True
     for m in frag.measurements:
-        cid = (m.canonical_sensor_id or "").strip().upper()
+        cid = (m.canonical_sensor_id or m.sensor_id or "").strip().upper()
         mod = (m.modality or "").upper()
         if cid in _COOP_SENSORS or mod.startswith("UTM"):
             return True
     return False
 
 
+# =============================================================================
+# STAGE 3.5 TOPOLOGICAL DETECTABLE-REGION, AIR-SPLIT & SURFACE-CLUTTER GATE
+# =============================================================================
+@dataclass
+class _PolarSensorEnvelope:
+    sensor_key: str
+    sensor_neu: np.ndarray
+    active_intervals_s: List[Tuple[float, float]]
+    is_omnidirectional: bool
+    n_bins: int
+    bin_occupied: np.ndarray
+    bin_r_max_m: np.ndarray
+    r_min_m: float
+    el_min_rad: float
+    el_max_rad: float
+    has_3d_elevation: bool = True
+    p_detect_interior: float = 0.88
+
+
+class _TopologicalRegionEvaluator:
+    """Self-contained multi-sensor polar-temporal detectable-region & ground-surface proxy for Stage 3.5."""
+
+    def __init__(
+        self,
+        t0_ns: int,
+        ep_start_s: float,
+        ep_end_s: float,
+        ground_pts_neu: np.ndarray,
+        envelopes: Dict[str, _PolarSensorEnvelope],
+        cfg: PostprocessConfig,
+    ) -> None:
+        self.t0_ns = t0_ns
+        self.ep_start_s = ep_start_s
+        self.ep_end_s = ep_end_s
+        self.ground_pts_neu = ground_pts_neu
+        self.envelopes = envelopes
+        self.cfg = cfg
+
+    def ground_u_at(self, n_m: float, e_m: float) -> float:
+        if self.ground_pts_neu.shape[0] == 0:
+            return 0.0
+        if self.ground_pts_neu.shape[0] == 1:
+            return float(self.ground_pts_neu[0, 2])
+        d_h = np.hypot(self.ground_pts_neu[:, 0] - n_m, self.ground_pts_neu[:, 1] - e_m)
+        w = 1.0 / np.maximum(d_h, 35.0) ** 2
+        return float(np.sum(w * self.ground_pts_neu[:, 2]) / np.sum(w))
+
+    def agl_batch(self, pts_neu: np.ndarray) -> np.ndarray:
+        if self.ground_pts_neu.shape[0] == 0:
+            return pts_neu[:, 2].copy()
+        if self.ground_pts_neu.shape[0] == 1:
+            return pts_neu[:, 2] - float(self.ground_pts_neu[0, 2])
+        d_h = np.hypot(
+            pts_neu[:, 0:1] - self.ground_pts_neu[:, 0],
+            pts_neu[:, 1:2] - self.ground_pts_neu[:, 1],
+        )
+        w = 1.0 / np.maximum(d_h, 35.0) ** 2
+        g_u = np.sum(w * self.ground_pts_neu[:, 2], axis=-1) / np.sum(w, axis=-1)
+        return pts_neu[:, 2] - g_u
+
+    def query_endpoint(
+        self,
+        pos_neu: np.ndarray,
+        t_rel_s: float,
+        vel_neu: np.ndarray,
+        *,
+        has_3d_alt: bool,
+    ) -> Dict[str, Any]:
+        cfg = self.cfg
+        agl = float(pos_neu[2]) - self.ground_u_at(float(pos_neu[0]), float(pos_neu[1]))
+        p_miss_prod = 1.0
+        any_edge_hit = False
+        any_strict_interior = False
+        any_preexisting_interior = False
+        any_continuing_interior = False
+        cand_turn_on = False
+        cand_turn_off = False
+
+        best_cs = -1.0
+        best_on_outer_edge = False
+        best_rad_v: Optional[float] = None
+        v_h_speed = float(math.hypot(float(vel_neu[0]), float(vel_neu[1])))
+
+        for env in self.envelopes.values():
+            is_time_active = False
+            just_turned_on = False
+            just_turning_off = False
+            for t_on, t_off in env.active_intervals_s:
+                if (t_on - 1.0) <= t_rel_s <= (t_off + 1.0):
+                    is_time_active = True
+                    if abs(t_rel_s - t_on) <= cfg.topo_sensor_turn_on_off_tol_s and t_on > (
+                        self.ep_start_s + cfg.topo_episode_boundary_tol_s
+                    ):
+                        just_turned_on = True
+                    if abs(t_off - t_rel_s) <= cfg.topo_sensor_turn_on_off_tol_s and t_off < (
+                        self.ep_end_s - cfg.topo_episode_boundary_tol_s
+                    ):
+                        just_turning_off = True
+                    break
+
+            dp = pos_neu - env.sensor_neu
+            rh = float(math.hypot(float(dp[0]), float(dp[1])))
+            r3 = float(math.sqrt(rh * rh + float(dp[2]) ** 2))
+            if r3 < 1.0:
+                continue
+            az = math.atan2(float(dp[1]), float(dp[0]))
+            el = math.atan2(float(dp[2]), max(rh, 1e-3))
+
+            b_idx = int(((az + math.pi) / (2.0 * math.pi)) * env.n_bins) % env.n_bins
+            az_in = bool(env.is_omnidirectional or env.bin_occupied[b_idx])
+            prev_b = (b_idx - 1) % env.n_bins
+            next_b = (b_idx + 1) % env.n_bins
+            az_near_sector_edge = (not env.is_omnidirectional) and az_in and (
+                (not env.bin_occupied[prev_b]) or (not env.bin_occupied[next_b])
+            )
+
+            r_lim = float(env.bin_r_max_m[b_idx])
+            edge_band_m = max(cfg.topo_edge_range_band_min_m, cfg.topo_edge_range_band_frac * r_lim)
+
+            if not is_time_active:
+                if az_in and r3 <= r_lim * 1.05:
+                    for t_on, t_off in env.active_intervals_s:
+                        if abs(t_rel_s - t_on) <= cfg.topo_sensor_turn_on_off_tol_s and t_on > (
+                            self.ep_start_s + cfg.topo_episode_boundary_tol_s
+                        ):
+                            cand_turn_on = True
+                        if abs(t_off - t_rel_s) <= cfg.topo_sensor_turn_on_off_tol_s and t_off < (
+                            self.ep_end_s - cfg.topo_episode_boundary_tol_s
+                        ):
+                            cand_turn_off = True
+                continue
+
+            if just_turned_on and az_in and r3 <= r_lim * 1.05:
+                cand_turn_on = True
+            if just_turning_off and az_in and r3 <= r_lim * 1.05:
+                cand_turn_off = True
+
+            if not az_in:
+                if (env.bin_occupied[prev_b] or env.bin_occupied[next_b]) and r3 <= r_lim * 1.05:
+                    any_edge_hit = True
+                continue
+
+            sensor_on_edge = False
+            on_outer_edge = False
+            if r3 <= max(env.r_min_m, r_lim - edge_band_m):
+                c_r = 1.0
+            elif r3 <= r_lim + 0.5 * edge_band_m:
+                c_r = float(np.clip((r_lim + 0.5 * edge_band_m - r3) / (1.5 * edge_band_m), 0.0, 1.0))
+                sensor_on_edge = True
+                on_outer_edge = True
+            else:
+                c_r = 0.0
+
+            if env.has_3d_elevation:
+                el_margin_rad = math.radians(1.5)
+                if el < env.el_min_rad - el_margin_rad or el > env.el_max_rad + math.radians(4.0):
+                    c_el = 0.15
+                    if c_r > 0.0:
+                        sensor_on_edge = True
+                elif el < env.el_min_rad + el_margin_rad or el > env.el_max_rad - math.radians(3.0):
+                    c_el = 0.65
+                    sensor_on_edge = True
+                else:
+                    c_el = 1.0
+            else:
+                c_el = 1.0
+
+            c_az = 0.65 if az_near_sector_edge else 1.0
+            if az_near_sector_edge and c_r > 0.0:
+                sensor_on_edge = True
+
+            c_s = c_r * c_el * c_az
+            if c_s > best_cs:
+                best_cs = c_s
+                best_on_outer_edge = on_outer_edge
+                if on_outer_edge and rh > 10.0:
+                    best_rad_v = float((dp[0] * vel_neu[0] + dp[1] * vel_neu[1]) / rh)
+                else:
+                    best_rad_v = None
+
+            if sensor_on_edge:
+                any_edge_hit = True
+            elif c_s >= 0.99:
+                any_strict_interior = True
+                if not just_turned_on:
+                    any_preexisting_interior = True
+                if not just_turning_off:
+                    any_continuing_interior = True
+
+            p_miss_prod *= (1.0 - env.p_detect_interior * c_s)
+
+        p_cov = float(1.0 - p_miss_prod)
+        near_turn_on = bool(cand_turn_on and not any_preexisting_interior)
+        near_turn_off = bool(cand_turn_off and not any_continuing_interior)
+        near_spatial_boundary = bool(
+            (not any_strict_interior) and (any_edge_hit or p_cov < cfg.topo_interior_cov_threshold)
+        )
+        above_surface = (not has_3d_alt) or (agl > cfg.topo_direct_surface_agl_m)
+        is_interior = (
+            (any_strict_interior or p_cov >= cfg.topo_interior_cov_threshold)
+            and not near_spatial_boundary
+            and above_surface
+            and not near_turn_on
+            and not near_turn_off
+        )
+
+        rad_v = float(best_rad_v) if best_rad_v is not None else 0.0
+        enforce_flux = bool(
+            best_on_outer_edge
+            and best_rad_v is not None
+            and above_surface
+            and p_cov >= cfg.topo_boundary_cov_threshold
+            and v_h_speed >= 3.0
+        )
+        can_enter = bool((not is_interior) and ((not enforce_flux) or rad_v <= cfg.topo_max_wrong_way_radial_mps))
+        can_exit = bool((not is_interior) and ((not enforce_flux) or rad_v >= -cfg.topo_max_wrong_way_radial_mps))
+
+        return {
+            "p_cov": p_cov,
+            "agl_m": agl,
+            "is_interior": is_interior,
+            "can_enter": can_enter,
+            "can_exit": can_exit,
+            "near_turn_on": near_turn_on,
+            "near_turn_off": near_turn_off,
+        }
+
+
+def _is_physical_skin_channel(skey: str, modality: str) -> bool:
+    mod_u = modality.strip().upper()
+    if any(mod_u.startswith(pref) for pref in _PROTOCOL_ONLY_MODALITY_PREFIXES):
+        return False
+    parts = [p for p in skey.strip().upper().replace(":", "_").split("_") if p]
+    sid = parts[-1] if parts else ""
+    if sid in _PROTOCOL_ONLY_SENSOR_IDS:
+        return False
+    if any(tok in mod_u for tok in _PHYSICAL_SKIN_MODALITIES):
+        return True
+    return sid == "YXAB"
+
+
+def _project_meas_3d_for_topo(m: CanonicalMeasurement) -> Optional[Tuple[np.ndarray, bool]]:
+    mt = m.meas_type
+    z = np.asarray(m.z, dtype=np.float64).ravel()
+    if mt in (MeasurementType.POS_3D, MeasurementType.POS_3D_VEL_3D, MeasurementType.POS_3D_VEL_2D):
+        if z.size >= 3 and np.all(np.isfinite(z[:3])):
+            return z[:3].copy(), True
+        return None
+    if mt == MeasurementType.SPHERICAL_3D:
+        if z.size >= 3 and np.all(np.isfinite(z[:3])) and m.sensor_neu.size >= 3 and np.all(np.isfinite(m.sensor_neu[:3])):
+            r, az, el = float(z[0]), float(z[1]), float(z[2])
+            if 2.0 <= r <= 25_000.0:
+                rh = r * math.cos(el)
+                return np.array([m.sensor_neu[0] + rh * math.cos(az), m.sensor_neu[1] + rh * math.sin(az), m.sensor_neu[2] + r * math.sin(el)]), True
+        return None
+    if mt == MeasurementType.POLAR_2D:
+        if z.size >= 2 and np.all(np.isfinite(z[:2])) and m.sensor_neu.size >= 3 and np.all(np.isfinite(m.sensor_neu[:3])):
+            r, az = float(z[0]), float(z[1])
+            if 2.0 <= r <= 25_000.0:
+                return np.array([m.sensor_neu[0] + r * math.cos(az), m.sensor_neu[1] + r * math.sin(az), m.sensor_neu[2] + 50.0]), False
+    return None
+
+
+def _build_topological_region_from_episode(
+    fragments: Sequence[TrackFragment],
+    raw_measurements: Optional[Sequence[CanonicalMeasurement]],
+    t0_ns: int,
+    ep_end_s: float,
+    cfg: PostprocessConfig,
+) -> Optional[_TopologicalRegionEvaluator]:
+    """Fit multi-sensor polar-temporal detectable region from raw or fragment-attached calibrated detections."""
+    pooled: List[CanonicalMeasurement] = []
+    seen_ids: Set[int] = set()
+    if raw_measurements:
+        for m in raw_measurements:
+            mid = id(m)
+            if mid not in seen_ids:
+                seen_ids.add(mid)
+                pooled.append(m)
+    for f in fragments:
+        for m in f.measurements:
+            mid = id(m)
+            if mid not in seen_ids:
+                seen_ids.add(mid)
+                pooled.append(m)
+
+    if len(pooled) < cfg.topo_min_dets_per_sensor:
+        return None
+
+    by_sensor: Dict[str, List[Tuple[str, float, np.ndarray, np.ndarray, bool]]] = {}
+    sensor_ground_pts: List[np.ndarray] = []
+    home_pts: List[np.ndarray] = []
+    terrain_3d_pts: List[np.ndarray] = []
+    seen_skeys: Set[str] = set()
+
+    for m in pooled:
+        if m.is_quarantined or (m.canonical_sensor_id or "") == "POST_FRAG":
+            continue
+        p_res = _project_meas_3d_for_topo(m)
+        if p_res is None:
+            continue
+        p3, has_3d = p_res
+        flags = m.preprocess_flags or ()
+        if "home_ground_station" in flags:
+            home_pts.append(p3)
+            continue
+        if float(getattr(m, "clutter_prior", 0.25)) >= 0.70:
+            continue
+
+        t_u = (m.team or "").strip().upper()
+        c_u = (m.canonical_sensor_id or m.sensor_id or "").strip().upper()
+        skey = f"{t_u}_{c_u}" if t_u else c_u
+        s_arr = np.asarray(m.sensor_neu, dtype=np.float64).ravel()[:3]
+        if s_arr.size == 3 and np.all(np.isfinite(s_arr)) and abs(float(s_arr[2])) < 5_000.0:
+            if not (abs(float(s_arr[0])) < 1e-3 and abs(float(s_arr[1])) < 1e-3 and abs(float(s_arr[2])) > 50.0):
+                if skey not in seen_skeys:
+                    sensor_ground_pts.append(s_arr.copy())
+                    seen_skeys.add(skey)
+        t_rel_s = (int(m.timestamp_ns) - t0_ns) * 1e-9
+        by_sensor.setdefault(skey, []).append((str(m.modality or "").upper(), t_rel_s, s_arr, p3, has_3d))
+        if has_3d and -25.0 <= float(p3[2]) <= 35.0:
+            terrain_3d_pts.append(p3)
+
+    base_ground = sensor_ground_pts + home_pts
+    base_arr = np.asarray(base_ground, dtype=np.float64).reshape(-1, 3) if base_ground else np.empty((0, 3), dtype=np.float64)
+
+    # Cap any sub-sensor terrain depression at <= 8.0 m below local sensor ground so radar multipath never sinks pads
+    valley_anchors: List[np.ndarray] = []
+    if len(terrain_3d_pts) >= 24 and base_arr.shape[0] > 0:
+        t_mat = np.vstack(terrain_3d_pts)
+        gx = np.floor(t_mat[:, 0] / 250.0).astype(np.int64)
+        gy = np.floor(t_mat[:, 1] / 250.0).astype(np.int64)
+        buckets: Dict[Tuple[int, int], List[int]] = {}
+        for idx_pt in range(t_mat.shape[0]):
+            buckets.setdefault((int(gx[idx_pt]), int(gy[idx_pt])), []).append(idx_pt)
+        for idxs in buckets.values():
+            if len(idxs) < 16:
+                continue
+            sub = t_mat[idxs]
+            cn, ce = float(np.median(sub[:, 0])), float(np.median(sub[:, 1]))
+            d_h = np.hypot(base_arr[:, 0] - cn, base_arr[:, 1] - ce)
+            w = 1.0 / np.maximum(d_h, 35.0) ** 2
+            u_ref = float(np.sum(w * base_arr[:, 2]) / np.sum(w))
+            u_q10 = float(np.quantile(sub[:, 2], 0.10))
+            if u_q10 < u_ref - 3.0:
+                valley_anchors.append(np.array([cn, ce, max(u_q10, u_ref - 8.0)], dtype=np.float64))
+
+    all_ground = base_ground + valley_anchors
+    ground_arr = np.asarray(all_ground, dtype=np.float64).reshape(-1, 3) if all_ground else np.empty((0, 3), dtype=np.float64)
+
+    envelopes: Dict[str, _PolarSensorEnvelope] = {}
+    B = cfg.topo_n_az_bins
+    for skey, items in by_sensor.items():
+        if len(items) < cfg.topo_min_dets_per_sensor:
+            continue
+        mod = items[0][0]
+        if not _is_physical_skin_channel(skey, mod):
+            continue
+
+        valid_s = [it[2] for it in items if it[2].size == 3 and np.all(np.isfinite(it[2]))]
+        if valid_s:
+            s_origin = np.median(np.vstack(valid_s), axis=0)
+        else:
+            pts_all = np.vstack([it[3] for it in items])
+            med_ne = np.median(pts_all[:, :2], axis=0)
+            s_origin = np.array([float(med_ne[0]), float(med_ne[1]), 0.0], dtype=np.float64)
+
+        ts_sorted = np.sort(np.array([it[1] for it in items], dtype=np.float64))
+        if ts_sorted.size <= 1:
+            intervals = [(float(ts_sorted[0]), float(ts_sorted[0]))] if ts_sorted.size == 1 else []
+        else:
+            diffs = np.diff(ts_sorted)
+            pos_d = diffs[diffs > 1e-3]
+            adap = float(np.quantile(pos_d, 0.98) * 6.0) if pos_d.size >= 10 else cfg.topo_sensor_gap_bridge_s
+            b_gap = max(cfg.topo_sensor_gap_bridge_s, min(adap, 120.0))
+            cuts = np.flatnonzero(diffs > b_gap) + 1
+            intervals = [(float(s[0]), float(s[-1])) for s in np.split(ts_sorted, cuts) if s.size > 0]
+
+        pts = np.vstack([it[3] for it in items])
+        flags_3d = np.array([it[4] for it in items], dtype=bool)
+        dp = pts - s_origin[None, :]
+        rh = np.hypot(dp[:, 0], dp[:, 1])
+        r3 = np.sqrt(rh * rh + dp[:, 2] ** 2)
+        keep = r3 >= 2.0
+        if int(np.sum(keep)) < cfg.topo_min_dets_per_sensor:
+            continue
+        dp, rh, r3, flags_3d = dp[keep], rh[keep], r3[keep], flags_3d[keep]
+        az = np.arctan2(dp[:, 1], dp[:, 0])
+        el = np.arctan2(dp[:, 2], np.maximum(rh, 1e-3))
+
+        has_3d_el = bool(np.mean(flags_3d) >= 0.50)
+        r_min = float(np.quantile(r3, cfg.topo_range_low_quantile))
+        r_g95 = float(np.quantile(r3, cfg.topo_range_high_quantile))
+        el_3d = el[flags_3d] if np.any(flags_3d) else el
+        el_min = float(np.quantile(el_3d, cfg.topo_el_low_quantile)) if has_3d_el else math.radians(-10.0)
+        el_max = float(np.quantile(el_3d, cfg.topo_el_high_quantile)) if has_3d_el else math.radians(80.0)
+
+        b_idx = np.floor(((az + math.pi) / (2.0 * math.pi)) * B).astype(int) % B
+        bin_counts = np.bincount(b_idx, minlength=B)
+        raw_occ = bin_counts >= max(2, int(0.005 * len(r3)))
+        closed_occ = raw_occ.copy()
+        for b in range(B):
+            if not raw_occ[b] and raw_occ[(b - 1) % B] and raw_occ[(b + 1) % B]:
+                closed_occ[b] = True
+
+        is_omni = float(np.mean(closed_occ)) >= cfg.topo_omni_min_occupied_frac
+        bin_r = np.full(B, r_g95, dtype=np.float64)
+        for b in range(B):
+            in_b = r3[b_idx == b]
+            if in_b.size >= 8:
+                bin_r[b] = float(np.quantile(in_b, cfg.topo_range_high_quantile))
+            elif is_omni:
+                bin_r[b] = r_g95
+            elif closed_occ[b]:
+                nbrs = r3[(b_idx == ((b - 1) % B)) | (b_idx == b) | (b_idx == ((b + 1) % B))]
+                bin_r[b] = float(np.quantile(nbrs, cfg.topo_range_high_quantile)) if nbrs.size >= 5 else r_g95
+            else:
+                bin_r[b] = 0.0
+
+        sm_r = bin_r.copy()
+        for b in range(B):
+            if is_omni or closed_occ[b]:
+                vals = [bin_r[b], bin_r[b], bin_r[b]]
+                for nb in ((b - 1) % B, (b + 1) % B):
+                    if is_omni or closed_occ[nb]:
+                        vals.append(bin_r[nb])
+                sm_r[b] = min(float(np.mean(vals)), 1.25 * r_g95)
+
+        envelopes[skey] = _PolarSensorEnvelope(
+            sensor_key=skey,
+            sensor_neu=s_origin,
+            active_intervals_s=intervals,
+            is_omnidirectional=is_omni,
+            n_bins=B,
+            bin_occupied=np.ones(B, dtype=bool) if is_omni else closed_occ,
+            bin_r_max_m=sm_r,
+            r_min_m=r_min,
+            el_min_rad=el_min,
+            el_max_rad=el_max,
+            has_3d_elevation=has_3d_el,
+        )
+
+    if not envelopes:
+        return None
+
+    return _TopologicalRegionEvaluator(
+        t0_ns=t0_ns,
+        ep_start_s=0.0,
+        ep_end_s=ep_end_s,
+        ground_pts_neu=ground_arr,
+        envelopes=envelopes,
+        cfg=cfg,
+    )
+
+
+def _endpoint_vert_rate(ts_s: np.ndarray, u_m: np.ndarray, state_vu: float, *, at_start: bool) -> float:
+    n = ts_s.size
+    if n < 2:
+        return float(state_vu)
+    if at_start:
+        hi = max(int(np.searchsorted(ts_s, float(ts_s[0]) + 6.0, side="right")), min(n, 4))
+        tw, uw = ts_s[:hi], u_m[:hi]
+    else:
+        lo = min(int(np.searchsorted(ts_s, float(ts_s[-1]) - 6.0, side="left")), max(0, n - 4))
+        tw, uw = ts_s[lo:], u_m[lo:]
+    span = float(tw[-1] - tw[0]) if tw.size >= 2 else 0.0
+    if span >= 1.0 and tw.size >= 2:
+        tc = tw - float(np.mean(tw))
+        denom = float(np.dot(tc, tc))
+        if denom > 1e-9:
+            vu_reg = float(np.dot(tc, uw - float(np.mean(uw))) / denom)
+            if abs(float(state_vu)) > 1e-3 and np.isfinite(state_vu) and (vu_reg * float(state_vu) >= 0.0):
+                return 0.65 * vu_reg + 0.35 * float(state_vu)
+            return vu_reg
+    if span > 0.2:
+        return float((uw[-1] - uw[0]) / span)
+    return float(state_vu)
+
+
+def _liftoff_idx(ts_s: np.ndarray, pos: np.ndarray) -> int:
+    p0 = pos[0]
+    k_lift = 0
+    for k in range(1, pos.shape[0]):
+        if math.hypot(float(pos[k, 0] - p0[0]), float(pos[k, 1] - p0[1])) <= 25.0 and abs(float(pos[k, 2] - p0[2])) <= 5.0:
+            k_lift = k
+        else:
+            break
+    return min(k_lift, max(0, len(ts_s) - 2))
+
+
+def _touchdown_idx(ts_s: np.ndarray, pos: np.ndarray) -> int:
+    p1 = pos[-1]
+    k_td = pos.shape[0] - 1
+    for k in range(pos.shape[0] - 2, -1, -1):
+        if math.hypot(float(pos[k, 0] - p1[0]), float(pos[k, 1] - p1[1])) <= 25.0 and abs(float(pos[k, 2] - p1[2])) <= 5.0:
+            k_td = k
+        else:
+            break
+    return max(k_td, min(1, len(ts_s) - 1))
+
+
+def _has_valid_takeoff(
+    ts_s: np.ndarray,
+    states_7d: np.ndarray,
+    covs_7d: np.ndarray,
+    agl_series: np.ndarray,
+    has_3d_alt: bool,
+    region: _TopologicalRegionEvaluator,
+) -> Optional[str]:
+    cfg = region.cfg
+    dur = float(ts_s[-1] - ts_s[0]) if ts_s.size >= 2 else 0.0
+    if (not has_3d_alt) or dur < cfg.topo_min_surface_event_duration_s:
+        return None
+    agl0 = float(agl_series[0])
+    peak_agl = float(np.max(agl_series))
+    net_climb = peak_agl - agl0
+    if net_climb < cfg.topo_min_takeoff_climb_m or (
+        peak_agl < cfg.topo_min_airborne_peak_agl_m and net_climb < 1.25 * cfg.topo_min_takeoff_climb_m
+    ):
+        return None
+
+    k_lift = _liftoff_idx(ts_s, states_7d[:, :3])
+    t_lift = float(ts_s[k_lift])
+    agl_lift = float(agl_series[k_lift])
+    sig_bonus = min(0.5 * math.sqrt(max(float(covs_7d[k_lift, 2, 2]), 4.0)), cfg.topo_max_surface_sigma_u_bonus_m)
+    vu_eff = _endpoint_vert_rate(ts_s[k_lift:], states_7d[k_lift:, 2], float(states_7d[k_lift, 5]), at_start=True)
+    had_dwell = (t_lift - float(ts_s[0])) >= 4.0
+
+    if -45.0 <= agl_lift <= (cfg.topo_direct_surface_agl_m + sig_bonus) and (
+        vu_eff >= cfg.topo_min_observed_vert_rate_mps or had_dwell
+    ):
+        return "observed_low_agl"
+    if 0.0 < agl_lift <= cfg.topo_extrap_max_agl_m and vu_eff >= cfg.topo_extrap_min_vert_rate_mps:
+        dt_c = agl_lift / vu_eff
+        if dt_c <= cfg.topo_extrap_max_dt_s and (t_lift - dt_c) >= (region.ep_start_s - 10.0):
+            return "kinematic_extrapolated"
+    return None
+
+
+def _has_valid_landing(
+    ts_s: np.ndarray,
+    states_7d: np.ndarray,
+    covs_7d: np.ndarray,
+    agl_series: np.ndarray,
+    has_3d_alt: bool,
+    region: _TopologicalRegionEvaluator,
+) -> Optional[str]:
+    cfg = region.cfg
+    dur = float(ts_s[-1] - ts_s[0]) if ts_s.size >= 2 else 0.0
+    if (not has_3d_alt) or dur < cfg.topo_min_surface_event_duration_s:
+        return None
+    agl1 = float(agl_series[-1])
+    peak_agl = float(np.max(agl_series))
+    net_descent = peak_agl - agl1
+    if net_descent < cfg.topo_min_landing_descent_m or (
+        peak_agl < cfg.topo_min_airborne_peak_agl_m and net_descent < 1.25 * cfg.topo_min_landing_descent_m
+    ):
+        return None
+
+    k_td = _touchdown_idx(ts_s, states_7d[:, :3])
+    t_td = float(ts_s[k_td])
+    agl_td = float(agl_series[k_td])
+    sig_bonus = min(0.5 * math.sqrt(max(float(covs_7d[k_td, 2, 2]), 4.0)), cfg.topo_max_surface_sigma_u_bonus_m)
+    vu_eff = _endpoint_vert_rate(ts_s[: k_td + 1], states_7d[: k_td + 1, 2], float(states_7d[k_td, 5]), at_start=False)
+    had_dwell = (float(ts_s[-1]) - t_td) >= 4.0
+
+    if -45.0 <= agl_td <= (cfg.topo_direct_surface_agl_m + sig_bonus) and (
+        vu_eff <= -cfg.topo_min_observed_vert_rate_mps or had_dwell
+    ):
+        return "observed_low_agl"
+    if 0.0 < agl_td <= cfg.topo_extrap_max_agl_m and vu_eff <= -cfg.topo_extrap_min_vert_rate_mps:
+        dt_c = agl_td / (-vu_eff)
+        if dt_c <= cfg.topo_extrap_max_dt_s and (t_td + dt_c) <= (region.ep_end_s + 10.0):
+            return "kinematic_extrapolated"
+    return None
+
+
+def _cap_pos_cov_3x3(P3: np.ndarray, max_std: float) -> np.ndarray:
+    out = 0.5 * (P3 + P3.T)
+    mv = max_std * max_std
+    for d_i in range(3):
+        if out[d_i, d_i] > mv:
+            s = math.sqrt(mv / float(out[d_i, d_i]))
+            out[d_i, :] *= s
+            out[:, d_i] *= s
+    return out
+
+
+def _interp_pos_s(ts_s: np.ndarray, states_7d: np.ndarray, tq: float) -> np.ndarray:
+    idx = int(np.searchsorted(ts_s, tq))
+    if idx <= 0:
+        return states_7d[0, :3] + states_7d[0, 3:6] * float(tq - ts_s[0])
+    if idx >= ts_s.size:
+        return states_7d[-1, :3] + states_7d[-1, 3:6] * float(tq - ts_s[-1])
+    t0, t1 = float(ts_s[idx - 1]), float(ts_s[idx])
+    a = (tq - t0) / max(t1 - t0, 1e-6)
+    return (1.0 - a) * states_7d[idx - 1, :3] + a * states_7d[idx, :3]
+
+
+def _interp_6d_s(ts_s: np.ndarray, states_7d: np.ndarray, covs_7d: np.ndarray, tq: float) -> Tuple[np.ndarray, np.ndarray]:
+    idx = int(np.searchsorted(ts_s, tq))
+    if idx <= 0:
+        dt = float(tq - ts_s[0])
+        x = states_7d[0, :6].copy()
+        x[:3] += x[3:6] * dt
+        P = covs_7d[0, :6, :6].copy()
+        P[:3, :3] += (dt * dt) * P[3:6, 3:6]
+        return x, P
+    if idx >= ts_s.size:
+        dt = float(tq - ts_s[-1])
+        x = states_7d[-1, :6].copy()
+        x[:3] += x[3:6] * dt
+        P = covs_7d[-1, :6, :6].copy()
+        P[:3, :3] += (dt * dt) * P[3:6, 3:6]
+        return x, P
+    t0, t1 = float(ts_s[idx - 1]), float(ts_s[idx])
+    a = (tq - t0) / max(t1 - t0, 1e-6)
+    x = (1.0 - a) * states_7d[idx - 1, :6] + a * states_7d[idx, :6]
+    P = (1.0 - a) * covs_7d[idx - 1, :6, :6] + a * covs_7d[idx, :6, :6]
+    return x, P
+
+
+def _has_carrier_split_or_merge(
+    child_idx: int,
+    tracks: Sequence[TrackFragment],
+    ts_rel_list: Sequence[np.ndarray],
+    t0_arr: np.ndarray,
+    t1_arr: np.ndarray,
+    excursions: np.ndarray,
+    region: _TopologicalRegionEvaluator,
+    *,
+    is_split: bool,
+) -> bool:
+    cfg = region.cfg
+    child = tracks[child_idx]
+    if child.duration_s < cfg.topo_split_min_child_duration_s or child.effective_hits < cfg.topo_split_min_child_hits:
+        return False
+
+    ts_c = ts_rel_list[child_idx]
+    tb0, tb1 = float(t0_arr[child_idx]), float(t1_arr[child_idx])
+    t_ref = tb0 if is_split else tb1
+    xb = child.states_7d[0, :6] if is_split else child.states_7d[-1, :6]
+    Pb_pos = _cap_pos_cov_3x3(
+        child.covs_7d[0, :3, :3] if is_split else child.covs_7d[-1, :3, :3],
+        cfg.topo_split_max_axis_pos_std_m,
+    )
+    Pb_vel = np.minimum(
+        child.covs_7d[0, 3:6, 3:6] if is_split else child.covs_7d[-1, 3:6, 3:6],
+        np.eye(3) * 64.0,
+    )
+
+    cand_idxs = np.flatnonzero(
+        (t0_arr <= (t_ref - cfg.topo_split_min_parent_lead_s))
+        & (t1_arr >= (t_ref + cfg.topo_split_min_parent_continue_s))
+    )
+    if cand_idxs.size == 0:
+        return False
+
+    coarse_rad = cfg.topo_split_max_dist_m + cfg.topo_split_max_delta_v_mps * cfg.topo_split_backproj_max_s + 50.0
+    tau_grid = np.linspace(0.0, cfg.topo_split_backproj_max_s, 9)
+    res_eye = (cfg.topo_split_resolution_sigma_m ** 2) * np.eye(3)
+
+    for p_idx in cand_idxs:
+        p_i = int(p_idx)
+        if p_i == child_idx:
+            continue
+        parent = tracks[p_i]
+        if (
+            parent.duration_s < cfg.topo_split_min_parent_duration_s
+            or parent.effective_hits < cfg.topo_split_min_parent_hits
+            or float(excursions[p_i]) < cfg.topo_split_min_parent_disp_m
+        ):
+            continue
+        ts_p = ts_rel_list[p_i]
+        p_par_now = _interp_pos_s(ts_p, parent.states_7d, t_ref)
+        if float(np.linalg.norm(xb[:3] - p_par_now)) > coarse_rad:
+            continue
+        if (float(p_par_now[2]) - region.ground_u_at(float(p_par_now[0]), float(p_par_now[1]))) < cfg.topo_split_min_parent_agl_m:
+            continue
+
+        ta0, ta1 = float(t0_arr[p_i]), float(t1_arr[p_i])
+        if is_split:
+            ov_start, ov_end = tb0, min(ta1, tb1)
+        else:
+            ov_start, ov_end = max(ta0, tb0), tb1
+        if ov_end <= ov_start + 2.5:
+            continue
+
+        probe_ts = np.linspace(ov_start, ov_end, min(10, max(4, int(ov_end - ov_start) + 1)))
+        seps = np.array([
+            float(np.linalg.norm(_interp_pos_s(ts_c, child.states_7d, float(tp)) - _interp_pos_s(ts_p, parent.states_7d, float(tp))))
+            for tp in probe_ts
+        ], dtype=np.float64)
+        q75_sep = float(np.quantile(seps, 0.75))
+        sep_delta = float(seps[-1] - seps[0]) if is_split else float(seps[0] - seps[-1])
+        if q75_sep < cfg.topo_split_min_post_divergence_m or sep_delta < cfg.topo_split_min_divergence_growth_m:
+            continue
+
+        for dt_off in tau_grid:
+            tau = (tb0 - float(dt_off)) if is_split else (tb1 + float(dt_off))
+            if tau < ta0 or tau > ta1:
+                continue
+            xp, Pp = _interp_6d_s(ts_p, parent.states_7d, parent.covs_7d, tau)
+            pc_tau = (xb[:3] - xb[3:6] * float(dt_off)) if is_split else (xb[:3] + xb[3:6] * float(dt_off))
+            diff_p = pc_tau - xp[:3]
+            if float(np.linalg.norm(diff_p)) > cfg.topo_split_max_dist_m:
+                continue
+            if float(np.linalg.norm(xb[3:6] - xp[3:6])) > cfg.topo_split_max_delta_v_mps:
+                continue
+            Pp_pos = _cap_pos_cov_3x3(Pp[:3, :3], cfg.topo_split_max_axis_pos_std_m)
+            Pc_pos = Pb_pos + (dt_off ** 2) * Pb_vel + res_eye
+            S_pos = _ensure_spd_3x3(Pc_pos + Pp_pos)
+            if float(diff_p @ np.linalg.solve(S_pos, diff_p)) <= cfg.topo_split_max_mahal_3d:
+                return True
+    return False
+
+
+def _filter_tracks_by_topological_lifecycle(
+    tracks: Sequence[TrackFragment],
+    coop_flags: Sequence[bool],
+    norm_skeys_list: Sequence[Set[str]],
+    region: _TopologicalRegionEvaluator,
+    cfg: PostprocessConfig,
+    report: PostprocessReport,
+) -> List[TrackFragment]:
+    """Filter consolidated Stage 3.5 chains via detectable-region boundary consistency & surface-clutter rejection."""
+    if not tracks:
+        return []
+
+    ts_rel_list = [(trk.timestamps_ns - region.t0_ns) * 1e-9 for trk in tracks]
+    t0_arr = np.array([float(ts[0]) for ts in ts_rel_list], dtype=np.float64)
+    t1_arr = np.array([float(ts[-1]) for ts in ts_rel_list], dtype=np.float64)
+    excursions = np.array([
+        float(np.max(np.linalg.norm(trk.states_7d[:, :3] - trk.states_7d[0, :3], axis=1)))
+        if trk.states_7d.shape[0] >= 2
+        else 0.0
+        for trk in tracks
+    ], dtype=np.float64)
+
+    kept: List[TrackFragment] = []
+    for idx, trk in enumerate(tracks):
+        if coop_flags[idx]:
+            kept.append(trk)
+            continue
+
+        ts_s = ts_rel_list[idx]
+        t0, t1 = float(t0_arr[idx]), float(t1_arr[idx])
+        has_3d = bool(trk.has_3d_alt_hit)
+        cov0 = region.query_endpoint(trk.states_7d[0, :3], t0, trk.states_7d[0, 3:6], has_3d_alt=has_3d)
+        cov1 = region.query_endpoint(trk.states_7d[-1, :3], t1, trk.states_7d[-1, 3:6], has_3d_alt=has_3d)
+
+        agl_series = region.agl_batch(trk.states_7d[:, :3])
+        peak_agl = float(np.max(agl_series)) if agl_series.size else 0.0
+        p90_agl = float(np.percentile(agl_series, 90)) if agl_series.size else 0.0
+        u_span = (
+            float(np.percentile(trk.states_7d[:, 2], 98) - np.percentile(trk.states_7d[:, 2], 2))
+            if trk.states_7d.shape[0] >= 2
+            else 0.0
+        )
+        excursion = float(excursions[idx])
+        is_surface_bound = bool(
+            has_3d
+            and p90_agl < cfg.topo_surface_clutter_p90_agl_m
+            and peak_agl < cfg.topo_surface_clutter_peak_agl_m
+            and u_span < cfg.topo_surface_clutter_max_alt_span_m
+            and excursion < cfg.topo_surface_exempt_excursion_m
+        )
+
+        to_method = _has_valid_takeoff(ts_s, trk.states_7d, trk.covs_7d, agl_series, has_3d, region)
+        ld_method = _has_valid_landing(ts_s, trk.states_7d, trk.covs_7d, agl_series, has_3d, region)
+
+        if to_method == "observed_low_agl":
+            birth_mode = "TAKEOFF"
+        elif t0 <= (region.ep_start_s + cfg.topo_episode_boundary_tol_s):
+            birth_mode = "EPISODE_START"
+        elif _has_carrier_split_or_merge(idx, tracks, ts_rel_list, t0_arr, t1_arr, excursions, region, is_split=True):
+            birth_mode = "AIR_SPLIT"
+        elif to_method is not None:
+            birth_mode = "TAKEOFF"
+        elif cov0["near_turn_on"]:
+            birth_mode = "SENSOR_TURN_ON"
+        elif is_surface_bound:
+            birth_mode = "SURFACE_CLUTTER"
+        elif cov0["can_enter"]:
+            birth_mode = "COVERAGE_ENTRY"
+        else:
+            birth_mode = "MIDAIR_INTERIOR_ANOMALY"
+
+        if ld_method == "observed_low_agl":
+            death_mode = "LANDING"
+        elif t1 >= (region.ep_end_s - cfg.topo_episode_boundary_tol_s):
+            death_mode = "EPISODE_END"
+        elif _has_carrier_split_or_merge(idx, tracks, ts_rel_list, t0_arr, t1_arr, excursions, region, is_split=False):
+            death_mode = "AIR_MERGE"
+        elif ld_method is not None:
+            death_mode = "LANDING"
+        elif cov1["near_turn_off"]:
+            death_mode = "SENSOR_TURN_OFF"
+        elif is_surface_bound:
+            death_mode = "SURFACE_CLUTTER"
+        elif cov1["can_exit"]:
+            death_mode = "COVERAGE_EXIT"
+        else:
+            death_mode = "MIDAIR_INTERIOR_ANOMALY"
+
+        birth_valid = birth_mode not in ("MIDAIR_INTERIOR_ANOMALY", "SURFACE_CLUTTER")
+        death_valid = death_mode not in ("MIDAIR_INTERIOR_ANOMALY", "SURFACE_CLUTTER")
+        dur_s = trk.duration_s
+        hits = trk.effective_hits
+        multi_sensor = len(norm_skeys_list[idx]) >= 2
+
+        drop_track = False
+        drop_surface = False
+        if is_surface_bound:
+            drop_track = True
+            drop_surface = True
+        elif birth_valid and death_valid:
+            if (
+                birth_mode == "COVERAGE_ENTRY"
+                and death_mode == "COVERAGE_EXIT"
+                and dur_s < 15.0
+                and excursion < cfg.topo_edge_skim_min_disp_m
+            ):
+                drop_track = True
+        elif birth_valid ^ death_valid:
+            if dur_s + 1e-9 < cfg.topo_half_open_min_duration_s or hits < cfg.topo_half_open_min_hits:
+                drop_track = True
+        else:
+            if (
+                dur_s + 1e-9 < cfg.topo_midair_both_min_duration_s
+                or hits < cfg.topo_midair_both_min_hits
+                or (excursion < cfg.topo_midair_both_min_disp_m and not multi_sensor)
+            ):
+                drop_track = True
+
+        if drop_track:
+            report.n_short_tracks_dropped += 1
+            report.n_topological_tracks_dropped += 1
+            if drop_surface:
+                report.n_surface_clutter_tracks_dropped += 1
+            report.n_samples_dropped += int(trk.timestamps_ns.size)
+        else:
+            kept.append(trk)
+
+    return kept
+
+
 def postprocess_tracks(
     fragments: Sequence[TrackFragment],
     raw_measurements: Optional[Sequence[CanonicalMeasurement]] = None,
     *,
-    cfg: PostprocessConfig = PostprocessConfig(),
+    cfg: Optional[PostprocessConfig] = None,
     imm_params: Optional[Any] = None,
     time_interpolation: bool = False,
     grid_timestamps_ns: Optional[Sequence[int]] = None,
+    tracker_cfg: Optional[Any] = None,
+    frame: Optional[Any] = None,
 ) -> Tuple[List[TrackFragment], PostprocessReport]:
     """
     Stage 3.5 Post-Tracking Consolidation:
@@ -1286,8 +2296,13 @@ def postprocess_tracks(
       2. Global min-cost bipartite chain assignment (scipy.optimize.linear_sum_assignment).
       3. Joint 7D IMM-UKF + IMM-URTS raw-measurement refit with recursive explanation check.
       4. Mode-consistent Native union-of-timestamps vs. 100 ms UTC grid emission.
-      5. Short-track, mid-air interior single-radar clutter & high-covariance pruning.
+      5. Short-track, topological detectable-region / carrier air-split / surface-clutter, and
+         high-covariance pruning (exempting cooperative UTM / Cyber / FriendDroneList beacons).
     """
+    _ = frame
+    eff_cfg = cfg if cfg is not None else PostprocessConfig()
+    eff_imm = imm_params if imm_params is not None else getattr(tracker_cfg, "imm", None)
+
     report = PostprocessReport(
         n_fragments_in=len(fragments),
         n_samples_in=sum(int(f.timestamps_ns.size) for f in fragments),
@@ -1302,20 +2317,23 @@ def postprocess_tracks(
     ep_min_ts_ns = min(f.start_ts_ns for f in non_empty)
     ep_max_ts_ns = max(f.end_ts_ns for f in non_empty)
     ep_span_s = (ep_max_ts_ns - ep_min_ts_ns) * 1e-9
-    apply_interior_clutter_gate = len(non_empty) >= 20 and ep_span_s >= 60.0
+    apply_episode_clutter_gate = (
+        len(non_empty) >= eff_cfg.topo_min_fragments_for_gate
+        and ep_span_s >= eff_cfg.topo_min_episode_span_s
+    )
 
     ordered = sorted(non_empty, key=lambda f: (f.mid_ts_ns, f.start_ts_ns, f.track_uuid))
     M = len(ordered)
-    smoother = _Joint7DIMMSmoother(imm_params=imm_params)
+    smoother = _Joint7DIMMSmoother(imm_params=eff_imm)
 
     chains: List[Tuple[List[TrackFragment], List[float]]] = []
-    if cfg.enable_stitching and M >= 2:
+    if eff_cfg.enable_stitching and M >= 2:
         BIG_COST = 1e9
         cost_mat = np.full((M, 2 * M), BIG_COST, dtype=np.float64)
         for a in range(M):
-            cost_mat[a, M + a] = cfg.stitch_unlinked_cost
+            cost_mat[a, M + a] = eff_cfg.stitch_unlinked_cost
             for b in range(a + 1, M):
-                c_ab = _evaluate_edge_cost(ordered[a], ordered[b], smoother, cfg)
+                c_ab = _evaluate_edge_cost(ordered[a], ordered[b], smoother, eff_cfg)
                 if c_ab is not None:
                     cost_mat[a, b] = c_ab
                     report.n_candidate_edges += 1
@@ -1324,7 +2342,7 @@ def postprocess_tracks(
         succ: Dict[int, Tuple[int, float]] = {}
         pred: Set[int] = set()
         for r, c in zip(row_ind, col_ind):
-            if c < M and cost_mat[r, c] < cfg.stitch_unlinked_cost:
+            if c < M and cost_mat[r, c] < eff_cfg.stitch_unlinked_cost:
                 succ[int(r)] = (int(c), float(cost_mat[r, c]))
                 pred.add(int(c))
                 report.n_links_assigned += 1
@@ -1352,7 +2370,7 @@ def postprocess_tracks(
                 c_costs,
                 raw_measurements,
                 smoother,
-                cfg,
+                eff_cfg,
                 report,
                 time_interpolation=time_interpolation,
                 grid_timestamps_ns=grid_timestamps_ns,
@@ -1360,12 +2378,14 @@ def postprocess_tracks(
         )
     report.n_tracks_after_stitch = len(reconstructed)
 
-    friendly_set = frozenset(_normalize_serial(s) for s in cfg.friendly_serials if _normalize_serial(s))
-    surviving: List[TrackFragment] = []
+    friendly_set = frozenset(_normalize_serial(s) for s in eff_cfg.friendly_serials if _normalize_serial(s))
+    basic_surviving: List[TrackFragment] = []
+    basic_coop_flags: List[bool] = []
+    basic_skeys_list: List[Set[str]] = []
 
     for trk in reconstructed:
         traces = np.trace(trk.covs_7d[:, :3, :3], axis1=1, axis2=2)
-        ok_trace = traces <= cfg.max_export_cov_trace_m2
+        ok_trace = traces <= eff_cfg.max_export_cov_trace_m2
         if not np.any(ok_trace):
             report.n_high_cov_tracks_dropped += 1
             report.n_samples_dropped += int(trk.timestamps_ns.size)
@@ -1378,58 +2398,81 @@ def postprocess_tracks(
             trk.states_7d = trk.states_7d[ok_trace]
             trk.covs_7d = trk.covs_7d[ok_trace]
 
-        if cfg.enable_short_track_pruning:
+        norm_skeys = {
+            str(sk).strip().upper().replace("_", ":")
+            for sk in trk.sensor_keys
+            if str(sk).strip()
+        }
+        has_colon_coop = any(
+            part in _COOP_SENSORS or "UTM" in part
+            for sk in norm_skeys
+            for part in sk.split(":")
+        )
+        is_coop = _is_cooperative_track(trk, friendly_set) or has_colon_coop
+
+        if eff_cfg.enable_short_track_pruning:
             dur_s = trk.duration_s
             hits = trk.effective_hits
-            norm_skeys = {
-                str(sk).strip().upper().replace("_", ":")
-                for sk in trk.sensor_keys
-                if str(sk).strip()
-            }
-            has_colon_coop = any(
-                part in _COOP_SENSORS or "UTM" in part
-                for sk in norm_skeys
-                for part in sk.split(":")
-            )
-            is_coop = _is_cooperative_track(trk, friendly_set) or has_colon_coop
-            meets_std = (dur_s >= cfg.min_track_duration_s) and (hits >= cfg.min_track_hits)
-            meets_coop = is_coop and (dur_s >= cfg.min_coop_duration_s) and (hits >= cfg.min_coop_hits)
+            meets_std = (dur_s >= eff_cfg.min_track_duration_s) and (hits >= eff_cfg.min_track_hits)
+            meets_coop = is_coop and (dur_s >= eff_cfg.min_coop_duration_s) and (hits >= eff_cfg.min_coop_hits)
 
             if not (meets_std or meets_coop):
                 report.n_short_tracks_dropped += 1
                 report.n_samples_dropped += int(trk.timestamps_ns.size)
                 continue
-
-            # Mid-episode interior single-sensor uncorroborated radar clutter gate
-            if apply_interior_clutter_gate and (not is_coop) and len(norm_skeys) <= 1:
-                has_spec_ev = bool(
-                    trk.attr_state is not None
-                    and (
-                        getattr(trk.attr_state, "has_specific_uas_evidence", False)
-                        or getattr(trk.attr_state, "has_rf_or_cyber_obs", False)
-                        or getattr(trk.attr_state, "has_utm_obs", False)
-                    )
-                )
-                in_time_interior = (
-                    (trk.start_ts_ns - ep_min_ts_ns) * 1e-9 > 15.0
-                    and (ep_max_ts_ns - trk.end_ts_ns) * 1e-9 > 15.0
-                )
-                net_disp_m = (
-                    float(np.linalg.norm(trk.states_7d[-1, :3] - trk.states_7d[0, :3]))
-                    if trk.states_7d.shape[0] >= 2
-                    else 0.0
-                )
-                if (not has_spec_ev) and in_time_interior and (
-                    dur_s < 18.0 or hits < 12 or net_disp_m < 60.0
-                ):
-                    report.n_short_tracks_dropped += 1
-                    report.n_samples_dropped += int(trk.timestamps_ns.size)
-                    continue
-
             if meets_coop and not meets_std:
                 report.n_coop_tracks_exempted += 1
 
-        surviving.append(trk)
+        basic_surviving.append(trk)
+        basic_coop_flags.append(is_coop)
+        basic_skeys_list.append(norm_skeys)
+
+    # Topological detectable-region, carrier air-split & low-AGL surface-clutter pruning
+    if (
+        eff_cfg.enable_short_track_pruning
+        and eff_cfg.enable_topological_pruning
+        and apply_episode_clutter_gate
+        and basic_surviving
+    ):
+        topo_region = _build_topological_region_from_episode(
+            non_empty, raw_measurements, ep_min_ts_ns, ep_span_s, eff_cfg
+        )
+        if topo_region is not None:
+            report.n_physical_sensors_modeled = len(topo_region.envelopes)
+            surviving = _filter_tracks_by_topological_lifecycle(
+                basic_surviving, basic_coop_flags, basic_skeys_list, topo_region, eff_cfg, report
+            )
+        else:
+            # Fallback time-interior single-sensor clutter gate when no physical sensor envelope is available
+            surviving = []
+            for trk, is_coop, norm_skeys in zip(basic_surviving, basic_coop_flags, basic_skeys_list):
+                if (not is_coop) and len(norm_skeys) <= 1:
+                    has_spec_ev = bool(
+                        trk.attr_state is not None
+                        and (
+                            getattr(trk.attr_state, "has_specific_uas_evidence", False)
+                            or getattr(trk.attr_state, "has_rf_or_cyber_obs", False)
+                            or getattr(trk.attr_state, "has_utm_obs", False)
+                        )
+                    )
+                    in_time_interior = (
+                        (trk.start_ts_ns - ep_min_ts_ns) * 1e-9 > 15.0
+                        and (ep_max_ts_ns - trk.end_ts_ns) * 1e-9 > 15.0
+                    )
+                    excursion = (
+                        float(np.max(np.linalg.norm(trk.states_7d[:, :3] - trk.states_7d[0, :3], axis=1)))
+                        if trk.states_7d.shape[0] >= 2
+                        else 0.0
+                    )
+                    if (not has_spec_ev) and in_time_interior and (
+                        trk.duration_s < 18.0 or trk.effective_hits < 12 or excursion < 60.0
+                    ):
+                        report.n_short_tracks_dropped += 1
+                        report.n_samples_dropped += int(trk.timestamps_ns.size)
+                        continue
+                surviving.append(trk)
+    else:
+        surviving = basic_surviving
 
     surviving.sort(key=lambda t: (t.start_ts_ns, t.track_uuid))
     report.n_tracks_out = len(surviving)

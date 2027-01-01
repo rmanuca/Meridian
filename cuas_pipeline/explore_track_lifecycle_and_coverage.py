@@ -763,7 +763,7 @@ def fit_detectable_region_from_detections(
                     seen_skeys.add(skey)
         if p_arr.size == 3 and np.all(np.isfinite(p_arr)):
             by_sensor.setdefault(skey, []).append((mod.upper(), t_s, s_arr, p_arr, has_3d))
-            if has_3d and -120.0 <= float(p_arr[2]) <= 40.0:
+            if has_3d and -25.0 <= float(p_arr[2]) <= 35.0:
                 terrain_3d_pts.append(p_arr)
 
     h_pts = (
@@ -783,8 +783,9 @@ def fit_detectable_region_from_detections(
         fallback_u_m=fallback_ground_u_m,
     )
 
+    # Cap any sub-sensor terrain depression at <= 8.0 m below local sensor ground so radar multipath cannot sink pads
     valley_anchors: List[np.ndarray] = []
-    if len(terrain_3d_pts) >= 20:
+    if len(terrain_3d_pts) >= 24 and base_ground_arr.shape[0] > 0:
         t_mat = np.vstack(terrain_3d_pts)
         cell_m = 250.0
         gx = np.floor(t_mat[:, 0] / cell_m).astype(np.int64)
@@ -793,15 +794,15 @@ def fit_detectable_region_from_detections(
         for idx_pt in range(t_mat.shape[0]):
             cell_buckets.setdefault((int(gx[idx_pt]), int(gy[idx_pt])), []).append(idx_pt)
         for indices in cell_buckets.values():
-            if len(indices) < 12:
+            if len(indices) < 16:
                 continue
             sub = t_mat[indices]
             cn = float(np.median(sub[:, 0]))
             ce = float(np.median(sub[:, 1]))
-            u_floor = float(np.quantile(sub[:, 2], 0.05))
+            u_floor = float(np.quantile(sub[:, 2], 0.10))
             u_ref = base_ground_model.ground_u_at(cn, ce)
-            if u_floor < u_ref - 4.0:
-                valley_anchors.append(np.array([cn, ce, max(u_floor, -120.0)], dtype=np.float64))
+            if u_floor < u_ref - 3.0:
+                valley_anchors.append(np.array([cn, ce, max(u_floor, u_ref - 8.0)], dtype=np.float64))
 
     all_ground = base_ground_list + valley_anchors
     ground_arr = np.asarray(all_ground, dtype=np.float64).reshape(-1, 3) if all_ground else np.empty((0, 3))
@@ -1401,11 +1402,14 @@ def evaluate_topological_lifecycle_and_pruning(
             if tr.states_6d.shape[0] >= 2
             else 0.0
         )
+        disp = tr.net_displacement_m
+        excursion = max(disp, tr.max_excursion_m)
         is_surface_bound = bool(
             tr.has_3d_alt_hit
             and p90_agl < cfg.surface_clutter_p90_agl_m
             and peak_agl < cfg.surface_clutter_peak_agl_m
             and u_span < cfg.surface_clutter_max_alt_span_m
+            and excursion < 120.0
         )
 
         to_ev = _estimate_takeoff_event(tr, region, frame=frame)
@@ -1456,8 +1460,6 @@ def evaluate_topological_lifecycle_and_pruning(
 
         dur = tr.duration_s
         hits = tr.hit_count
-        disp = tr.net_displacement_m
-        excursion = max(disp, tr.max_excursion_m)
         is_coop = tr.is_cooperative or tr.has_friendly_serial
 
         keep = True
