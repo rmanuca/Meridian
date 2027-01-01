@@ -1,41 +1,98 @@
+Problems signaled by the IDE:
+Cannot use unhashable type 'float | ndarray | str' as a set element: 717
+Cannot use unhashable type 'float | ndarray | str' as a dict key: 719
+'Any' cannot be used with instance and class checks: 1889
+
+output 1:
+
 C:\Users\rmanu\Python\Meridian\.venv\Scripts\python.exe C:\Users\rmanu\Python\Meridian\cuas_pipeline\explore_track_lifecycle_and_coverage.py
-[Cal] Loaded existing calibration parameters from C:\Users\rmanu\Python\Meridian\output_both\trained_model_params.json (0.0s, skipped re-training!)
+[Cal] Loaded calibration parameters from C:\Users\rmanu\Python\Meridian\output_both\trained_model_params.json (learned optimal_conf_threshold=0.95)
+[Source] Using pre-exported tracks from C:\Users\rmanu\Python\Meridian\output_both (min_uas_conf=0.95)
 
 [1/6] Auditing scenario_1_iteration_1 ...
-  Stage 1+2: 25,954 kept meas (19.9s) | Fitted 4 physical sensor envelopes (0.14s)
-  Loaded 688 tracks from scenario_1_iteration_1.candidates.csv (0.48s)
-  Lifecycle (0.55s) + Plot (0.86s): in=688 -> kept=520, pruned=168 | TO=359, LDG=360, splits=66, pads=435 | GT_midair_false_anom=0/6
+  Stage 1+2: 25,954 kept meas (10.6s) | Fitted 4 physical sensor envelopes (0.16s)
+  Loaded & 4D-enriched 27 tracks (>= 0.95) from scenario_1_iteration_1.candidates.csv (0.25s)
+  Lifecycle (0.10s) + Plot (0.71s): in=27 -> kept=17, pruned=10 (surface_clutter=6) | TO=2, LDG=2, splits=0, pads=4 | GT_kept=5/6, GT_midair_false_anom=0
 
 [2/6] Auditing scenario_2_iteration_2 ...
-  Stage 1+2: 33,893 kept meas (15.9s) | Fitted 4 physical sensor envelopes (0.20s)
-  Loaded 814 tracks from scenario_2_iteration_2.candidates.csv (0.50s)
-  Lifecycle (0.47s) + Plot (0.72s): in=814 -> kept=321, pruned=493 | TO=132, LDG=112, splits=34, pads=186 | GT_midair_false_anom=0/5
+  Stage 1+2: 33,893 kept meas (16.4s) | Fitted 4 physical sensor envelopes (0.24s)
+  Loaded & 4D-enriched 35 tracks (>= 0.95) from scenario_2_iteration_2.candidates.csv (0.37s)
+  Lifecycle (0.16s) + Plot (0.61s): in=35 -> kept=26, pruned=9 (surface_clutter=0) | TO=2, LDG=1, splits=1, pads=3 | GT_kept=5/5, GT_midair_false_anom=0
 
 [3/6] Auditing scenario_3_iteration_1 ...
-  Stage 1+2: 64,618 kept meas (34.9s) | Fitted 3 physical sensor envelopes (0.37s)
-  Loaded 1182 tracks from scenario_3_iteration_1.candidates.csv (0.75s)
-  Lifecycle (0.68s) + Plot (0.75s): in=1182 -> kept=756, pruned=426 | TO=452, LDG=470, splits=27, pads=634 | GT_midair_false_anom=0/10
+  Stage 1+2: 64,618 kept meas (35.5s) | Fitted 3 physical sensor envelopes (0.41s)
+  Loaded & 4D-enriched 18 tracks (>= 0.95) from scenario_3_iteration_1.candidates.csv (0.55s)
+  Lifecycle (0.26s) + Plot (0.60s): in=18 -> kept=12, pruned=6 (surface_clutter=5) | TO=3, LDG=3, splits=0, pads=6 | GT_kept=8/10, GT_midair_false_anom=0
 
 [4/6] Auditing scenario_3_iteration_2 ...
-  Stage 1+2: 96,332 kept meas (52.9s) | Fitted 5 physical sensor envelopes (0.58s)
-  Loaded 2202 tracks from scenario_3_iteration_2.candidates.csv (1.23s)
-  Lifecycle (1.61s) + Plot (0.81s): in=2202 -> kept=1153, pruned=1049 | TO=646, LDG=659, splits=62, pads=880 | GT_midair_false_anom=0/6
+  Stage 1+2: 96,332 kept meas (53.0s) | Fitted 5 physical sensor envelopes (0.69s)
+  Loaded & 4D-enriched 87 tracks (>= 0.95) from scenario_3_iteration_2.candidates.csv (0.84s)
+  Lifecycle (0.35s) + Plot (0.65s): in=87 -> kept=42, pruned=45 (surface_clutter=0) | TO=6, LDG=1, splits=0, pads=7 | GT_kept=6/6, GT_midair_false_anom=0
 
 [5/6] Auditing scenario_3_iteration_3 ...
-  Stage 1+2: 81,884 kept meas (35.3s) | Fitted 7 physical sensor envelopes (0.54s)
-  Loaded 1698 tracks from scenario_3_iteration_3.candidates.csv (0.97s)
-  Lifecycle (0.85s) + Plot (0.81s): in=1698 -> kept=1170, pruned=528 | TO=797, LDG=818, splits=68, pads=734 | GT_midair_false_anom=0/5
+  Stage 1+2: 81,884 kept meas (39.4s) | Fitted 7 physical sensor envelopes (0.63s)
+  Loaded & 4D-enriched 95 tracks (>= 0.95) from scenario_3_iteration_3.candidates.csv (0.78s)
+  Lifecycle (0.39s) + Plot (0.77s): in=95 -> kept=43, pruned=52 (surface_clutter=9) | TO=4, LDG=10, splits=1, pads=14 | GT_kept=5/5, GT_midair_false_anom=2
 
 [6/6] Auditing scenario_4_iteration_4 ...
-  Stage 1+2: 21,013 kept meas (7.9s) | Fitted 4 physical sensor envelopes (0.15s)
-  Loaded 575 tracks from scenario_4_iteration_4.candidates.csv (0.46s)
-  Lifecycle (0.27s) + Plot (0.67s): in=575 -> kept=227, pruned=348 | TO=149, LDG=137, splits=25, pads=174 | GT_midair_false_anom=0/6
+  Stage 1+2: 21,013 kept meas (7.9s) | Fitted 4 physical sensor envelopes (0.16s)
+  Loaded & 4D-enriched 42 tracks (>= 0.95) from scenario_4_iteration_4.candidates.csv (0.23s)
+  Lifecycle (0.13s) + Plot (0.58s): in=42 -> kept=30, pruned=12 (surface_clutter=2) | TO=6, LDG=5, splits=2, pads=11 | GT_kept=5/6, GT_midair_false_anom=0
 
-=== Topological Lifecycle & Coverage Audit Summary (total=182.3s) ===
-            episode_id  physical_sensors_modeled  confirmed_tracks_in  tracks_kept  tracks_pruned  takeoffs_reported  landings_reported  air_splits_detected  clustered_pads  gt_tracks  gt_midair_false_anomalies  wall_time_s
-scenario_1_iteration_1                         4                  688          520            168                359                360                   66             435          6                          0        21.93
-scenario_2_iteration_2                         4                  814          321            493                132                112                   34             186          5                          0        17.84
-scenario_3_iteration_1                         3                 1182          756            426                452                470                   27             634         10                          0        37.42
-scenario_3_iteration_2                         5                 2202         1153           1049                646                659                   62             880          6                          0        57.17
-scenario_3_iteration_3                         7                 1698         1170            528                797                818                   68             734          5                          0        38.42
-scenario_4_iteration_4                         4                  575          227            348                149                137                   25             174          6                          0         9.51
+=== Topological Lifecycle & Coverage Audit Summary (total=173.4s) ===
+            episode_id  min_uas_conf  physical_sensors_modeled  confirmed_tracks_in  tracks_kept  tracks_pruned  surface_clutter_pruned  takeoffs_reported  landings_reported  air_splits_detected  clustered_pads  gt_tracks  gt_tracks_kept  gt_midair_false_anomalies  wall_time_s
+scenario_1_iteration_1          0.95                         4                   27           17             10                       6                  2                  2                    0               4          6               5                          0        11.80
+scenario_2_iteration_2          0.95                         4                   35           26              9                       0                  2                  1                    1               3          5               5                          0        17.73
+scenario_3_iteration_1          0.95                         3                   18           12              6                       5                  3                  3                    0               6         10               8                          0        37.32
+scenario_3_iteration_2          0.95                         5                   87           42             45                       0                  6                  1                    0               7          6               6                          0        55.55
+scenario_3_iteration_3          0.95                         7                   95           43             52                       9                  4                 10                    1              14          5               5                          2        42.00
+scenario_4_iteration_4          0.95                         4                   42           30             12                       2                  6                  5                    2              11          6               5                          0         8.96
+
+Process finished with exit code 0
+
+Output 2:
+
+C:\Users\rmanu\Python\Meridian\.venv\Scripts\python.exe C:\Users\rmanu\Python\Meridian\cuas_pipeline\explore_track_lifecycle_and_coverage.py
+[Cal] Loaded calibration parameters from C:\Users\rmanu\Python\Meridian\output_both\trained_model_params.json (learned optimal_conf_threshold=0.95)
+[Source] Using pre-exported tracks from output_both (min_uas_conf=0.00)
+
+[1/6] Auditing scenario_1_iteration_1 ...
+  Stage 1+2: 25,954 kept meas (11.2s) | Fitted 4 physical sensor envelopes (0.17s)
+  Loaded & 4D-enriched 368 tracks (>= 0.00) from scenario_1_iteration_1.candidates.csv (0.61s)
+  Lifecycle (0.38s) + Plot (0.90s): in=368 -> kept=187, pruned=181 (surface_clutter=95) | TO=42, LDG=45, splits=4, pads=79 | GT_kept=5/6, GT_midair_false_anom=0
+
+[2/6] Auditing scenario_2_iteration_2 ...
+  Stage 1+2: 33,893 kept meas (16.6s) | Fitted 4 physical sensor envelopes (0.25s)
+  Loaded & 4D-enriched 493 tracks (>= 0.00) from scenario_2_iteration_2.candidates.csv (0.77s)
+  Lifecycle (0.37s) + Plot (0.73s): in=493 -> kept=240, pruned=253 (surface_clutter=0) | TO=25, LDG=19, splits=3, pads=44 | GT_kept=5/5, GT_midair_false_anom=0
+
+[3/6] Auditing scenario_3_iteration_1 ...
+  Stage 1+2: 64,618 kept meas (37.2s) | Fitted 3 physical sensor envelopes (0.46s)
+  Loaded & 4D-enriched 894 tracks (>= 0.00) from scenario_3_iteration_1.candidates.csv (1.81s)
+  Lifecycle (1.25s) + Plot (0.91s): in=894 -> kept=534, pruned=360 (surface_clutter=60) | TO=78, LDG=87, splits=8, pads=151 | GT_kept=8/10, GT_midair_false_anom=0
+
+[4/6] Auditing scenario_3_iteration_2 ...
+  Stage 1+2: 96,332 kept meas (55.4s) | Fitted 5 physical sensor envelopes (0.78s)
+  Loaded & 4D-enriched 1543 tracks (>= 0.00) from scenario_3_iteration_2.candidates.csv (2.42s)
+  Lifecycle (1.89s) + Plot (1.04s): in=1543 -> kept=733, pruned=810 (surface_clutter=24) | TO=102, LDG=111, splits=12, pads=196 | GT_kept=6/6, GT_midair_false_anom=0
+
+[5/6] Auditing scenario_3_iteration_3 ...
+  Stage 1+2: 81,884 kept meas (45.7s) | Fitted 7 physical sensor envelopes (0.62s)
+  Loaded & 4D-enriched 1208 tracks (>= 0.00) from scenario_3_iteration_3.candidates.csv (1.78s)
+  Lifecycle (1.46s) + Plot (2.73s): in=1208 -> kept=434, pruned=774 (surface_clutter=291) | TO=81, LDG=101, splits=3, pads=164 | GT_kept=5/5, GT_midair_false_anom=2
+
+[6/6] Auditing scenario_4_iteration_4 ...
+  Stage 1+2: 21,013 kept meas (12.3s) | Fitted 4 physical sensor envelopes (0.17s)
+  Loaded & 4D-enriched 263 tracks (>= 0.00) from scenario_4_iteration_4.candidates.csv (2.31s)
+  Lifecycle (1.21s) + Plot (2.61s): in=263 -> kept=107, pruned=156 (surface_clutter=33) | TO=26, LDG=17, splits=2, pads=39 | GT_kept=5/6, GT_midair_false_anom=0
+
+=== Topological Lifecycle & Coverage Audit Summary (total=206.0s) ===
+            episode_id  min_uas_conf  physical_sensors_modeled  confirmed_tracks_in  tracks_kept  tracks_pruned  surface_clutter_pruned  takeoffs_reported  landings_reported  air_splits_detected  clustered_pads  gt_tracks  gt_tracks_kept  gt_midair_false_anomalies  wall_time_s
+scenario_1_iteration_1           0.0                         4                  368          187            181                      95                 42                 45                    4              79          6               5                          0        13.22
+scenario_2_iteration_2           0.0                         4                  493          240            253                       0                 25                 19                    3              44          5               5                          0        18.75
+scenario_3_iteration_1           0.0                         3                  894          534            360                      60                 78                 87                    8             151         10               8                          0        41.62
+scenario_3_iteration_2           0.0                         5                 1543          733            810                      24                102                111                   12             196          6               6                          0        61.50
+scenario_3_iteration_3           0.0                         7                 1208          434            774                     291                 81                101                    3             164          5               5                          2        52.26
+scenario_4_iteration_4           0.0                         4                  263          107            156                      33                 26                 17                    2              39          6               5                          0        18.60
+
+Process finished with exit code 0

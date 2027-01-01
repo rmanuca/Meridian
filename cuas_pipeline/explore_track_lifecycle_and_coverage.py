@@ -2384,11 +2384,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         description="Fast audit of detectable space-time coverage proxy, carrier air-splits, take-off/landing sites, and topological pruning."
     )
     parser.add_argument("--input", default="Testing datasets", help="Campaign folder or .zip archive")
-    parser.add_argument("--out-dir", default="lifecycle_audit", help="Output directory for CSV/JSON/PNG reports")
+    parser.add_argument("--out-dir", default="lifecycle_audit_all_poststitch",   # "lifecycle_audit",
+                        help="Output directory for CSV/JSON/PNG reports")
     parser.add_argument("--model-params", default=None, help="Optional path to trained_model_params.json (auto-detected if omitted)")
     parser.add_argument(
         "--candidates-dir",
-        default="auto",
+        default="output_both",  # "auto",
         help="Pipeline output dir with <episode>.candidates.csv ('auto' prefers output_both -> output -> output_pre; pass 'none' or --fresh-stage3 to run Stage 3+3.5 live)",
     )
     parser.add_argument("--fresh-stage3", action="store_true", default=False, help="Force live Stage 3 + Stage 3.5 tracking instead of reading .candidates.csv")
@@ -2396,7 +2397,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument(
         "--min-uas-conf",
         type=float,
-        default=-1.0,
+        default=0.0,   # -1.0,
         help="Minimum uas_confidence filter on tracks (default -1 = auto-use learned optimal_conf_threshold from trained_model_params.json; pass 0.0 for all tracks)",
     )
     parser.add_argument("--skip-calibration", action="store_true", default=False, help="Skip sensor calibration when no trained_model_params.json exists")
