@@ -1,38 +1,22 @@
-C:\Users\rmanu\Python\Meridian\.venv\Scripts\python.exe C:\Users\rmanu\Python\Meridian\cuas_pipeline\explore_track_lifecycle_and_coverage.py
-Traceback (most recent call last):
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\explore_track_lifecycle_and_coverage.py", line 1557, in <module>
-    main()
-    ~~~~^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\explore_track_lifecycle_and_coverage.py", line 1553, in main
-    _run_on_campaign_dataset(args.input, Path(args.out_dir), LifecycleConfig())
-    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\explore_track_lifecycle_and_coverage.py", line 1476, in _run_on_campaign_dataset
-    trk.process_scan(batch)
-    ~~~~~~~~~~~~~~~~^^^^^^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\tracker.py", line 1074, in process_scan
-    self._process_single_type_scan(sub_batch)
-    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\tracker.py", line 1173, in _process_single_type_scan
-    tr.imm.predict(dt)
-    ~~~~~~~~~~~~~~^^^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\imm_ukf.py", line 396, in predict
-    self.x_modes, self.P_modes, self._bar_c = self._mix_and_predict(dt)
-                                              ~~~~~~~~~~~~~~~~~~~~~^^^^
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\imm_ukf.py", line 375, in _mix_and_predict
-    P_cv = ensure_spd(F_cv @ P_mix[0] @ F_cv.T + Q_cv)
-  File "C:\Users\rmanu\Python\Meridian\cuas_pipeline\stage3\imm_ukf.py", line 89, in ensure_spd
-    np.linalg.cholesky(P_sym)
-    ~~~~~~~~~~~~~~~~~~^^^^^^^
-  File "C:\Users\rmanu\Python\Meridian\.venv\Lib\site-packages\numpy\linalg\_linalg.py", line 885, in cholesky
-    with errstate(call=_raise_linalgerror_nonposdef, invalid='call',
-         ~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-                  over='ignore', divide='ignore', under='ignore'):
-                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "C:\Users\rmanu\Python\Meridian\.venv\Lib\site-packages\numpy\_core\_ufunc_config.py", line 481, in __enter__
-    extobj = _make_extobj(
-            call=self._call,
-            all=self._all, divide=self._divide, over=self._over,
-            under=self._under, invalid=self._invalid)
-KeyboardInterrupt
+python -c "
+import sys; sys.path.insert(0, 'cuas_pipeline')
+import numpy as np, pandas as pd
+from collections import Counter
+from stage1.ingest import discover_episodes, ingest_episode
+from stage2.preprocess import PreprocessConfig, sanitize_and_harmonize
 
-Process finished with exit code -1073741510 (0xC000013A: interrupted by Ctrl+C)
+for eid in ('scenario_3_iteration_1', 'scenario_2_iteration_2'):
+    d = [x for x in discover_episodes('Testing datasets') if x.episode_id == eid][0]
+    ep = ingest_episode(d, mode='train')
+    san, _ = sanitize_and_harmonize(ep.measurements, ep.frame, PreprocessConfig(enable_domain_gate=True))
+    eg = [m for m in san if (m.canonical_sensor_id or m.sensor_id).upper() == 'EGOI']
+    cls_cnt = Counter(str(m.raw_classification) for m in eg)
+    u_vals = np.array([m.z[2] for m in eg if m.z.size >= 3])
+    spds = np.array([np.linalg.norm(m.z[3:6]) for m in eg if m.z.size >= 6])
+    r_stds = np.array([np.sqrt(m.R[0,0]) for m in eg if m.R is not None])
+    print(f'=== {eid}: kept EGOI={len(eg)} ===')
+    print('  top raw_classification:', cls_cnt.most_common(6))
+    print('  u_m quantiles (5,25,50,75,95):', np.round(np.quantile(u_vals, [0.05,0.25,0.5,0.75,0.95]), 1))
+    print('  speed quantiles (5,25,50,75,95):', np.round(np.quantile(spds, [0.05,0.25,0.5,0.75,0.95]), 1))
+    print('  std_n quantiles:', np.round(np.quantile(r_stds, [0.05,0.5,0.95]), 2) if r_stds.size else 'None')
+"
