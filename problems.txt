@@ -1,47 +1,30 @@
 from pathlib import Path
 import pandas as pd
 
-for ep, pat in [("Scenario 1/Iteration 1", "*NYTF*"), ("Scenario 3/Iteration 1", "*NYTF*"),
-                ("Scenario 3/Iteration 3", "*NYTF*"), ("Scenario 4/Iteration 4", "*EUIG*"),
-                ("Scenario 4/Iteration 4", "*QTVS*")]:
-    for p in sorted((Path("Testing datasets") / ep / "SensorData").glob(f"{pat}.csv")):
+root = Path("Testing datasets")
+checks = [
+    ("Scenario 1/Iteration 1", "*NYTF*"),
+    ("Scenario 2/Iteration 2", "*NYTF*"),
+    ("Scenario 3/Iteration 1", "*NYTF*"),
+    ("Scenario 3/Iteration 2", "*NYTF*"),
+    ("Scenario 3/Iteration 3", "*NYTF*"),
+    ("Scenario 4/Iteration 4", "*NYTF*"),
+    ("Scenario 4/Iteration 4", "*EUIG*"),
+    ("Scenario 4/Iteration 4", "*QTVS*"),
+]
+
+for ep, pat in checks:
+    for p in sorted((root / ep / "SensorData").glob(f"{pat}.csv")):
         d = pd.read_csv(p, sep=None, engine="python", encoding="utf-8-sig")
-        cs = d.filter(like="coordinateSystem").iloc[0].to_dict()
-        z = pd.to_numeric(d.filter(regex="location_z|altitude").iloc[:, 0], errors="coerce")
-        print(f"{ep} | {p.name}: n={len(d)}, z_p10/med/p90={z.quantile(0.1):.1f}/{z.median():.1f}/{z.quantile(0.9):.1f}, cs={cs}")
-
-
-import sys
-import numpy as np
-import pandas as pd
-
-sys.path.insert(0, "cuas_pipeline")
-from stage1.ingest import discover_episodes, ingest_episode
-from stage2.preprocess import PreprocessConfig, sanitize_and_harmonize
-
-desc = next(d for d in discover_episodes("Testing datasets") if d.episode_id == "scenario_3_iteration_3")
-ep = ingest_episode(desc, mode="train")
-rows = []
-for m in ep.measurements:
-    s_alt = float(m.sensor_lla[2]) if m.sensor_lla.size >= 3 and np.isfinite(m.sensor_lla[2]) else np.nan
-    rows.append({
-        "sensor": f"{(m.team or '').upper()}_{(m.canonical_sensor_id or m.sensor_id or '').upper()}",
-        "datum": str(m.datum or "unset"),
-        "s_datum": str(m.sensor_datum or "unset"),
-        "s_alt": s_alt,
-        "quarantined": bool(m.is_quarantined),
-    })
-df = pd.DataFrame(rows).groupby(["sensor", "datum", "s_datum", "quarantined"], as_index=False).agg(
-    n=("s_alt", "count"), med_s_alt=("s_alt", "median")
-)
-print(f"=== s3i3 ALL sensor altitudes (origin_alt_m={ep.frame.origin_alt_m:.2f} m) ===")
-print(df.sort_values("med_s_alt").round(2).to_string(index=False))
-
-_, rep = sanitize_and_harmonize(ep.measurements, ep.frame, cfg=PreprocessConfig(enable_domain_gate=True))
-print("\nPreprocessReport AGL/MSL counters:", {
-    "agl_adjusted_events": rep.agl_adjusted_events,
-    "agl_sensor_adjusted_events": rep.agl_sensor_adjusted_events,
-    "msl_adjusted_events": rep.msl_adjusted_events,
-    "sensor_msl_adjusted_events": rep.sensor_msl_adjusted_events,
-    "msl_target_skipped": rep.msl_target_skipped_inconsistent_events,
-})
+        sz_cols = [c for c in d.columns if "sensor" in c.lower() and c.lower().endswith(("z", "alt", "altitude"))]
+        tz_cols = [c for c in d.columns if "sensor" not in c.lower() and c.lower() in ("location_z", "altitude", "altitude_m", "z")]
+        cs_cols = [c for c in d.columns if any(k in c.lower() for k in ("coordsys", "coordinatesystem", "datum", "vertical", "heightref", "altref"))]
+        sz = pd.to_numeric(d[sz_cols[0]], errors="coerce") if sz_cols else pd.Series(dtype=float)
+        tz = pd.to_numeric(d[tz_cols[0]], errors="coerce") if tz_cols else pd.Series(dtype=float)
+        cs_u = {c: d[c].dropna().astype(str).unique().tolist()[:3] for c in cs_cols}
+        print(
+            f"{ep} | {p.name}: n={len(d)} | "
+            f"sensor_z={sz.median():.1f} | "
+            f"target_z(p10/med/p90)={tz.quantile(0.1):.1f}/{tz.median():.1f}/{tz.quantile(0.9):.1f} | "
+            f"cs={cs_u}"
+        )
