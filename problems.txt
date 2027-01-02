@@ -1,85 +1,48 @@
-import copy, sys
+import sys
 from pathlib import Path
 import numpy as np
 import pandas as pd
 
 sys.path.insert(0, "cuas_pipeline")
-from stage1.calibrate import apply_calibration_to_measurements, calibrate_sensors_against_gt
 from stage1.ingest import discover_episodes, ingest_episode
 from stage1.models import MeasurementType, TrainedModelArtifact
 from stage2.preprocess import PreprocessConfig, sanitize_and_harmonize
 
-desc = next(d for d in discover_episodes("Testing datasets") if d.episode_id == "scenario_3_iteration_3")
-ep = ingest_episode(desc, mode="train")
-san, _ = sanitize_and_harmonize(ep.measurements, ep.frame, cfg=PreprocessConfig(enable_domain_gate=True))
-
-def gt_alt_at(ts_ns, n_m, e_m):
-    best_d, best_u = 1e18, np.nan
-    for gt in ep.non_empty_gt_tracks:
-        gt_ts = gt.df["timestamp_ns"].to_numpy(dtype=np.int64)
-        if ts_ns < gt_ts[0] - 500_000_000 or ts_ns > gt_ts[-1] + 500_000_000:
-            continue
-        gn = np.interp(ts_ns, gt_ts, gt.df["n_m"].to_numpy(dtype=np.float64))
-        ge = np.interp(ts_ns, gt_ts, gt.df["e_m"].to_numpy(dtype=np.float64))
-        gu = np.interp(ts_ns, gt_ts, gt.df["u_m"].to_numpy(dtype=np.float64))
-        d = np.hypot(n_m - gn, e_m - ge)
-        if d < best_d:
-            best_d, best_u = d, gu
-    return best_d, best_u
-
-def summarize_du(meas_list, label):
+for eid in ("scenario_3_iteration_1", "scenario_3_iteration_2", "scenario_3_iteration_3"):
+    desc = next(d for d in discover_episodes("Testing datasets") if d.episode_id == eid)
+    ep = ingest_episode(desc, mode="train")
+    san, rep = sanitize_and_harmonize(ep.measurements, ep.frame, cfg=PreprocessConfig(enable_domain_gate=True))
     rows = []
-    for m in meas_list:
+    for m in san:
         if m.is_quarantined or m.z.size < 3:
             continue
-        if m.meas_type in (MeasurementType.POS_3D, MeasurementType.POS_3D_VEL_3D, MeasurementType.POS_3D_VEL_2D):
-            nm, em, um = float(m.z[0]), float(m.z[1]), float(m.z[2])
-        elif m.meas_type == MeasurementType.SPHERICAL_3D and np.all(np.isfinite(m.sensor_neu[:3])):
-            r, az, el = float(m.z[0]), float(m.z[1]), float(m.z[2])
-            rh = r * np.cos(el)
-            nm = float(m.sensor_neu[0]) + rh * np.cos(az)
-            em = float(m.sensor_neu[1]) + rh * np.sin(az)
-            um = float(m.sensor_neu[2]) + r * np.sin(el)
-        else:
+        if m.meas_type not in (MeasurementType.POS_3D, MeasurementType.POS_3D_VEL_3D, MeasurementType.POS_3D_VEL_2D):
             continue
-        d_h, gu = gt_alt_at(int(m.timestamp_ns), nm, em)
-        if d_h <= 100.0 and np.isfinite(gu):
-            skey = f"{(m.team or '').upper()}_{(m.canonical_sensor_id or m.sensor_id or '').upper()}"
+        nm, em, um = float(m.z[0]), float(m.z[1]), float(m.z[2])
+        best_d, best_u = 1e18, np.nan
+        for gt in ep.non_empty_gt_tracks:
+            gts = gt.df["timestamp_ns"].to_numpy(dtype=np.int64)
+            if m.timestamp_ns < gts[0] - 500_000_000 or m.timestamp_ns > gts[-1] + 500_000_000:
+                continue
+            gn = np.interp(m.timestamp_ns, gts, gt.df["n_m"].to_numpy(dtype=np.float64))
+            ge = np.interp(m.timestamp_ns, gts, gt.df["e_m"].to_numpy(dtype=np.float64))
+            gu = np.interp(m.timestamp_ns, gts, gt.df["u_m"].to_numpy(dtype=np.float64))
+            d = np.hypot(nm - gn, em - ge)
+            if d < best_d:
+                best_d, best_u = d, gu
+        if best_d <= 100.0 and np.isfinite(best_u):
             rows.append({
-                "stage": label,
-                "sensor": skey,
-                "meas_type": m.meas_type.value,
-                "du_m": um - gu,
-                "datum": str((m.metadata or {}).get("altitude_datum", "")),
-                "msl_shifted": any("msl" in fl.lower() for fl in (m.preprocess_flags or ())),
+                "sensor": f"{(m.team or '').upper()}_{(m.canonical_sensor_id or m.sensor_id or '').upper()}",
+                "du_m": um - best_u,
+                "msl": int(any("msl" in fl.lower() for fl in (m.preprocess_flags or ()))),
             })
-    if not rows:
-        return pd.DataFrame()
-    df = pd.DataFrame(rows)
-    out = df.groupby(["stage", "sensor", "meas_type"], as_index=False).agg(
-        n_matched=("du_m", "count"),
-        mean_du_m=("du_m", "mean"),
-        median_du_m=("du_m", "median"),
-        iqr_du_m=("du_m", lambda s: float(np.quantile(s, 0.75) - np.quantile(s, 0.25))),
-        std_du_m=("du_m", "std"),
-        rmse_du_m=("du_m", lambda s: float(np.sqrt(np.mean(s**2)))),
-        msl_shifted_cnt=("msl_shifted", "sum"),
-        datum_sample=("datum", lambda s: ",".join(sorted({v for v in s if v})) or "unset"),
+    df = pd.DataFrame(rows).groupby("sensor", as_index=False).agg(
+        n=("du_m", "count"), med_du=("du_m", "median"), std_du=("du_m", "std"), msl_cnt=("msl", "sum")
     )
-    return out.sort_values("median_du_m", key=np.abs, ascending=False)
+    print(f"\n=== {eid} (geoid={rep.geoid_undulation_used_m:.2f} m, src={rep.geoid_resolution_source}) ===")
+    print(df.sort_values("n", ascending=False).round(2).to_string(index=False))
 
-print("=== 1. Raw Post-Stage-2 Vertical Residuals (u_meas - u_gt) in s3i3 ===")
-print(summarize_du(san, "post_stage2").round(2).to_string(index=False))
-
-_, oracle_cal = calibrate_sensors_against_gt(san, ep.non_empty_gt_tracks)
-print("\n=== 2. Oracle Per-Sensor Calibration in s3i3 (clock/bias) ===")
-for k, p in sorted(oracle_cal.items()):
-    print(f"  {k:28s} | n_post={p.matched_events_post:4d} | dt_s={p.clock_offset_s:+.3f} | bias={np.round(p.bias, 3).tolist()} | apply_bias={p.apply_bias}")
-
-art_path = Path("output_both/trained_model_params.json")
-if art_path.is_file():
-    cal = TrainedModelArtifact.from_json(art_path).cal_params_for_scenario(3)
-    san_cal = copy.deepcopy(san)
-    apply_calibration_to_measurements(san_cal, cal, only_significant=True, fill_missing_R=True)
-    print("\n=== 3. Post-Calibration-Transfer (from s3i1) Vertical Residuals in s3i3 ===")
-    print(summarize_du(san_cal, "post_cal_transfer").round(2).to_string(index=False))
+art = TrainedModelArtifact.from_json(Path("output_both/trained_model_params.json"))
+print("\n=== per_scenario_cal_params[3] (actually bias-applied by run_pipeline.py) ===")
+for k, p in sorted(art.per_scenario_cal_params.get(3, art.per_scenario_cal_params.get("3", {})).items()):
+    print(f"  {k:28s} | dt_s={p.clock_offset_s:+.3f} | bias={np.round(p.bias, 2).tolist()} | apply_bias={p.apply_bias}")
