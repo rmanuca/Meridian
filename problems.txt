@@ -2,70 +2,101 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-TRACK_FILE = Path("output_both/scenario_1_iteration_1.csv")  # or .xlsx
-TRACK_IDS = []  # paste track_ids matched to ONE GT drone (empty = all tracks)
+ROOT = Path("Testing datasets")
 
-df = pd.read_csv(TRACK_FILE) if TRACK_FILE.suffix.lower() == ".csv" else pd.read_excel(TRACK_FILE)
-df = df.sort_values(["track_id", "unix_timestamp"]).reset_index(drop=True)
-if TRACK_IDS:
-    df = df[df["track_id"].isin(TRACK_IDS)]
+def read_any(p: Path) -> pd.DataFrame:
+    for sep in [",", ";", "\t"]:
+        try:
+            df = pd.read_csv(p, sep=sep, encoding="utf-8-sig", low_memory=False)
+            if df.shape[1] > 3:
+                return df
+        except Exception:
+            pass
+    raise ValueError(f"Could not parse {p}")
 
-R_EARTH = 6_371_000.0
+def col(df, cands):
+    low = {c.lower(): c for c in df.columns}
+    for k in cands:
+        if k.lower() in low:
+            return low[k.lower()]
+    return None
 
-def delta_neu(lat1, lon1, alt1, lat2, lon2, alt2):
-    lat0 = np.radians(0.5 * (lat1 + lat2))
-    dn = np.radians(lat2 - lat1) * R_EARTH
-    de = np.radians(lon2 - lon1) * R_EARTH * np.cos(lat0)
-    du = alt2 - alt1
-    return dn, de, du
+def to_sec(df):
+    tc = col(df, ["unix_timestamp", "timestamp", "detectionTimestamp", "time"])
+    s = df[tc]
+    if pd.api.types.is_numeric_dtype(s):
+        v = s.astype(float).to_numpy()
+        return v / 1e9 if np.nanmedian(v) > 1e17 else (v / 1e6 if np.nanmedian(v) > 1e14 else (v / 1e3 if np.nanmedian(v) > 1e11 else v))
+    return pd.to_datetime(s, utc=True, errors="coerce").astype("int64").to_numpy() / 1e9
 
-def heading_deg(p1, p2):
-    dn, de, _ = delta_neu(p1.latitude, p1.longitude, p1.altitude_m,
-                          p2.latitude, p2.longitude, p2.altitude_m)
-    return None if np.hypot(dn, de) < 2.0 else float(np.degrees(np.arctan2(de, dn)))
+# 1. Load S3/I3 GroundTruthData (median altitude trajectory envelope vs per-sensor raw altitude)
+ep_dir = ROOT / "Scenario 3" / "Iteration 3"
+gt_frames = []
+for p in sorted((ep_dir / "GroundTruthData").glob("*.csv")):
+    g = read_any(p)
+    ac = col(g, ["altitude_m", "altitude", "alt", "location_z", "z"])
+    lc = col(g, ["latitude", "lat", "location_y"])
+    oc = col(g, ["longitude", "lon", "lng", "location_x"])
+    t = to_sec(g)
+    if ac and lc and oc:
+        gt_frames.append(pd.DataFrame({"t": t, "lat": pd.to_numeric(g[lc], errors="coerce"),
+                                       "lon": pd.to_numeric(g[oc], errors="coerce"),
+                                       "alt": pd.to_numeric(g[ac], errors="coerce"), "uav": p.stem}))
+gt = pd.concat(gt_frames, ignore_index=True).dropna(subset=["t", "lat", "lon", "alt"])
+print(f"S3/I3 GT: {len(gt_frames)} files, alt range=[{gt.alt.min():.1f}, {gt.alt.max():.1f}] m, med={gt.alt.median():.1f} m")
 
-tracks = []
-for tid, g in df.groupby("track_id", sort=False):
-    t = g["unix_timestamp"].to_numpy(dtype=float) / 1000.0
-    h_start = heading_deg(g.iloc[0], g.iloc[min(4, len(g) - 1)])
-    h_end = heading_deg(g.iloc[max(0, len(g) - 5)], g.iloc[-1])
-    tracks.append((t[0], t[-1], tid, g, t, h_start, h_end))
-tracks.sort(key=lambda x: x[0])
+# 2. Check every S3/I3 sensor CSV: coordinateSystem, sensor altitude, target altitude residual vs nearest GT (<= 1.0 s, <= 120 m horiz)
+R_E = 6_371_000.0
+lat0, lon0 = gt["lat"].median(), gt["lon"].median()
+def ll_to_ne(lat, lon):
+    return (np.radians(lat - lat0) * R_E,
+            np.radians(lon - lon0) * R_E * np.cos(np.radians(lat0)))
+gn, ge = ll_to_ne(gt["lat"].to_numpy(), gt["lon"].to_numpy())
+gt_t = gt["t"].to_numpy()
+gt_alt = gt["alt"].to_numpy()
 
-for i, (t0, t1, tid, g, _, _, _) in enumerate(tracks):
-    ident = g["identity"].mode().iat[0] if g["identity"].notna().any() else "NA"
-    print(f"[{i:02d}] {tid[:8]}  t=[{t0:.1f}, {t1:.1f}]  dur={t1 - t0:.1f}s  "
-          f"hits={len(g)}  max_conf={g['classification_confidence'].max():.3f}  id={ident}")
-
-print("\n--- Overlapping & Sequential Pairs ---")
-for i in range(len(tracks)):
-    a0, a1, aid, ga, ta, _, a_hend = tracks[i]
-    for j in range(i + 1, len(tracks)):
-        b0, b1, bid, gb, tb, b_hstart, _ = tracks[j]
-        dt_s = b0 - a1
-        if dt_s > 60.0:
-            break
-        if dt_s <= 0.0:
-            ov0, ov1 = max(a0, b0), min(a1, b1)
-            ts = ta[(ta >= ov0) & (ta <= ov1)]
-            if len(ts) == 0:
-                ts = np.array([0.5 * (ov0 + ov1)])
-            lat_a, lon_a, alt_a = (np.interp(ts, ta, ga[c]) for c in ["latitude", "longitude", "altitude_m"])
-            lat_b, lon_b, alt_b = (np.interp(ts, tb, gb[c]) for c in ["latitude", "longitude", "altitude_m"])
-            dn, de, du = delta_neu(lat_a, lon_a, alt_a, lat_b, lon_b, alt_b)
-            d = np.sqrt(dn**2 + de**2 + du**2)
-            if np.median(d) <= 250.0:
-                print(f"OVERLAP  {aid[:8]} vs {bid[:8]}  ov={ov1 - ov0:.1f}s  "
-                      f"med_3d={np.median(d):.1f}m  min_3d={np.min(d):.1f}m")
-        else:
-            pa, pb = ga.iloc[-1], gb.iloc[0]
-            dn, de, du = delta_neu(pa.latitude, pa.longitude, pa.altitude_m,
-                                   pb.latitude, pb.longitude, pb.altitude_m)
-            dist = float(np.sqrt(dn**2 + de**2 + du**2))
-            v_imp = dist / max(dt_s, 1e-3)
-            if v_imp <= 80.0:
-                turn = (abs((b_hstart - a_hend + 180.0) % 360.0 - 180.0)
-                        if (a_hend is not None and b_hstart is not None) else float("nan"))
-                kind = "GAP<=15s" if dt_s <= 15.0 else "GAP>15s "
-                print(f"{kind} {aid[:8]} -> {bid[:8]}  dt={dt_s:.1f}s  dist={dist:.1f}m  "
-                      f"v_imp={v_imp:.1f}m/s  turn={turn:.1f}deg")
+print("\n=== S3/I3 Per-Sensor Altitude Bias vs Nearest GT (<=1s, <=120m horiz) ===")
+print(f"{'Sensor CSV':28s} {'Rows':>7s} {'CoordSys':22s} {'SensZ':>7s} {'Matched':>7s} {'Med(S-GT)':>9s} {'P25':>7s} {'P75':>7s} {'>5km':>7s}")
+for p in sorted((ep_dir / "SensorData").glob("*.csv")):
+    d = read_any(p)
+    cs_c = col(d, ["location_coordinateSystem", "coordinateSystem"])
+    scs_c = col(d, ["sensor_location_coordinateSystem"])
+    lc = col(d, ["location_y", "latitude", "lat"])
+    oc = col(d, ["location_x", "longitude", "lon", "lng"])
+    ac = col(d, ["location_z", "altitude_m", "altitude", "alt"])
+    sz_c = col(d, ["sensor_location_z", "sensor_altitude"])
+    cs = str(d[cs_c].dropna().mode().iat[0]) if (cs_c and d[cs_c].notna().any()) else "NA"
+    if not (lc and oc and ac):
+        print(f"{p.stem[:28]:28s} {len(d):7d} {cs[-22:]:22s} (missing x/y/z cols: {list(d.columns)[:8]})")
+        continue
+    lat = pd.to_numeric(d[lc], errors="coerce").to_numpy()
+    lon = pd.to_numeric(d[oc], errors="coerce").to_numpy()
+    alt = pd.to_numeric(d[ac], errors="coerce").to_numpy()
+    if "RAD_M" in cs.upper():
+        lat, lon = np.degrees(lat), np.degrees(lon)
+    # quick mirror-swap check
+    if np.nanmedian(np.abs(lat - lat0)) > 1.0 and np.nanmedian(np.abs(lon - lat0)) < 1.0:
+        lat, lon = lon, lat
+    sn, se = ll_to_ne(lat, lon)
+    r_h = np.hypot(sn, se)
+    n_gt5k = int(np.sum(np.isfinite(r_h) & (r_h > 5000.0)))
+    t = to_sec(d)
+    sens_z = float(pd.to_numeric(d[sz_c], errors="coerce").median()) if sz_c else float("nan")
+    diffs = []
+    # sample up to 1500 rows for speed
+    idxs = np.where(np.isfinite(t) & np.isfinite(alt) & (r_h <= 5000.0))[0]
+    if len(idxs) > 1500:
+        idxs = idxs[np.linspace(0, len(idxs) - 1, 1500, dtype=int)]
+    for i in idxs:
+        m = np.abs(gt_t - t[i]) <= 1.0
+        if not m.any():
+            continue
+        hd = np.hypot(gn[m] - sn[i], ge[m] - se[i])
+        k = int(np.argmin(hd))
+        if hd[k] <= 120.0:
+            diffs.append(alt[i] - gt_alt[m][k])
+    if len(diffs) >= 5:
+        q25, q50, q75 = np.percentile(diffs, [25, 50, 75])
+        print(f"{p.stem[:28]:28s} {len(d):7d} {cs[-22:]:22s} {sens_z:7.1f} {len(diffs):7d} {q50:+9.2f} {q25:+7.1f} {q75:+7.1f} {n_gt5k:7d}")
+    else:
+        print(f"{p.stem[:28]:28s} {len(d):7d} {cs[-22:]:22s} {sens_z:7.1f} {len(diffs):7d} {'NA':>9s} {'NA':>7s} {'NA':>7s} {n_gt5k:7d}")
