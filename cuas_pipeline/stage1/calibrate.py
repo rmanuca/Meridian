@@ -1293,15 +1293,28 @@ def calibrate_sensors_against_gt(
         rmse_norm_post = (
             float(np.sqrt(np.mean((post_res_pos / scales[None, :]) ** 2))) if post_m_idx.size > 0 else float("inf")
         )
+        is_linear_pos_type = mtype in (
+            MeasurementType.POS_3D,
+            MeasurementType.POS_3D_VEL_3D,
+            MeasurementType.POS_3D_VEL_2D,
+            MeasurementType.POS_2D,
+        )
         is_clock_boundary_clamped = bool(
             converged
             and optimize_bias_and_skew
             and max_clock_skew_s > 0.0
             and abs(opt_dt) >= 0.90 * max_clock_skew_s
         )
+        # Reject the entire coupled (dt, bias) fit if any linear Cartesian axis exceeds 100 m,
+        # preventing zeroing one axis while keeping a coupled clock skew / orthogonal bias active.
+        has_runaway_linear_bias = bool(
+            converged
+            and is_linear_pos_type
+            and any(j not in ang_indices and abs(opt_bias[j]) > 100.0 for j in range(b_dim))
+        )
         significant_rmse_drop = np.isfinite(rmse_norm_pre) and (rmse_norm_post < rmse_norm_pre * 0.85)
         min_keep = 5 if post_m_idx.size < min_samples_for_opt else min_samples_for_opt
-        if is_clock_boundary_clamped or post_m_idx.size < min_keep or (
+        if is_clock_boundary_clamped or has_runaway_linear_bias or post_m_idx.size < min_keep or (
             not significant_rmse_drop and post_m_idx.size < int(0.65 * pre_m_idx.size)
         ) or (np.isfinite(rmse_norm_pre) and rmse_norm_post > rmse_norm_pre * 1.05):
             opt_dt = 0.0
@@ -1319,18 +1332,9 @@ def calibrate_sensors_against_gt(
             and (max_clock_skew_s <= 0.0 or abs(opt_dt) < 0.90 * max_clock_skew_s)
         )
         apply_bias: List[bool] = []
-        is_linear_pos_type = mtype in (
-            MeasurementType.POS_3D,
-            MeasurementType.POS_3D_VEL_3D,
-            MeasurementType.POS_3D_VEL_2D,
-            MeasurementType.POS_2D,
-        )
         for j in range(b_dim):
             deadband = np.deg2rad(0.25) if j in ang_indices else 1.5
             sig = bool(converged and np.isfinite(se_bias[j]) and abs(opt_bias[j]) > max(2.5 * se_bias[j], deadband))
-            # Reject runaway linear Cartesian biases (e.g. lag-absorbed >100 m shifts) while keeping angular mounting biases uncapped.
-            if sig and is_linear_pos_type and j not in ang_indices and abs(opt_bias[j]) > 100.0:
-                sig = False
             apply_bias.append(sig)
 
         eff_dt = opt_dt if apply_clock else 0.0

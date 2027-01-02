@@ -161,9 +161,17 @@ class PreprocessConfig:
     drop_metadata_only: bool = False
     drop_quarantined: bool = False
 
-    # Geoid / MSL -> WGS 84 ellipsoidal altitude harmonization
+    # Geoid / MSL -> WGS 84 ellipsoidal altitude harmonization & vertical-datum consistency
     apply_msl_to_wgs84: bool = True
     geoid_undulation_m: Optional[float] = None
+    enable_agl_site_harmonization: bool = True
+    agl_max_sensor_alt_m: float = 15.0
+    agl_min_ground_step_m: float = 35.0
+    agl_min_target_below_ground_m: float = 20.0
+    enable_cross_sensor_msl_guard: bool = True
+    msl_guard_horiz_tol_m: float = 120.0
+    msl_guard_time_tol_s: float = 1.5
+    msl_guard_min_matches: int = 10
 
     # v3.2 Per-file mirror-swap consensus & sensor-quirks normalization
     enable_per_file_mirror_swap: bool = True
@@ -228,6 +236,9 @@ class PreprocessReport:
     dropped_counts: Dict[str, int] = field(default_factory=dict)
     msl_adjusted_events: int = 0
     sensor_msl_adjusted_events: int = 0
+    agl_adjusted_events: int = 0
+    agl_sensor_adjusted_events: int = 0
+    msl_target_skipped_inconsistent_events: int = 0
     geoid_undulation_used_m: float = 0.0
     geoid_resolution_source: str = "disabled"
     static_clutter_cells: int = 0
@@ -597,6 +608,8 @@ def _rescue_radians_lla_in_place(
                 al_t = float(m.metadata.get("raw_alt_m", frame.origin_alt_m))
                 if _has_flag_prefix(m.preprocess_flags, "msl_to_wgs84"):
                     al_t += float(m.metadata.get("msl_undulation_applied_m", 0.0))
+                if _has_flag_prefix(m.preprocess_flags, "agl_to_wgs84"):
+                    al_t += float(m.metadata.get("agl_to_wgs84_applied_m", 0.0))
             else:
                 u_tmp = (
                     float(m.z[2])
@@ -723,6 +736,8 @@ def rescue_mirror_swap_by_file(
                 al_t = float(m.metadata.get("raw_alt_m", frame.origin_alt_m))
                 if _has_flag_prefix(m.preprocess_flags, "msl_to_wgs84"):
                     al_t += float(m.metadata.get("msl_undulation_applied_m", 0.0))
+                if _has_flag_prefix(m.preprocess_flags, "agl_to_wgs84"):
+                    al_t += float(m.metadata.get("agl_to_wgs84_applied_m", 0.0))
             else:
                 u_tmp = float(m.z[2]) if (m.meas_type != MeasurementType.POS_2D and m.z.size >= 3 and np.isfinite(m.z[2])) else 0.0
                 lla_ing = np.asarray(
@@ -1333,13 +1348,16 @@ def _apply_msl_harmonization_in_place(
     meas: CanonicalMeasurement,
     frame: LocalNEUFrame,
     undulation_m: float,
+    *,
+    apply_sensor: bool = True,
+    apply_target: bool = True,
 ) -> Tuple[bool, bool]:
     target_adj = False
     sensor_adj = False
     if abs(undulation_m) <= 1e-3:
         return target_adj, sensor_adj
 
-    if _is_msl_datum(meas.sensor_datum) and not _has_flag_prefix(meas.preprocess_flags, "sensor_msl_to_wgs84"):
+    if apply_sensor and _is_msl_datum(meas.sensor_datum) and not _has_flag_prefix(meas.preprocess_flags, "sensor_msl_to_wgs84"):
         if meas.sensor_lla.size == 3 and np.all(np.isfinite(meas.sensor_lla)) and not _is_null_island_lla(meas.sensor_lla):
             if meas.metadata is None:
                 meas.metadata = {}
@@ -1366,7 +1384,8 @@ def _apply_msl_harmonization_in_place(
             meas.preprocess_flags.append(f"sensor_msl_to_wgs84({undulation_m:+.2f}m)")
 
     if (
-        _is_msl_datum(meas.datum)
+        apply_target
+        and _is_msl_datum(meas.datum)
         and not _has_flag_prefix(meas.preprocess_flags, "msl_to_wgs84")
         and "alt0_cyber_rf_downcast_pos2d" not in meas.preprocess_flags
     ):
@@ -1387,6 +1406,288 @@ def _apply_msl_harmonization_in_place(
             target_adj = True
 
     return target_adj, sensor_adj
+
+
+def _channel_key_for_datum(m: CanonicalMeasurement) -> Tuple[Optional[int], Optional[int], str, str]:
+    team_u = (m.team or "").strip().upper()
+    canon_u = (m.canonical_sensor_id or m.sensor_id or "").strip().upper()
+    return (m.scenario_id, m.iteration_id, team_u, canon_u)
+
+
+def _compute_episode_site_alt_refs(
+    events: Sequence[CanonicalMeasurement],
+    cfg: PreprocessConfig,
+) -> Dict[EpisodeKey, Tuple[float, int]]:
+    """
+    Estimate episode-local WGS 84 ground elevation from distinct stationary sensor sites
+    (post sensor-MSL shift) whose altitude sits safely above typical AGL tripod heights.
+    Returns {episode_key: (ground_ref_alt_m, n_ref_sites)}.
+    """
+    site_alts_by_ep: Dict[EpisodeKey, Dict[Tuple[str, str], List[float]]] = defaultdict(lambda: defaultdict(list))
+    for m in events:
+        if m.is_quarantined:
+            continue
+        if m.sensor_lla.size < 3 or not np.all(np.isfinite(m.sensor_lla)) or _is_null_island_lla(m.sensor_lla):
+            continue
+        s_alt = float(m.sensor_lla[2])
+        if s_alt <= cfg.agl_max_sensor_alt_m or s_alt > 2_500.0:
+            continue
+        ep_k = (m.scenario_id, m.iteration_id)
+        team_u = (m.team or "").strip().upper()
+        canon_u = (m.canonical_sensor_id or m.sensor_id or "").strip().upper()
+        if canon_u:
+            site_alts_by_ep[ep_k][(team_u, canon_u)].append(s_alt)
+
+    refs: Dict[EpisodeKey, Tuple[float, int]] = {}
+    for ep_k, by_site in site_alts_by_ep.items():
+        meds = np.array([float(np.median(vals)) for vals in by_site.values()], dtype=np.float64)
+        if meds.size < 2:
+            continue
+        q25, q75 = float(np.quantile(meds, 0.25)), float(np.quantile(meds, 0.75))
+        if (q75 - q25) > 25.0:
+            continue
+        refs[ep_k] = (float(np.median(meds)), int(meds.size))
+    return refs
+
+
+def _harmonize_agl_sensor_altitudes_in_place(
+    events: Sequence[CanonicalMeasurement],
+    frame: Optional[LocalNEUFrame],
+    cfg: PreprocessConfig,
+) -> Tuple[int, int]:
+    """
+    Detect and lift non-MSL sensor channels that report local AGL / mast-height elevations
+    (e.g. sensor_alt = 2.0 m and negative-altitude low flights despite declaring WGS84_E,
+    as seen on BRAVO_NYTF and DELTA_NYTF in S3/I3) to the episode's consensus WGS 84
+    sibling-sensor ground plane. Ground-truth free and idempotent.
+    """
+    if frame is None or not events:
+        return 0, 0
+
+    ep_refs = _compute_episode_site_alt_refs(events, cfg)
+    if not ep_refs:
+        return 0, 0
+
+    by_ch: Dict[Tuple[Optional[int], Optional[int], str, str], List[CanonicalMeasurement]] = defaultdict(list)
+    for m in events:
+        if m.is_quarantined:
+            continue
+        if _has_flag_prefix(m.preprocess_flags, "agl_to_wgs84") or _has_flag_prefix(m.preprocess_flags, "sensor_agl_to_wgs84"):
+            continue
+        if _is_msl_datum(m.datum) or _is_msl_datum(m.sensor_datum):
+            continue
+        if "alt0_cyber_rf_downcast_pos2d" in m.preprocess_flags:
+            continue
+        by_ch[_channel_key_for_datum(m)].append(m)
+
+    tgt_adj_total = 0
+    sns_adj_total = 0
+
+    for (s_id, i_id, _, _), grp in by_ch.items():
+        ref = ep_refs.get((s_id, i_id))
+        if ref is None:
+            continue
+        u_ground_ref, n_ref_sites = ref
+        if n_ref_sites < 2:
+            continue
+
+        s_alts = [
+            float(m.sensor_lla[2])
+            for m in grp
+            if m.sensor_lla.size >= 3 and np.all(np.isfinite(m.sensor_lla)) and not _is_null_island_lla(m.sensor_lla)
+        ]
+        if not s_alts:
+            continue
+        med_s_alt = float(np.median(s_alts))
+        if not (-5.0 <= med_s_alt <= cfg.agl_max_sensor_alt_m):
+            continue
+        delta_u = u_ground_ref - med_s_alt
+        if delta_u < cfg.agl_min_ground_step_m:
+            continue
+
+        tgt_alts: List[float] = []
+        for m in grp:
+            if m.meas_type in (
+                MeasurementType.POS_3D,
+                MeasurementType.POS_3D_VEL_3D,
+                MeasurementType.POS_3D_VEL_2D,
+            ) and m.z.size >= 3 and np.isfinite(m.z[2]):
+                alt_val = float(frame.origin_alt_m) + float(m.z[2])
+                if -200.0 <= alt_val <= 1_500.0:
+                    tgt_alts.append(alt_val)
+        if len(tgt_alts) < 10:
+            continue
+
+        med_tgt_alt = float(np.median(tgt_alts))
+        q10_tgt_alt = float(np.quantile(tgt_alts, 0.10))
+        if not (
+            med_tgt_alt < (u_ground_ref - cfg.agl_min_target_below_ground_m)
+            or q10_tgt_alt < (u_ground_ref - 45.0)
+        ):
+            continue
+
+        for m in grp:
+            if m.metadata is None:
+                m.metadata = {}
+            if m.sensor_lla.size == 3 and np.all(np.isfinite(m.sensor_lla)) and not _is_null_island_lla(m.sensor_lla):
+                m.metadata.setdefault("pre_agl_sensor_alt_m", float(m.sensor_lla[2]))
+                m.sensor_lla[2] += delta_u
+                m.sensor_neu = np.asarray(
+                    frame.lla_to_neu(float(m.sensor_lla[0]), float(m.sensor_lla[1]), float(m.sensor_lla[2])),
+                    dtype=np.float64,
+                ).ravel()
+                m.metadata["sensor_agl_to_wgs84_applied_m"] = float(delta_u)
+                m.preprocess_flags.append(f"sensor_agl_to_wgs84({delta_u:+.2f}m)")
+                sns_adj_total += 1
+            elif m.sensor_neu.size == 3 and np.all(np.isfinite(m.sensor_neu)):
+                m.sensor_neu[2] += delta_u
+                m.metadata["sensor_agl_to_wgs84_applied_m"] = float(delta_u)
+                m.preprocess_flags.append(f"sensor_agl_to_wgs84({delta_u:+.2f}m)")
+                sns_adj_total += 1
+
+            if (
+                m.meas_type in (
+                    MeasurementType.POS_3D,
+                    MeasurementType.POS_3D_VEL_3D,
+                    MeasurementType.POS_3D_VEL_2D,
+                )
+                and m.z.size >= 3
+                and np.isfinite(m.z[2])
+            ):
+                m.metadata.setdefault("pre_agl_alt_m", float(frame.origin_alt_m) + float(m.z[2]))
+                m.z[2] += delta_u
+                m.metadata["agl_to_wgs84_applied_m"] = float(delta_u)
+                m.metadata.pop("alt_m", None)
+                m.preprocess_flags.append(f"agl_to_wgs84({delta_u:+.2f}m)")
+                tgt_adj_total += 1
+            elif m.meas_type == MeasurementType.SPHERICAL_3D:
+                m.metadata.pop("alt_m", None)
+
+    return tgt_adj_total, sns_adj_total
+
+
+def _detect_already_wgs84_msl_tagged_channels(
+    events: Sequence[CanonicalMeasurement],
+    frame: Optional[LocalNEUFrame],
+    undulation_m: float,
+    cfg: PreprocessConfig,
+) -> Set[Tuple[Optional[int], Optional[int], str, str]]:
+    """
+    Identify target channels tagged MSL/WGS84_G whose altitudes are ALREADY in WGS 84
+    ellipsoidal height (e.g. BRAVO_EUIG, DELTA_EUIG, CHARLIE_VKYY, ECHO_QTVS in S3/I2-I3),
+    comparing unshifted detections against contemporaneous non-MSL WGS84_E 3D references
+    using the Bayes-optimal midpoint -0.50 * N (with a >= 15-event ground-floor fallback).
+    """
+    skip_keys: Set[Tuple[Optional[int], Optional[int], str, str]] = set()
+    if frame is None or not events or abs(undulation_m) < 15.0:
+        return skip_keys
+
+    ep_refs = _compute_episode_site_alt_refs(events, cfg)
+
+    ref_by_ep: Dict[EpisodeKey, List[Tuple[float, float, float, float]]] = defaultdict(list)
+    msl_by_ch: Dict[Tuple[Optional[int], Optional[int], str, str], List[CanonicalMeasurement]] = defaultdict(list)
+    t0_by_ep: Dict[EpisodeKey, int] = {}
+
+    for m in events:
+        if m.is_quarantined or m.meas_type not in (
+            MeasurementType.POS_3D,
+            MeasurementType.POS_3D_VEL_3D,
+            MeasurementType.POS_3D_VEL_2D,
+        ):
+            continue
+        if m.z.size < 3 or not np.all(np.isfinite(m.z[:3])):
+            continue
+        if "alt0_cyber_rf_downcast_pos2d" in m.preprocess_flags:
+            continue
+        ep_k = (m.scenario_id, m.iteration_id)
+        if ep_k not in t0_by_ep or m.timestamp_ns < t0_by_ep[ep_k]:
+            t0_by_ep[ep_k] = m.timestamp_ns
+
+    for m in events:
+        if m.is_quarantined or m.meas_type not in (
+            MeasurementType.POS_3D,
+            MeasurementType.POS_3D_VEL_3D,
+            MeasurementType.POS_3D_VEL_2D,
+        ):
+            continue
+        if m.z.size < 3 or not np.all(np.isfinite(m.z[:3])):
+            continue
+        if "alt0_cyber_rf_downcast_pos2d" in m.preprocess_flags:
+            continue
+        ep_k = (m.scenario_id, m.iteration_id)
+        t_s = (m.timestamp_ns - t0_by_ep[ep_k]) * 1e-9
+        alt_abs = float(frame.origin_alt_m) + float(m.z[2])
+        if not (-50.0 <= alt_abs <= 1_200.0):
+            continue
+        if _is_msl_datum(m.datum) and not _has_flag_prefix(m.preprocess_flags, "msl_to_wgs84"):
+            msl_by_ch[_channel_key_for_datum(m)].append(m)
+        elif not _is_msl_datum(m.datum):
+            if float(np.hypot(m.z[0], m.z[1])) <= cfg.domain_max_range_m:
+                ref_by_ep[ep_k].append((float(m.z[0]), float(m.z[1]), t_s, float(m.z[2])))
+
+    if not msl_by_ch:
+        return skip_keys
+
+    # Build 2D+time cKDTree per episode (scaled so msl_guard_time_tol_s ~ msl_guard_horiz_tol_m)
+    time_scale = cfg.msl_guard_horiz_tol_m / max(cfg.msl_guard_time_tol_s, 0.1)
+    trees_by_ep: Dict[EpisodeKey, Tuple[cKDTree, np.ndarray]] = {}
+    for ep_k, pts in ref_by_ep.items():
+        if len(pts) < 15:
+            continue
+        arr = np.asarray(pts, dtype=np.float64)
+        q_mat = np.column_stack([arr[:, 0], arr[:, 1], time_scale * arr[:, 2]])
+        trees_by_ep[ep_k] = (cKDTree(q_mat), arr)
+
+    search_rad = math.sqrt(2.0) * cfg.msl_guard_horiz_tol_m + 1.0
+    for ch_key, grp in msl_by_ch.items():
+        if len(grp) < 15:
+            continue
+        ep_k = (ch_key[0], ch_key[1])
+        tree_entry = trees_by_ep.get(ep_k)
+        diffs: List[float] = []
+        if tree_entry is not None:
+            tree, ref_arr = tree_entry
+            t0_ep = t0_by_ep[ep_k]
+            step = max(1, len(grp) // 400)
+            q_list = grp[::step]
+            q_pts = np.array(
+                [[float(m.z[0]), float(m.z[1]), time_scale * ((m.timestamp_ns - t0_ep) * 1e-9)] for m in q_list],
+                dtype=np.float64,
+            )
+            nbr_lists = tree.query_ball_point(q_pts, r=search_rad)
+            for m_q, nbrs in zip(q_list, nbr_lists):
+                if not nbrs:
+                    continue
+                t_q = (m_q.timestamp_ns - t0_ep) * 1e-9
+                sub = ref_arr[nbrs]
+                dh = np.hypot(sub[:, 0] - float(m_q.z[0]), sub[:, 1] - float(m_q.z[1]))
+                dt = np.abs(sub[:, 2] - t_q)
+                ok = (dh <= cfg.msl_guard_horiz_tol_m) & (dt <= cfg.msl_guard_time_tol_s)
+                if np.any(ok):
+                    diffs.append(float(m_q.z[2]) - float(np.median(sub[ok, 3])))
+
+        if len(diffs) >= cfg.msl_guard_min_matches:
+            med_diff = float(np.median(diffs))
+            already_wgs84 = (
+                med_diff > -0.50 * undulation_m
+                if undulation_m > 0.0
+                else med_diff < -0.50 * undulation_m
+            )
+            if already_wgs84:
+                skip_keys.add(ch_key)
+                continue
+
+        # Fallback for sparse coincident-match channels (e.g. ECHO_QTVS high-alt pass):
+        # if the channel's lower altitude floor hugs the episode WGS 84 ground plane directly.
+        ref_site = ep_refs.get(ep_k)
+        if ref_site is not None and ref_site[1] >= 2 and undulation_m > 0.0:
+            u_ground_ref = ref_site[0]
+            raw_alts = np.array([float(frame.origin_alt_m) + float(m.z[2]) for m in grp], dtype=np.float64)
+            q02 = float(np.quantile(raw_alts, 0.02))
+            if (u_ground_ref - 0.35 * undulation_m) <= q02 <= (u_ground_ref + 0.25 * undulation_m):
+                skip_keys.add(ch_key)
+
+    return skip_keys
 
 
 def _compute_episode_ground_ref_u_m(
@@ -2332,11 +2633,44 @@ def sanitize_and_harmonize(
             if _maybe_downcast_alt0_cyber_rf_in_place(m, frame, alt0_abs_tol_m=cfg.alt0_abs_tol_m):
                 report.alt0_downcast_pos2d_events += 1
 
+    s_adj_flags = [False] * len(cloned_events)
+    t_adj_flags = [False] * len(cloned_events)
+
+    # Step 1: Harmonize MSL-tagged sensor poses first so EUIG-style sites join the WGS 84 ground consensus.
     if cfg.apply_msl_to_wgs84 and abs(undulation_m) > 1e-3:
-        cloned_with_adj = [
-            (m, *_apply_msl_harmonization_in_place(m, frame, undulation_m))
-            for m in cloned_events
-        ]
+        for i_ev, m in enumerate(cloned_events):
+            _, s_adj = _apply_msl_harmonization_in_place(
+                m, frame, undulation_m, apply_sensor=True, apply_target=False
+            )
+            s_adj_flags[i_ev] = s_adj
+
+    # Step 2: Repair non-MSL AGL/mast-height sensor channels (e.g. NYTF @ 2.0 m in S3/I3) onto WGS 84 ground.
+    if cfg.enable_agl_site_harmonization:
+        agl_t_cnt, agl_s_cnt = _harmonize_agl_sensor_altitudes_in_place(cloned_events, frame, cfg)
+        report.agl_adjusted_events = agl_t_cnt
+        report.agl_sensor_adjusted_events = agl_s_cnt
+
+    # Step 3: Verify MSL-tagged target streams against contemporaneous WGS 84 references before shifting z[2].
+    if cfg.apply_msl_to_wgs84 and abs(undulation_m) > 1e-3:
+        skip_target_msl = (
+            _detect_already_wgs84_msl_tagged_channels(cloned_events, frame, undulation_m, cfg)
+            if cfg.enable_cross_sensor_msl_guard
+            else set()
+        )
+        for i_ev, m in enumerate(cloned_events):
+            if _channel_key_for_datum(m) in skip_target_msl:
+                if _is_msl_datum(m.datum) and not _has_flag_prefix(m.preprocess_flags, "msl_to_wgs84"):
+                    m.datum = "WGS84_E"
+                    if "msl_target_skipped_already_wgs84" not in m.preprocess_flags:
+                        m.preprocess_flags.append("msl_target_skipped_already_wgs84")
+                    report.msl_target_skipped_inconsistent_events += 1
+                continue
+            t_adj, _ = _apply_msl_harmonization_in_place(
+                m, frame, undulation_m, apply_sensor=False, apply_target=True
+            )
+            t_adj_flags[i_ev] = t_adj
+
+    cloned_with_adj = [(m, t_adj_flags[i], s_adj_flags[i]) for i, m in enumerate(cloned_events)]
 
     ground_refs = _compute_episode_ground_ref_u_m(cloned_events, frame)
 
