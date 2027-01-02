@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, fields, replace
+import inspect
 import math
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, cast
 import warnings
@@ -1292,9 +1293,15 @@ def calibrate_sensors_against_gt(
         rmse_norm_post = (
             float(np.sqrt(np.mean((post_res_pos / scales[None, :]) ** 2))) if post_m_idx.size > 0 else float("inf")
         )
+        is_clock_boundary_clamped = bool(
+            converged
+            and optimize_bias_and_skew
+            and max_clock_skew_s > 0.0
+            and abs(opt_dt) >= 0.90 * max_clock_skew_s
+        )
         significant_rmse_drop = np.isfinite(rmse_norm_pre) and (rmse_norm_post < rmse_norm_pre * 0.85)
         min_keep = 5 if post_m_idx.size < min_samples_for_opt else min_samples_for_opt
-        if post_m_idx.size < min_keep or (
+        if is_clock_boundary_clamped or post_m_idx.size < min_keep or (
             not significant_rmse_drop and post_m_idx.size < int(0.65 * pre_m_idx.size)
         ) or (np.isfinite(rmse_norm_pre) and rmse_norm_post > rmse_norm_pre * 1.05):
             opt_dt = 0.0
@@ -1305,11 +1312,25 @@ def calibrate_sensors_against_gt(
             post_m_idx, post_gt_idx, post_res_pos, in_win_post = pre_m_idx, pre_gt_idx, pre_res, in_win_pre
             rmse_norm_post = rmse_norm_pre
 
-        apply_clock = bool(converged and np.isfinite(se_dt) and abs(opt_dt) > max(2.5 * se_dt, 0.03))
+        apply_clock = bool(
+            converged
+            and np.isfinite(se_dt)
+            and abs(opt_dt) > max(2.5 * se_dt, 0.03)
+            and (max_clock_skew_s <= 0.0 or abs(opt_dt) < 0.90 * max_clock_skew_s)
+        )
         apply_bias: List[bool] = []
+        is_linear_pos_type = mtype in (
+            MeasurementType.POS_3D,
+            MeasurementType.POS_3D_VEL_3D,
+            MeasurementType.POS_3D_VEL_2D,
+            MeasurementType.POS_2D,
+        )
         for j in range(b_dim):
             deadband = np.deg2rad(0.25) if j in ang_indices else 1.5
             sig = bool(converged and np.isfinite(se_bias[j]) and abs(opt_bias[j]) > max(2.5 * se_bias[j], deadband))
+            # Reject runaway linear Cartesian biases (e.g. lag-absorbed >100 m shifts) while keeping angular mounting biases uncapped.
+            if sig and is_linear_pos_type and j not in ang_indices and abs(opt_bias[j]) > 100.0:
+                sig = False
             apply_bias.append(sig)
 
         eff_dt = opt_dt if apply_clock else 0.0
@@ -1660,10 +1681,12 @@ def apply_calibration_to_measurements(
     only_significant: bool = True,
     fill_missing_R: bool = True,
     reported_r_floor_ratio: float = 0.25,
+    allow_cross_team_bias: bool = False,
 ) -> List[CanonicalMeasurement]:
     """
     Apply learned clock offsets (t_corr = t_tilde - dt_s) and spatial/angular biases
-    (z_corr = z_raw - b_s) once, and populate R from recommended_R_diag ONLY when the
+    (z_corr = z_raw - b_s) once for same-team exact matches (cross-team fallback transfers
+    noise variance and range_convention only unless allow_cross_team_bias=True), and populate R from recommended_R_diag ONLY when the
     channel calibration converged on >= 20 matched events (preventing 0-match 2.0 m floors).
     Preserves Pass A frozen-hold 9x R scaling consistency by tagging R provenance when assigned here.
     """
@@ -1680,16 +1703,19 @@ def apply_calibration_to_measurements(
         if p is None:
             continue
 
-        if p.apply_clock_offset or (not only_significant and p.converged):
-            m.timestamp_ns -= int(round(p.clock_offset_s * 1e9))
+        is_cross_team = p.team.strip().upper() != m.team.strip().upper()
+        apply_kinematic_offsets = allow_cross_team_bias or (not is_cross_team)
+        if apply_kinematic_offsets:
+            if p.apply_clock_offset or (not only_significant and p.converged):
+                m.timestamp_ns -= int(round(p.clock_offset_s * 1e9))
 
-        b_dim = len(p.bias)
-        ang_set = set(ANGULAR_INDICES_BY_TYPE.get(m.meas_type, ()))
-        for j in range(min(b_dim, m.z.size)):
-            if p.apply_bias[j] or (not only_significant and p.converged):
-                m.z[j] -= p.bias[j]
-                if j in ang_set:
-                    m.z[j] = float(wrap_angle_rad(m.z[j]))
+            b_dim = len(p.bias)
+            ang_set = set(ANGULAR_INDICES_BY_TYPE.get(m.meas_type, ()))
+            for j in range(min(b_dim, m.z.size)):
+                if p.apply_bias[j] or (not only_significant and p.converged):
+                    m.z[j] -= p.bias[j]
+                    if j in ang_set:
+                        m.z[j] = float(wrap_angle_rad(m.z[j]))
 
         has_reliable_r = bool(
             fill_missing_R
@@ -2060,11 +2086,20 @@ def train_model_on_episodes(
             if geoid_src not in unresolved_geoid_sources
             else None
         )
+        n_msl_shifted = int(getattr(pre_report, "msl_adjusted_events", 0)) + int(
+            getattr(pre_report, "sensor_msl_adjusted_events", 0)
+        )
+        if geoid_src in ("disabled", "fallback_zero_missing_proj_grid"):
+            recorded_msl_flag: Optional[bool] = False
+        elif geoid_src == "not_needed_all_ellipsoidal" or n_msl_shifted <= 0:
+            recorded_msl_flag = None
+        else:
+            recorded_msl_flag = bool(getattr(preprocess_cfg, "apply_msl_to_wgs84", True))
 
         _, ep_cal = calibrate_sensors_against_gt(
             meas_pass_a,
             non_empty_gts,
-            msl_harmonized=getattr(preprocess_cfg, "apply_msl_to_wgs84", True),
+            msl_harmonized=recorded_msl_flag,
             geoid_undulation_m=recorded_geoid_m,
         )
         if ep_cal:
@@ -2172,20 +2207,25 @@ def train_model_on_episodes(
 
         if can_use_stage35 and postprocess_tracks_fn is not None:
             raw_fragments = tracker.export_track_fragments()
-            try:
-                post_res = postprocess_tracks_fn(
-                    raw_fragments,
-                    ep.frame,
-                    cfg=eff_post_cfg,
-                    cal_params=eff_cal,
-                    time_interpolation=False,
-                )
-            except TypeError:
-                post_res = postprocess_tracks_fn(
-                    raw_fragments,
-                    cfg=eff_post_cfg,
-                    time_interpolation=False,
-                )
+            pp_sig = inspect.signature(postprocess_tracks_fn)
+            pp_params = pp_sig.parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in pp_params.values())
+            pp_kw: Dict[str, Any] = {}
+            if accepts_var_kw or "raw_measurements" in pp_params:
+                pp_kw["raw_measurements"] = meas_for_tracker
+            if accepts_var_kw or "cfg" in pp_params:
+                pp_kw["cfg"] = eff_post_cfg
+            if accepts_var_kw or "imm_params" in pp_params:
+                pp_kw["imm_params"] = getattr(tracker_cfg, "imm", None)
+            if accepts_var_kw or "time_interpolation" in pp_params:
+                pp_kw["time_interpolation"] = False
+            if accepts_var_kw or "tracker_cfg" in pp_params:
+                pp_kw["tracker_cfg"] = tracker_cfg
+            if accepts_var_kw or "frame" in pp_params:
+                pp_kw["frame"] = ep.frame
+            if accepts_var_kw or "cal_params" in pp_params:
+                pp_kw["cal_params"] = eff_cal
+            post_res = postprocess_tracks_fn(raw_fragments, **pp_kw)
             surviving_frags = post_res[0] if isinstance(post_res, tuple) else post_res
             for frag in surviving_frags:
                 if hasattr(frag, "to_native_emissions"):

@@ -1,48 +1,35 @@
 import sys
-from pathlib import Path
 import numpy as np
 import pandas as pd
 
 sys.path.insert(0, "cuas_pipeline")
 from stage1.ingest import discover_episodes, ingest_episode
-from stage1.models import MeasurementType, TrainedModelArtifact
-from stage2.preprocess import PreprocessConfig, sanitize_and_harmonize
 
-for eid in ("scenario_3_iteration_1", "scenario_3_iteration_2", "scenario_3_iteration_3"):
+for eid in ("scenario_3_iteration_2", "scenario_3_iteration_3"):
     desc = next(d for d in discover_episodes("Testing datasets") if d.episode_id == eid)
     ep = ingest_episode(desc, mode="train")
-    san, rep = sanitize_and_harmonize(ep.measurements, ep.frame, cfg=PreprocessConfig(enable_domain_gate=True))
+    print(f"\n=== {eid} (origin_alt_m={ep.frame.origin_alt_m:.2f} m) ===")
+    for gt in ep.non_empty_gt_tracks[:3]:
+        print(f"  GT {gt.drone_name:16s} | n={len(gt.df):4d} | u_m=[{gt.df['u_m'].min():6.1f}, {gt.df['u_m'].median():6.1f}, {gt.df['u_m'].max():6.1f}]")
     rows = []
-    for m in san:
-        if m.is_quarantined or m.z.size < 3:
+    for m in ep.measurements:
+        cid = (m.canonical_sensor_id or m.sensor_id or "").upper()
+        if cid not in ("NYTF", "VKYY", "EUIG", "QTVS", "IUKL", "STUG", "MMJJ"):
             continue
-        if m.meas_type not in (MeasurementType.POS_3D, MeasurementType.POS_3D_VEL_3D, MeasurementType.POS_3D_VEL_2D):
-            continue
-        nm, em, um = float(m.z[0]), float(m.z[1]), float(m.z[2])
-        best_d, best_u = 1e18, np.nan
-        for gt in ep.non_empty_gt_tracks:
-            gts = gt.df["timestamp_ns"].to_numpy(dtype=np.int64)
-            if m.timestamp_ns < gts[0] - 500_000_000 or m.timestamp_ns > gts[-1] + 500_000_000:
-                continue
-            gn = np.interp(m.timestamp_ns, gts, gt.df["n_m"].to_numpy(dtype=np.float64))
-            ge = np.interp(m.timestamp_ns, gts, gt.df["e_m"].to_numpy(dtype=np.float64))
-            gu = np.interp(m.timestamp_ns, gts, gt.df["u_m"].to_numpy(dtype=np.float64))
-            d = np.hypot(nm - gn, em - ge)
-            if d < best_d:
-                best_d, best_u = d, gu
-        if best_d <= 100.0 and np.isfinite(best_u):
-            rows.append({
-                "sensor": f"{(m.team or '').upper()}_{(m.canonical_sensor_id or m.sensor_id or '').upper()}",
-                "du_m": um - best_u,
-                "msl": int(any("msl" in fl.lower() for fl in (m.preprocess_flags or ()))),
-            })
-    df = pd.DataFrame(rows).groupby("sensor", as_index=False).agg(
-        n=("du_m", "count"), med_du=("du_m", "median"), std_du=("du_m", "std"), msl_cnt=("msl", "sum")
-    )
-    print(f"\n=== {eid} (geoid={rep.geoid_undulation_used_m:.2f} m, src={rep.geoid_resolution_source}) ===")
-    print(df.sort_values("n", ascending=False).round(2).to_string(index=False))
-
-art = TrainedModelArtifact.from_json(Path("output_both/trained_model_params.json"))
-print("\n=== per_scenario_cal_params[3] (actually bias-applied by run_pipeline.py) ===")
-for k, p in sorted(art.per_scenario_cal_params.get(3, art.per_scenario_cal_params.get("3", {})).items()):
-    print(f"  {k:28s} | dt_s={p.clock_offset_s:+.3f} | bias={np.round(p.bias, 2).tolist()} | apply_bias={p.apply_bias}")
+        raw_alt = (m.metadata or {}).get("raw_alt_m", np.nan)
+        s_alt = float(m.sensor_lla[2]) if m.sensor_lla.size >= 3 and np.isfinite(m.sensor_lla[2]) else np.nan
+        rows.append({
+            "sensor": f"{(m.team or '').upper()}_{cid}",
+            "datum": str(m.datum or "unset"),
+            "s_datum": str(m.sensor_datum or "unset"),
+            "raw_alt": raw_alt,
+            "s_alt": s_alt,
+        })
+    if rows:
+        df = pd.DataFrame(rows).groupby(["sensor", "datum", "s_datum"], as_index=False).agg(
+            n=("raw_alt", "count"),
+            med_raw_alt=("raw_alt", "median"),
+            min_raw_alt=("raw_alt", "min"),
+            med_s_alt=("s_alt", "median"),
+        )
+        print(df.round(2).to_string(index=False))

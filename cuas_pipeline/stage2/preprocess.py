@@ -595,6 +595,8 @@ def _rescue_radians_lla_in_place(
                 la_t = float(m.metadata["raw_lat_deg"])
                 lo_t = float(m.metadata["raw_lon_deg"])
                 al_t = float(m.metadata.get("raw_alt_m", frame.origin_alt_m))
+                if _has_flag_prefix(m.preprocess_flags, "msl_to_wgs84"):
+                    al_t += float(m.metadata.get("msl_undulation_applied_m", 0.0))
             else:
                 u_tmp = (
                     float(m.z[2])
@@ -719,6 +721,8 @@ def rescue_mirror_swap_by_file(
                 la_t = float(m.metadata["raw_lat_deg"])
                 lo_t = float(m.metadata["raw_lon_deg"])
                 al_t = float(m.metadata.get("raw_alt_m", frame.origin_alt_m))
+                if _has_flag_prefix(m.preprocess_flags, "msl_to_wgs84"):
+                    al_t += float(m.metadata.get("msl_undulation_applied_m", 0.0))
             else:
                 u_tmp = float(m.z[2]) if (m.meas_type != MeasurementType.POS_2D and m.z.size >= 3 and np.isfinite(m.z[2])) else 0.0
                 lla_ing = np.asarray(
@@ -958,7 +962,7 @@ def apply_domain_gate(
                 rng, az = float(m.z[0]), float(m.z[1])
                 el = float(m.z[2]) if (mt == MeasurementType.SPHERICAL_3D and m.z.size >= 3) else 0.0
                 r_h = rng * math.cos(el)
-                pn = float(meas_n := m.sensor_neu[0] + r_h * math.cos(az))
+                pn = float(m.sensor_neu[0] + r_h * math.cos(az))
                 pe = float(m.sensor_neu[1] + r_h * math.sin(az))
                 horiz_dist = math.hypot(pn, pe)
 
@@ -1337,6 +1341,9 @@ def _apply_msl_harmonization_in_place(
 
     if _is_msl_datum(meas.sensor_datum) and not _has_flag_prefix(meas.preprocess_flags, "sensor_msl_to_wgs84"):
         if meas.sensor_lla.size == 3 and np.all(np.isfinite(meas.sensor_lla)) and not _is_null_island_lla(meas.sensor_lla):
+            if meas.metadata is None:
+                meas.metadata = {}
+            meas.metadata.setdefault("pre_msl_sensor_alt_m", float(meas.sensor_lla[2]))
             meas.sensor_lla[2] += undulation_m
             meas.sensor_neu = frame.lla_to_neu(
                 float(meas.sensor_lla[0]),
@@ -1345,19 +1352,36 @@ def _apply_msl_harmonization_in_place(
             )
             sensor_adj = True
         elif meas.sensor_neu.size == 3 and np.all(np.isfinite(meas.sensor_neu)):
+            if meas.metadata is None:
+                meas.metadata = {}
             meas.sensor_neu[2] += undulation_m
             sensor_adj = True
         if sensor_adj:
+            if meas.metadata is None:
+                meas.metadata = {}
+            meas.metadata["sensor_msl_undulation_applied_m"] = float(undulation_m)
+            if meas.meas_type == MeasurementType.SPHERICAL_3D:
+                meas.metadata.pop("alt_m", None)
             meas.sensor_datum = "WGS84_E"
             meas.preprocess_flags.append(f"sensor_msl_to_wgs84({undulation_m:+.2f}m)")
 
-    if _is_msl_datum(meas.datum) and not _has_flag_prefix(meas.preprocess_flags, "msl_to_wgs84"):
+    if (
+        _is_msl_datum(meas.datum)
+        and not _has_flag_prefix(meas.preprocess_flags, "msl_to_wgs84")
+        and "alt0_cyber_rf_downcast_pos2d" not in meas.preprocess_flags
+    ):
         if meas.meas_type in (
             MeasurementType.POS_3D,
             MeasurementType.POS_3D_VEL_3D,
             MeasurementType.POS_3D_VEL_2D,
         ) and meas.z.size >= 3 and np.isfinite(meas.z[2]):
+            if meas.metadata is None:
+                meas.metadata = {}
+            if "alt_m" in meas.metadata and meas.metadata["alt_m"] is not None:
+                meas.metadata.setdefault("pre_msl_alt_m", float(meas.metadata["alt_m"]))
             meas.z[2] += undulation_m
+            meas.metadata["msl_undulation_applied_m"] = float(undulation_m)
+            meas.metadata.pop("alt_m", None)
             meas.datum = "WGS84_E"
             meas.preprocess_flags.append(f"msl_to_wgs84({undulation_m:+.2f}m)")
             target_adj = True
@@ -2285,14 +2309,10 @@ def sanitize_and_harmonize(
     cloned_events = [item[0] for item in cloned_with_adj]
 
     # Rescue unconverted radian LLA coordinates (e.g. LOCATION_COORDINATE_SYSTEM_LAT_LNG_RAD_M
-    # on Delta_EGOI) BEFORE MSL harmonization, mirror-swap consensus, and geofence filtering.
+    # on Delta_EGOI), mirror-swap (lon, lat) files, constant-range cameras, and alt=0 Cyber/RF
+    # sentinels BEFORE MSL harmonization so raw_alt_m never erases geoid shifts and sentinel
+    # 0.0 m altitudes are never promoted to fake +N m WGS 84 3D heights.
     _rescue_radians_lla_in_place(cloned_events, frame)
-
-    if cfg.apply_msl_to_wgs84 and abs(undulation_m) > 1e-3:
-        cloned_with_adj = [
-            (m, *_apply_msl_harmonization_in_place(m, frame, undulation_m))
-            for m in cloned_events
-        ]
 
     if cfg.enable_per_file_mirror_swap or cfg.force_swap_lat_lon:
         report.per_file_swap_repaired_events = rescue_mirror_swap_by_file(
@@ -2311,6 +2331,12 @@ def sanitize_and_harmonize(
         for m in cloned_events:
             if _maybe_downcast_alt0_cyber_rf_in_place(m, frame, alt0_abs_tol_m=cfg.alt0_abs_tol_m):
                 report.alt0_downcast_pos2d_events += 1
+
+    if cfg.apply_msl_to_wgs84 and abs(undulation_m) > 1e-3:
+        cloned_with_adj = [
+            (m, *_apply_msl_harmonization_in_place(m, frame, undulation_m))
+            for m in cloned_events
+        ]
 
     ground_refs = _compute_episode_ground_ref_u_m(cloned_events, frame)
 
