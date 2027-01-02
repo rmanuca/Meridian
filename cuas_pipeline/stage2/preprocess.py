@@ -1417,13 +1417,20 @@ def _channel_key_for_datum(m: CanonicalMeasurement) -> Tuple[Optional[int], Opti
 def _compute_episode_site_alt_refs(
     events: Sequence[CanonicalMeasurement],
     cfg: PreprocessConfig,
+    frame: Optional[LocalNEUFrame] = None,
 ) -> Dict[EpisodeKey, Tuple[float, int]]:
     """
     Estimate episode-local WGS 84 ground elevation from distinct stationary sensor sites
     (post sensor-MSL shift) whose altitude sits safely above typical AGL tripod heights.
+    Uses the largest tight modal cluster (within +-12 m) rather than global IQR so a mix of
+    backfilled origin_alt_m sites, untagged 30 m MSL sites, or rooftop/hill sensors cannot
+    collapse the ground consensus. Prefers explicit non-origin-backfilled altitudes when >= 2 exist.
     Returns {episode_key: (ground_ref_alt_m, n_ref_sites)}.
     """
+    origin_alt = float(frame.origin_alt_m) if frame is not None else None
     site_alts_by_ep: Dict[EpisodeKey, Dict[Tuple[str, str], List[float]]] = defaultdict(lambda: defaultdict(list))
+    site_explicit_by_ep: Dict[EpisodeKey, Set[Tuple[str, str]]] = defaultdict(set)
+
     for m in events:
         if m.is_quarantined:
             continue
@@ -1435,18 +1442,40 @@ def _compute_episode_site_alt_refs(
         ep_k = (m.scenario_id, m.iteration_id)
         team_u = (m.team or "").strip().upper()
         canon_u = (m.canonical_sensor_id or m.sensor_id or "").strip().upper()
-        if canon_u:
-            site_alts_by_ep[ep_k][(team_u, canon_u)].append(s_alt)
+        if not canon_u:
+            continue
+        site_key = (team_u, canon_u)
+        site_alts_by_ep[ep_k][site_key].append(s_alt)
+        is_backfilled_origin = (origin_alt is not None) and (abs(s_alt - origin_alt) <= 1e-2)
+        if not is_backfilled_origin:
+            site_explicit_by_ep[ep_k].add(site_key)
 
     refs: Dict[EpisodeKey, Tuple[float, int]] = {}
+    band_half_m = 12.0
     for ep_k, by_site in site_alts_by_ep.items():
-        meds = np.array([float(np.median(vals)) for vals in by_site.values()], dtype=np.float64)
-        if meds.size < 2:
+        explicit_sites = site_explicit_by_ep.get(ep_k, set())
+        pool_keys = sorted(explicit_sites) if len(explicit_sites) >= 2 else sorted(by_site.keys())
+        if len(pool_keys) < 2:
             continue
-        q25, q75 = float(np.quantile(meds, 0.25)), float(np.quantile(meds, 0.75))
-        if (q75 - q25) > 25.0:
+
+        meds = np.array([float(np.median(by_site[k])) for k in pool_keys], dtype=np.float64)
+        best_members: Optional[np.ndarray] = None
+        best_key: Tuple[int, float, float] = (-1, -1e9, -1e9)
+        for c in np.unique(meds):
+            in_band = meds[np.abs(meds - c) <= band_half_m]
+            n_mem = int(in_band.size)
+            if n_mem < 2:
+                continue
+            spread = float(np.max(in_band) - np.min(in_band))
+            med_val = float(np.median(in_band))
+            rank = (n_mem, -spread, -med_val)
+            if rank > best_key:
+                best_key = rank
+                best_members = in_band
+
+        if best_members is None:
             continue
-        refs[ep_k] = (float(np.median(meds)), int(meds.size))
+        refs[ep_k] = (float(np.median(best_members)), int(best_members.size))
     return refs
 
 
@@ -1458,33 +1487,70 @@ def _harmonize_agl_sensor_altitudes_in_place(
     """
     Detect and lift non-MSL sensor channels that report local AGL / mast-height elevations
     (e.g. sensor_alt = 2.0 m and negative-altitude low flights despite declaring WGS84_E,
-    as seen on BRAVO_NYTF and DELTA_NYTF in S3/I3) to the episode's consensus WGS 84
-    sibling-sensor ground plane. Ground-truth free and idempotent.
+    as seen on BRAVO_NYTF and DELTA_NYTF in S3/I3) to the episode's modal WGS 84 sibling-sensor
+    ground plane. Verifies against coincident 3D detections from non-AGL WGS84_E siblings when
+    available so legitimate low-elevation sites are never shifted. Ground-truth free and idempotent.
     """
     if frame is None or not events:
         return 0, 0
 
-    ep_refs = _compute_episode_site_alt_refs(events, cfg)
+    ep_refs = _compute_episode_site_alt_refs(events, cfg, frame=frame)
     if not ep_refs:
         return 0, 0
 
     by_ch: Dict[Tuple[Optional[int], Optional[int], str, str], List[CanonicalMeasurement]] = defaultdict(list)
+    ref_pts_by_ep: Dict[EpisodeKey, List[Tuple[float, float, float, float]]] = defaultdict(list)
+    t0_by_ep: Dict[EpisodeKey, int] = {}
+
+    for m in events:
+        if m.is_quarantined:
+            continue
+        ep_k = (m.scenario_id, m.iteration_id)
+        if ep_k not in t0_by_ep or m.timestamp_ns < t0_by_ep[ep_k]:
+            t0_by_ep[ep_k] = m.timestamp_ns
+
     for m in events:
         if m.is_quarantined:
             continue
         if _has_flag_prefix(m.preprocess_flags, "agl_to_wgs84") or _has_flag_prefix(m.preprocess_flags, "sensor_agl_to_wgs84"):
             continue
-        if _is_msl_datum(m.datum) or _is_msl_datum(m.sensor_datum):
-            continue
         if "alt0_cyber_rf_downcast_pos2d" in m.preprocess_flags:
+            continue
+
+        if (
+            not _is_msl_datum(m.datum)
+            and m.meas_type in (MeasurementType.POS_3D, MeasurementType.POS_3D_VEL_3D, MeasurementType.POS_3D_VEL_2D)
+            and m.z.size >= 3
+            and np.all(np.isfinite(m.z[:3]))
+            and m.sensor_lla.size >= 3
+            and np.all(np.isfinite(m.sensor_lla))
+            and not _is_null_island_lla(m.sensor_lla)
+            and float(m.sensor_lla[2]) > cfg.agl_max_sensor_alt_m
+            and float(np.hypot(m.z[0], m.z[1])) <= cfg.domain_max_range_m
+        ):
+            ep_k = (m.scenario_id, m.iteration_id)
+            alt_abs = float(frame.origin_alt_m) + float(m.z[2])
+            if -50.0 <= alt_abs <= 1_200.0:
+                ref_pts_by_ep[ep_k].append((float(m.z[0]), float(m.z[1]), (m.timestamp_ns - t0_by_ep[ep_k]) * 1e-9, float(m.z[2])))
+
+        if _is_msl_datum(m.datum) or _is_msl_datum(m.sensor_datum):
             continue
         by_ch[_channel_key_for_datum(m)].append(m)
 
+    time_scale = cfg.msl_guard_horiz_tol_m / max(cfg.msl_guard_time_tol_s, 0.1)
+    trees_by_ep: Dict[EpisodeKey, Tuple[cKDTree, np.ndarray]] = {}
+    for ep_k, pts in ref_pts_by_ep.items():
+        if len(pts) >= 15:
+            arr = np.asarray(pts, dtype=np.float64)
+            trees_by_ep[ep_k] = (cKDTree(np.column_stack([arr[:, 0], arr[:, 1], time_scale * arr[:, 2]])), arr)
+
+    search_rad = math.sqrt(2.0) * cfg.msl_guard_horiz_tol_m + 1.0
     tgt_adj_total = 0
     sns_adj_total = 0
 
     for (s_id, i_id, _, _), grp in by_ch.items():
-        ref = ep_refs.get((s_id, i_id))
+        ep_k = (s_id, i_id)
+        ref = ep_refs.get(ep_k)
         if ref is None:
             continue
         u_ground_ref, n_ref_sites = ref
@@ -1505,22 +1571,56 @@ def _harmonize_agl_sensor_altitudes_in_place(
         if delta_u < cfg.agl_min_ground_step_m:
             continue
 
-        tgt_alts: List[float] = []
-        for m in grp:
-            if m.meas_type in (
-                MeasurementType.POS_3D,
-                MeasurementType.POS_3D_VEL_3D,
-                MeasurementType.POS_3D_VEL_2D,
-            ) and m.z.size >= 3 and np.isfinite(m.z[2]):
-                alt_val = float(frame.origin_alt_m) + float(m.z[2])
-                if -200.0 <= alt_val <= 1_500.0:
-                    tgt_alts.append(alt_val)
+        tgt_3d = [
+            m for m in grp
+            if m.meas_type in (MeasurementType.POS_3D, MeasurementType.POS_3D_VEL_3D, MeasurementType.POS_3D_VEL_2D)
+            and m.z.size >= 3
+            and np.isfinite(m.z[2])
+        ]
+        if len(tgt_3d) < 10:
+            continue
+
+        tgt_alts = [
+            float(frame.origin_alt_m) + float(m.z[2])
+            for m in tgt_3d
+            if -200.0 <= (float(frame.origin_alt_m) + float(m.z[2])) <= 1_500.0
+        ]
         if len(tgt_alts) < 10:
+            continue
+
+        coincident_confirmed: Optional[bool] = None
+        tree_entry = trees_by_ep.get(ep_k)
+        if tree_entry is not None:
+            tree, ref_arr = tree_entry
+            t0_ep = t0_by_ep[ep_k]
+            step = max(1, len(tgt_3d) // 400)
+            q_list = tgt_3d[::step]
+            q_pts = np.array(
+                [[float(m.z[0]), float(m.z[1]), time_scale * ((m.timestamp_ns - t0_ep) * 1e-9)] for m in q_list],
+                dtype=np.float64,
+            )
+            nbr_lists = tree.query_ball_point(q_pts, r=search_rad)
+            diffs: List[float] = []
+            for m_q, nbrs in zip(q_list, nbr_lists):
+                if not nbrs:
+                    continue
+                t_q = (m_q.timestamp_ns - t0_ep) * 1e-9
+                sub = ref_arr[nbrs]
+                dh = np.hypot(sub[:, 0] - float(m_q.z[0]), sub[:, 1] - float(m_q.z[1]))
+                dt = np.abs(sub[:, 2] - t_q)
+                ok = (dh <= cfg.msl_guard_horiz_tol_m) & (dt <= cfg.msl_guard_time_tol_s)
+                if np.any(ok):
+                    diffs.append(float(m_q.z[2]) - float(np.median(sub[ok, 3])))
+            if len(diffs) >= cfg.msl_guard_min_matches:
+                med_diff = float(np.median(diffs))
+                coincident_confirmed = med_diff <= -0.50 * delta_u
+
+        if coincident_confirmed is False:
             continue
 
         med_tgt_alt = float(np.median(tgt_alts))
         q10_tgt_alt = float(np.quantile(tgt_alts, 0.10))
-        if not (
+        if coincident_confirmed is None and not (
             med_tgt_alt < (u_ground_ref - cfg.agl_min_target_below_ground_m)
             or q10_tgt_alt < (u_ground_ref - 45.0)
         ):
@@ -1582,7 +1682,7 @@ def _detect_already_wgs84_msl_tagged_channels(
     if frame is None or not events or abs(undulation_m) < 15.0:
         return skip_keys
 
-    ep_refs = _compute_episode_site_alt_refs(events, cfg)
+    ep_refs = _compute_episode_site_alt_refs(events, cfg, frame=frame)
 
     ref_by_ep: Dict[EpisodeKey, List[Tuple[float, float, float, float]]] = defaultdict(list)
     msl_by_ch: Dict[Tuple[Optional[int], Optional[int], str, str], List[CanonicalMeasurement]] = defaultdict(list)
