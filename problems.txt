@@ -1,35 +1,71 @@
-import sys
+from pathlib import Path
 import numpy as np
 import pandas as pd
 
-sys.path.insert(0, "cuas_pipeline")
-from stage1.ingest import discover_episodes, ingest_episode
+TRACK_FILE = Path("output_both/scenario_1_iteration_1.csv")  # or .xlsx
+TRACK_IDS = []  # paste track_ids matched to ONE GT drone (empty = all tracks)
 
-for eid in ("scenario_3_iteration_2", "scenario_3_iteration_3"):
-    desc = next(d for d in discover_episodes("Testing datasets") if d.episode_id == eid)
-    ep = ingest_episode(desc, mode="train")
-    print(f"\n=== {eid} (origin_alt_m={ep.frame.origin_alt_m:.2f} m) ===")
-    for gt in ep.non_empty_gt_tracks[:3]:
-        print(f"  GT {gt.drone_name:16s} | n={len(gt.df):4d} | u_m=[{gt.df['u_m'].min():6.1f}, {gt.df['u_m'].median():6.1f}, {gt.df['u_m'].max():6.1f}]")
-    rows = []
-    for m in ep.measurements:
-        cid = (m.canonical_sensor_id or m.sensor_id or "").upper()
-        if cid not in ("NYTF", "VKYY", "EUIG", "QTVS", "IUKL", "STUG", "MMJJ"):
-            continue
-        raw_alt = (m.metadata or {}).get("raw_alt_m", np.nan)
-        s_alt = float(m.sensor_lla[2]) if m.sensor_lla.size >= 3 and np.isfinite(m.sensor_lla[2]) else np.nan
-        rows.append({
-            "sensor": f"{(m.team or '').upper()}_{cid}",
-            "datum": str(m.datum or "unset"),
-            "s_datum": str(m.sensor_datum or "unset"),
-            "raw_alt": raw_alt,
-            "s_alt": s_alt,
-        })
-    if rows:
-        df = pd.DataFrame(rows).groupby(["sensor", "datum", "s_datum"], as_index=False).agg(
-            n=("raw_alt", "count"),
-            med_raw_alt=("raw_alt", "median"),
-            min_raw_alt=("raw_alt", "min"),
-            med_s_alt=("s_alt", "median"),
-        )
-        print(df.round(2).to_string(index=False))
+df = pd.read_csv(TRACK_FILE) if TRACK_FILE.suffix.lower() == ".csv" else pd.read_excel(TRACK_FILE)
+df = df.sort_values(["track_id", "unix_timestamp"]).reset_index(drop=True)
+if TRACK_IDS:
+    df = df[df["track_id"].isin(TRACK_IDS)]
+
+R_EARTH = 6_371_000.0
+
+def delta_neu(lat1, lon1, alt1, lat2, lon2, alt2):
+    lat0 = np.radians(0.5 * (lat1 + lat2))
+    dn = np.radians(lat2 - lat1) * R_EARTH
+    de = np.radians(lon2 - lon1) * R_EARTH * np.cos(lat0)
+    du = alt2 - alt1
+    return dn, de, du
+
+def heading_deg(p1, p2):
+    dn, de, _ = delta_neu(p1.latitude, p1.longitude, p1.altitude_m,
+                          p2.latitude, p2.longitude, p2.altitude_m)
+    return None if np.hypot(dn, de) < 2.0 else float(np.degrees(np.arctan2(de, dn)))
+
+tracks = []
+for tid, g in df.groupby("track_id", sort=False):
+    t = g["unix_timestamp"].to_numpy(dtype=float) / 1000.0
+    h_start = heading_deg(g.iloc[0], g.iloc[min(4, len(g) - 1)])
+    h_end = heading_deg(g.iloc[max(0, len(g) - 5)], g.iloc[-1])
+    tracks.append((t[0], t[-1], tid, g, t, h_start, h_end))
+tracks.sort(key=lambda x: x[0])
+
+for i, (t0, t1, tid, g, _, _, _) in enumerate(tracks):
+    ident = g["identity"].mode().iat[0] if g["identity"].notna().any() else "NA"
+    print(f"[{i:02d}] {tid[:8]}  t=[{t0:.1f}, {t1:.1f}]  dur={t1 - t0:.1f}s  "
+          f"hits={len(g)}  max_conf={g['classification_confidence'].max():.3f}  id={ident}")
+
+print("\n--- Overlapping & Sequential Pairs ---")
+for i in range(len(tracks)):
+    a0, a1, aid, ga, ta, _, a_hend = tracks[i]
+    for j in range(i + 1, len(tracks)):
+        b0, b1, bid, gb, tb, b_hstart, _ = tracks[j]
+        dt_s = b0 - a1
+        if dt_s > 60.0:
+            break
+        if dt_s <= 0.0:
+            ov0, ov1 = max(a0, b0), min(a1, b1)
+            ts = ta[(ta >= ov0) & (ta <= ov1)]
+            if len(ts) == 0:
+                ts = np.array([0.5 * (ov0 + ov1)])
+            lat_a, lon_a, alt_a = (np.interp(ts, ta, ga[c]) for c in ["latitude", "longitude", "altitude_m"])
+            lat_b, lon_b, alt_b = (np.interp(ts, tb, gb[c]) for c in ["latitude", "longitude", "altitude_m"])
+            dn, de, du = delta_neu(lat_a, lon_a, alt_a, lat_b, lon_b, alt_b)
+            d = np.sqrt(dn**2 + de**2 + du**2)
+            if np.median(d) <= 250.0:
+                print(f"OVERLAP  {aid[:8]} vs {bid[:8]}  ov={ov1 - ov0:.1f}s  "
+                      f"med_3d={np.median(d):.1f}m  min_3d={np.min(d):.1f}m")
+        else:
+            pa, pb = ga.iloc[-1], gb.iloc[0]
+            dn, de, du = delta_neu(pa.latitude, pa.longitude, pa.altitude_m,
+                                   pb.latitude, pb.longitude, pb.altitude_m)
+            dist = float(np.sqrt(dn**2 + de**2 + du**2))
+            v_imp = dist / max(dt_s, 1e-3)
+            if v_imp <= 80.0:
+                turn = (abs((b_hstart - a_hend + 180.0) % 360.0 - 180.0)
+                        if (a_hend is not None and b_hstart is not None) else float("nan"))
+                kind = "GAP<=15s" if dt_s <= 15.0 else "GAP>15s "
+                print(f"{kind} {aid[:8]} -> {bid[:8]}  dt={dt_s:.1f}s  dist={dist:.1f}m  "
+                      f"v_imp={v_imp:.1f}m/s  turn={turn:.1f}deg")
