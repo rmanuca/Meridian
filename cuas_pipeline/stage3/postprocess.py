@@ -79,6 +79,8 @@ class PostprocessConfig:
     min_coop_hits: int = 2
     max_export_cov_trace_m2: float = 14_000.0
     grid_step_ms: int = 100
+    min_native_emission_dt_ms: int = 300
+    native_gap_preserve_ms: int = 1_000
     friendly_serials: FrozenSet[str] = frozenset()
 
     # Stage 3.5 topological detectable-region, carrier air-split & surface-clutter pruning
@@ -187,6 +189,8 @@ class TrackFragment:
     has_3d_alt_hit: bool = True
     scenario_id: Optional[int] = None
     iteration_id: Optional[int] = None
+    min_native_emission_dt_ms: int = 0
+    native_gap_preserve_ms: int = 1_000
 
     def __post_init__(self) -> None:
         self.timestamps_ns = np.asarray(self.timestamps_ns, dtype=np.int64).ravel()
@@ -258,10 +262,33 @@ class TrackFragment:
             return len(self.measurement_indices)
         return int(self.timestamps_ns.size)
 
-    def to_native_emissions(self) -> List[PostprocessedNativeSample]:
-        """Convert consolidated track into deduplicated native event-timestamp emission samples."""
+    def to_native_emissions(
+        self,
+        min_native_emission_dt_ms: Optional[int] = None,
+        *,
+        gap_preserve_ms: Optional[int] = None,
+    ) -> List[PostprocessedNativeSample]:
+        """
+        Convert consolidated track into deduplicated, optionally cadence-coalesced native
+        event-timestamp emission samples (preserving exact start/end and pre-gap endpoints).
+        """
+        eff_dt_ms = (
+            self.min_native_emission_dt_ms
+            if min_native_emission_dt_ms is None
+            else int(min_native_emission_dt_ms)
+        )
+        eff_gap_ms = (
+            self.native_gap_preserve_ms
+            if gap_preserve_ms is None
+            else int(gap_preserve_ms)
+        )
+        keep_indices = _coalesce_native_indices(
+            self.timestamps_ns,
+            min_dt_ms=eff_dt_ms,
+            gap_preserve_ms=eff_gap_ms,
+        )
         out: List[PostprocessedNativeSample] = []
-        for k in range(self.timestamps_ns.size):
+        for k in keep_indices:
             out.append(
                 PostprocessedNativeSample(
                     timestamp_ns=int(self.timestamps_ns[k]),
@@ -413,6 +440,8 @@ class PostprocessReport:
     n_topological_tracks_dropped: int = 0
     n_surface_clutter_tracks_dropped: int = 0
     n_physical_sensors_modeled: int = 0
+    n_native_emissions_out: int = 0
+    n_native_emissions_coalesced: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -443,6 +472,44 @@ def _normalize_serial(val: Optional[str]) -> str:
     if len(s) < 4 or s.lower() in _UNSET_TOKENS:
         return ""
     return s.upper()
+
+
+def _coalesce_native_indices(
+    timestamps_ns: np.ndarray,
+    min_dt_ms: int = 0,
+    gap_preserve_ms: int = 1_000,
+) -> List[int]:
+    """
+    Return ascending indices from sorted `timestamps_ns` spaced by at least `min_dt_ms`
+    inside continuous bursts while strictly preserving track start, track end, and
+    the final sample immediately preceding any dropout gap > `gap_preserve_ms`.
+    """
+    n = int(timestamps_ns.size)
+    if n == 0:
+        return []
+    if min_dt_ms <= 0 or n <= 2:
+        return list(range(n))
+
+    min_dt_ns = int(min_dt_ms) * 1_000_000
+    gap_preserve_ns = max(min_dt_ns, int(gap_preserve_ms) * 1_000_000) if gap_preserve_ms > 0 else 0
+
+    kept: List[int] = [0]
+    last_ts = int(timestamps_ns[0])
+    for k in range(1, n - 1):
+        ts_k = int(timestamps_ns[k])
+        dt_prev = ts_k - last_ts
+        is_pre_gap = gap_preserve_ns > 0 and (int(timestamps_ns[k + 1]) - ts_k) > gap_preserve_ns
+        if dt_prev >= min_dt_ns or (is_pre_gap and ts_k > last_ts):
+            kept.append(k)
+            last_ts = ts_k
+
+    ts_end = int(timestamps_ns[n - 1])
+    if ts_end > last_ts:
+        kept.append(n - 1)
+    else:
+        # Replace penultimate duplicate timestamp with the latest state at the same timestamp
+        kept[-1] = n - 1
+    return kept
 
 
 # =============================================================================
@@ -2295,7 +2362,7 @@ def postprocess_tracks(
       1. Directed acyclic feasibility graph over fragments across [-1.5 s, +15.0 s].
       2. Global min-cost bipartite chain assignment (scipy.optimize.linear_sum_assignment).
       3. Joint 7D IMM-UKF + IMM-URTS raw-measurement refit with recursive explanation check.
-      4. Mode-consistent Native union-of-timestamps vs. 100 ms UTC grid emission.
+      4. Mode-consistent Native cadence-coalesced timestamps vs. 100 ms UTC grid emission.
       5. Short-track, topological detectable-region / carrier air-split / surface-clutter, and
          high-covariance pruning (exempting cooperative UTM / Cyber / FriendDroneList beacons).
     """
@@ -2475,8 +2542,28 @@ def postprocess_tracks(
         surviving = basic_surviving
 
     surviving.sort(key=lambda t: (t.start_ts_ns, t.track_uuid))
+    eff_emit_dt_ms = 0 if time_interpolation else max(0, int(eff_cfg.min_native_emission_dt_ms))
+    eff_gap_ms = max(0, int(eff_cfg.native_gap_preserve_ms))
+    final_surviving: List[TrackFragment] = []
+    n_native_out = 0
+    for trk in surviving:
+        trk_out = copy.copy(trk)
+        trk_out.min_native_emission_dt_ms = eff_emit_dt_ms
+        trk_out.native_gap_preserve_ms = eff_gap_ms
+        n_native_out += len(
+            _coalesce_native_indices(
+                trk_out.timestamps_ns,
+                min_dt_ms=eff_emit_dt_ms,
+                gap_preserve_ms=eff_gap_ms,
+            )
+        )
+        final_surviving.append(trk_out)
+
+    surviving = final_surviving
     report.n_tracks_out = len(surviving)
     report.n_samples_out = sum(int(t.timestamps_ns.size) for t in surviving)
+    report.n_native_emissions_out = n_native_out
+    report.n_native_emissions_coalesced = max(0, report.n_samples_out - n_native_out)
     return surviving, report
 
 
